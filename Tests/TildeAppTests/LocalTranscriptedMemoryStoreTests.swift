@@ -18,7 +18,7 @@ private actor MockEmbeddingProvider: LocalEmbeddingProviding {
     private(set) var resumeCallCount = 0
 
     init(
-        modelIdentifier: String = "embeddinggemma-2-q8_0",
+        modelIdentifier: String = "embeddinggemma-2-Q8_0.gguf",
         shouldFail: Bool = false,
         delay: Duration = .zero,
         vectorDimension: Int = 4
@@ -702,5 +702,356 @@ struct LocalTranscriptedMemoryStoreTests {
         let v2Results = await storeV2.retrieve(query: "kubernetes staging", limit: 2)
         #expect(v2Results.count == 1)
         #expect(await modelV2.singleCallCount == 1)
+    }
+
+    @Test("setEnabled(true) during an in-flight refresh does not deadlock or freeze subsequent refreshes")
+    func setEnabledTrueDuringInFlightRefreshDoesNotFreezeIndexing() async throws {
+        actor GatedEmbedder: LocalEmbeddingProviding {
+            nonisolated let embeddingModelIdentifier = "embeddinggemma-2-Q8_0.gguf"
+            private var gateEnabled = true
+            private var enteredBatch = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+            private(set) var resumeCount = 0
+
+            func waitUntilBatchEntered() async {
+                if enteredBatch { return }
+                await withCheckedContinuation { continuation in
+                    enteredWaiter = continuation
+                }
+            }
+
+            func releaseGate() {
+                gateEnabled = false
+                if let waiter = releaseWaiter {
+                    releaseWaiter = nil
+                    waiter.resume()
+                }
+            }
+
+            func embed(_ text: String, timeout: Duration) async -> [Float]? {
+                MockEmbeddingProvider.syntheticVector(for: text)
+            }
+
+            func embedBatch(_ texts: [String], timeout: Duration) async -> [[Float]?] {
+                if gateEnabled {
+                    enteredBatch = true
+                    if let waiter = enteredWaiter {
+                        enteredWaiter = nil
+                        waiter.resume()
+                    }
+                    await withCheckedContinuation { continuation in
+                        releaseWaiter = continuation
+                    }
+                }
+                return texts.map { MockEmbeddingProvider.syntheticVector(for: $0) }
+            }
+
+            func resume() async {
+                resumeCount += 1
+            }
+        }
+
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-26-first.md",
+            content: "Kubernetes staging deployment checklist confirmed for Thursday afternoon."
+        )
+
+        let embedder = GatedEmbedder()
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: embedder,
+            nowProvider: { Self.fixedNow }
+        )
+
+        // Start a gated refresh and wait until it is mid-flight inside embedBatch.
+        let firstRefreshTask = Task { await store.refreshNow() }
+        await embedder.waitUntilBatchEntered()
+
+        // Calling setEnabled(true) while already enabled must NOT bump mutationEpoch or orphan activeRefreshTask.
+        await store.setEnabled(true)
+        #expect(await embedder.resumeCount == 1)
+
+        // Release the gate and confirm the in-flight refresh completes with real stats.
+        await embedder.releaseGate()
+        let firstStats = await firstRefreshTask.value
+        #expect(firstStats.scannedFiles == 1)
+        #expect(firstStats.reparsedFiles == 1)
+        #expect(firstStats.totalChunks == 1)
+        #expect(firstStats.embeddedChunks == 1)
+
+        // Write a brand-new capture and verify a subsequent refreshNow() runs and indexes it cleanly.
+        try fixture.writeCapture(
+            lane: "dictations",
+            name: "2026-11-27-second.md",
+            content: "Confirm the Austin conference flight itinerary and airport lounge pass for Friday morning."
+        )
+        let secondStats = await store.refreshNow()
+        #expect(secondStats.scannedFiles == 2)
+        #expect(secondStats.reparsedFiles == 1)
+        #expect(secondStats.skippedUnchangedFiles == 1)
+        #expect(secondStats.totalChunks == 2)
+        #expect(secondStats.embeddedChunks == 2)
+    }
+
+    @Test("deleteIndex removes mode-drifted regular index.bin and temps safely without following symlinks or recursing")
+    func deleteIndexModeDriftAndSymlinkSafety() async throws {
+        // 1. Mode-drifted owner-owned indexDirectory (0755), index.bin (0644), and stale .index.bin.tmp.* are removed cleanly.
+        do {
+            let fixture = try TempMemoryFixture()
+            defer { fixture.remove() }
+
+            try fixture.writeCapture(
+                lane: "writing",
+                name: "2026-11-26-mode-drift.md",
+                content: "Drafting the quarterly local encryption verification checklist for release."
+            )
+
+            let store = LocalTranscriptedMemoryStore(
+                capturesDirectory: fixture.capturesURL,
+                indexDirectory: fixture.indexURL,
+                nowProvider: { Self.fixedNow }
+            )
+            let stats = await store.refreshNow()
+            #expect(stats.totalChunks == 1)
+
+            let indexFile = await store.indexFileURL
+            let staleTemp = fixture.indexURL.appendingPathComponent(".index.bin.tmp.stale-test")
+            try Data("temp".utf8).write(to: staleTemp)
+            #expect(chmod(fixture.indexURL.path, 0o755) == 0)
+            #expect(chmod(indexFile.path, 0o644) == 0)
+            #expect(chmod(staleTemp.path, 0o644) == 0)
+
+            await store.deleteIndex()
+            #expect(!FileManager.default.fileExists(atPath: indexFile.path))
+            #expect(!FileManager.default.fileExists(atPath: staleTemp.path))
+            #expect(!FileManager.default.fileExists(atPath: fixture.indexURL.path))
+        }
+
+        // 2. Symlinked index.bin inside indexDirectory must NOT traverse or delete an outside target file.
+        do {
+            let fixture = try TempMemoryFixture()
+            defer { fixture.remove() }
+
+            let outsideTarget = fixture.rootURL.appendingPathComponent("outside-precious.txt")
+            try Data("must-survive".utf8).write(to: outsideTarget)
+
+            try FileManager.default.createDirectory(at: fixture.indexURL, withIntermediateDirectories: true)
+            #expect(chmod(fixture.indexURL.path, 0o700) == 0)
+            let symlinkIndex = fixture.indexURL.appendingPathComponent("index.bin")
+            try FileManager.default.createSymbolicLink(at: symlinkIndex, withDestinationURL: outsideTarget)
+
+            let store = LocalTranscriptedMemoryStore(
+                capturesDirectory: fixture.capturesURL,
+                indexDirectory: fixture.indexURL,
+                nowProvider: { Self.fixedNow }
+            )
+            await store.deleteIndex()
+            #expect(FileManager.default.fileExists(atPath: outsideTarget.path))
+            #expect((try? String(contentsOf: outsideTarget, encoding: .utf8)) == "must-survive")
+        }
+
+        // 3. Symlinked indexDirectory must NOT traverse or delete files inside the target directory.
+        do {
+            let fixture = try TempMemoryFixture()
+            defer { fixture.remove() }
+
+            let outsideDir = fixture.rootURL.appendingPathComponent("outside-dir", isDirectory: true)
+            try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+            let outsideIndex = outsideDir.appendingPathComponent("index.bin")
+            try Data("must-survive-dir".utf8).write(to: outsideIndex)
+
+            try FileManager.default.createSymbolicLink(at: fixture.indexURL, withDestinationURL: outsideDir)
+
+            let store = LocalTranscriptedMemoryStore(
+                capturesDirectory: fixture.capturesURL,
+                indexDirectory: fixture.indexURL,
+                nowProvider: { Self.fixedNow }
+            )
+            await store.deleteIndex()
+            #expect(FileManager.default.fileExists(atPath: outsideIndex.path))
+            #expect((try? String(contentsOf: outsideIndex, encoding: .utf8)) == "must-survive-dir")
+        }
+
+        // 4. Directory at index.bin path must NEVER be recursively deleted.
+        do {
+            let fixture = try TempMemoryFixture()
+            defer { fixture.remove() }
+
+            let nestedDir = fixture.indexURL.appendingPathComponent("index.bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+            let innerFile = nestedDir.appendingPathComponent("keep.txt")
+            try Data("keep".utf8).write(to: innerFile)
+
+            let store = LocalTranscriptedMemoryStore(
+                capturesDirectory: fixture.capturesURL,
+                indexDirectory: fixture.indexURL,
+                nowProvider: { Self.fixedNow }
+            )
+            await store.deleteIndex()
+            #expect(FileManager.default.fileExists(atPath: innerFile.path))
+        }
+    }
+
+    @Test("Default embeddingModelIdentifier aligns with GGUF filename and nil embedder preserves loaded modelFingerprint")
+    func consistentModelIdentifierAndFingerprintPreservation() async throws {
+        let defaultClient = LocalLlamaEmbeddingClient(
+            configuration: LocalLlamaEmbeddingConfiguration(enabled: false, manageSubprocess: false)
+        )
+        #expect(defaultClient.embeddingModelIdentifier == "embeddinggemma-2-Q8_0.gguf")
+
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-26-k8s.md",
+            content: "Kubernetes staging deployment verification runs every Thursday afternoon."
+        )
+
+        // Persist index with a custom model identifier.
+        let customModel = MockEmbeddingProvider(modelIdentifier: "custom-embed-v9.gguf", vectorDimension: 4)
+        let writerStore = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: customModel,
+            nowProvider: { Self.fixedNow }
+        )
+        let firstStats = await writerStore.refreshNow()
+        #expect(firstStats.embeddedChunks == 1)
+
+        // Add a second file and refresh with embeddingClient == nil (forces a re-persist without an embedder).
+        try fixture.writeCapture(
+            lane: "dictations",
+            name: "2026-11-27-travel.md",
+            content: "Confirm the Austin conference flight itinerary before Thursday evening."
+        )
+        let nilEmbedderStore = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil,
+            nowProvider: { Self.fixedNow }
+        )
+        let nilStats = await nilEmbedderStore.refreshNow()
+        #expect(nilStats.scannedFiles == 2)
+        #expect(nilStats.skippedUnchangedFiles == 1)
+        #expect(nilStats.reparsedFiles == 1)
+        #expect(nilStats.embeddedChunks == 1)
+
+        // Relaunch with the original customModel: its preserved fingerprint must keep the first chunk's vector
+        // intact and only backfill the newly added second chunk!
+        let customModelAgain = MockEmbeddingProvider(modelIdentifier: "custom-embed-v9.gguf", vectorDimension: 4)
+        let reloadedStore = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: customModelAgain,
+            nowProvider: { Self.fixedNow }
+        )
+        let backfillStats = await reloadedStore.refreshNow()
+        #expect(backfillStats.skippedUnchangedFiles == 2)
+        #expect(backfillStats.embeddedChunks == 2)
+        #expect(await customModelAgain.embeddedTextCount == 1)
+    }
+
+    @Test("LocalLlamaEmbeddingClient stop/resume launch-token guard prevents cancelled launch from clobbering new launch")
+    func embeddingClientStopResumeLaunchTokenGuard() async throws {
+        actor HealthGate {
+            private var healthCallCount = 0
+            private var firstHealthEntered = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            private var firstHealthRelease: CheckedContinuation<Void, Never>?
+
+            func waitForFirstHealth() async {
+                if firstHealthEntered { return }
+                await withCheckedContinuation { continuation in
+                    enteredWaiter = continuation
+                }
+            }
+
+            func releaseFirstHealth() {
+                if let release = firstHealthRelease {
+                    firstHealthRelease = nil
+                    release.resume()
+                }
+            }
+
+            func handle(_ request: URLRequest) async throws -> (Data, URLResponse) {
+                let url = request.url!
+                if url.path == "/health" {
+                    healthCallCount += 1
+                    let callNumber = healthCallCount
+                    if callNumber == 1 {
+                        firstHealthEntered = true
+                        if let waiter = enteredWaiter {
+                            enteredWaiter = nil
+                            waiter.resume()
+                        }
+                        await withCheckedContinuation { continuation in
+                            firstHealthRelease = continuation
+                        }
+                        let response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!
+                        return (Data("loading".utf8), response)
+                    }
+                    let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data("{\"status\":\"ok\"}".utf8), response)
+                }
+
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"[{"index":0,"embedding":[[0.6,0.8]]}]"#.utf8), response)
+            }
+        }
+
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        let fakeBinary = fixture.rootURL.appendingPathComponent("fake-llama-server.sh")
+        try Data("#!/bin/sh\nsleep 10\n".utf8).write(to: fakeBinary)
+        #expect(chmod(fakeBinary.path, 0o700) == 0)
+
+        let fakeModel = fixture.rootURL.appendingPathComponent("embeddinggemma-2-Q8_0.gguf")
+        try Data("gguf".utf8).write(to: fakeModel)
+
+        let gate = HealthGate()
+        let client = LocalLlamaEmbeddingClient(
+            configuration: LocalLlamaEmbeddingConfiguration(
+                enabled: true,
+                manageSubprocess: true,
+                port: 17_881,
+                binaryURL: fakeBinary,
+                modelURL: fakeModel
+            ),
+            requestExecutor: { request in
+                try await gate.handle(request)
+            }
+        )
+
+        // Start launch #1, wait until it is suspended in its first /health probe.
+        let launch1Task = Task {
+            await client.embed("first attempt", timeout: .seconds(2))
+        }
+        await gate.waitForFirstHealth()
+
+        // Stop and resume, then run launch #2 which immediately becomes healthy and embeds.
+        await client.stop()
+        await client.resume()
+        let launch2Vector = await client.embed("second attempt", timeout: .seconds(2))
+        #expect(launch2Vector != nil)
+
+        // Now release launch #1's stale /health probe so its teardown/defer runs.
+        await gate.releaseFirstHealth()
+        _ = await launch1Task.value
+
+        // Launch #1's cancellation cleanup must NOT have clobbered launch #2's ready state or child process.
+        let followUpVector = await client.embed("third attempt", timeout: .milliseconds(200))
+        let unwrapped = try #require(followUpVector)
+        #expect(unwrapped.count == 2)
+        #expect(abs(unwrapped[0] - 0.6) < 1e-5)
+
+        await client.stop()
     }
 }

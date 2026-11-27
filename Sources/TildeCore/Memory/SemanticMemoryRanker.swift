@@ -180,22 +180,31 @@ public enum SemanticMemoryRanker {
                 halfLifeDays: policy.recencyHalfLifeDays
             )
 
-            if let queryVec = normalizedQueryEmbedding,
-               let candidateVec = candidate.embedding,
-               candidateVec.count == queryVec.count,
-               let cosine = cosineSimilarity(queryVec, candidateVec) {
-                let semantic = max(0.0, cosine)
-                guard semantic >= policy.minimumSemanticSimilarity
-                        || (semantic >= 0.20 && lexical >= policy.minimumHybridLexicalOverride) else {
-                    continue
+            if let queryVec = normalizedQueryEmbedding {
+                if let candidateVec = candidate.embedding,
+                   candidateVec.count == queryVec.count,
+                   let cosine = cosineSimilarity(queryVec, candidateVec) {
+                    let semantic = max(0.0, cosine)
+                    guard semantic >= policy.minimumSemanticSimilarity
+                            || (semantic >= 0.20 && lexical >= policy.minimumHybridLexicalOverride) else {
+                        continue
+                    }
+                    anyUsedSemantic = true
+                    let combined = (policy.embeddingWeight * semantic)
+                        + (policy.lexicalWeight * lexical)
+                        + (policy.recencyWeight * recency)
+                    scored.append(ScoredCandidate(chunk: candidate.chunk, score: combined))
+                } else {
+                    // Query embedding is present, but this chunk lacks a compatible embedding
+                    // (e.g., partial backfill). Score on the hybrid scale with semantic = 0 so it
+                    // cannot outrank real semantic matches or distort the relative floor.
+                    guard lexical >= policy.minimumHybridLexicalOverride else { continue }
+                    let combined = (policy.lexicalWeight * lexical)
+                        + (policy.recencyWeight * recency)
+                    scored.append(ScoredCandidate(chunk: candidate.chunk, score: combined))
                 }
-                anyUsedSemantic = true
-                let combined = (policy.embeddingWeight * semantic)
-                    + (policy.lexicalWeight * lexical)
-                    + (policy.recencyWeight * recency)
-                scored.append(ScoredCandidate(chunk: candidate.chunk, score: combined))
             } else {
-                // Fast lexical + recency fallback when embeddings are unavailable.
+                // Fast lexical + recency fallback when no query embedding is available.
                 guard lexical >= policy.minimumLexicalScore else { continue }
                 let combined = (policy.lexicalOnlyLexicalWeight * lexical)
                     + (policy.lexicalOnlyRecencyWeight * recency)

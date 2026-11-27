@@ -35,11 +35,12 @@ actor LocalTranscriptedMemoryStore {
     private static let maxManifestJSONBytes = 32 * 1024 * 1024
     private static let maxIndexFileBytes: Int64 = 64 * 1024 * 1024
     private static let maxEmbeddingDimension = 16_384
-    private static let defaultEmbeddingModelIdentifier = "embeddinggemma-2-q8_0"
+    private static let defaultEmbeddingModelIdentifier = "embeddinggemma-2-Q8_0.gguf"
 
     private struct DecodedIndex {
         let records: [String: InMemoryFileRecord]
         let dimension: Int?
+        let modelFingerprint: UInt64
         let invalidatedVectors: Bool
     }
 
@@ -102,9 +103,11 @@ actor LocalTranscriptedMemoryStore {
     private var isCacheCleared = false
     private(set) var isEnabled = true
     private var activeEmbeddingDimension: Int?
+    private var loadedModelFingerprint: UInt64?
     private var needsPersistAfterLoad = false
     private var mutationEpoch: UInt64 = 0
     private var activeRefreshTask: Task<TranscriptedMemoryRefreshStats, Never>?
+    private var activeRefreshToken: UUID?
 
     init(
         capturesDirectory: URL = LocalTranscriptedMemoryStore.defaultCapturesDirectory(),
@@ -162,10 +165,17 @@ actor LocalTranscriptedMemoryStore {
     ///   RAM and `index.bin`, and stops the embedding helper).
     func setEnabled(_ enabled: Bool) async {
         if enabled {
+            if isEnabled {
+                isCacheCleared = false
+                await embeddingClient?.resume()
+                if !isEnabled {
+                    await embeddingClient?.stop()
+                }
+                return
+            }
+            let epoch = mutationEpoch
             isEnabled = true
             isCacheCleared = false
-            mutationEpoch &+= 1
-            let epoch = mutationEpoch
             await embeddingClient?.resume()
             if mutationEpoch != epoch || !isEnabled {
                 await embeddingClient?.stop()
@@ -183,6 +193,8 @@ actor LocalTranscriptedMemoryStore {
         isCacheCleared = false
         guard activeRefreshTask == nil else { return }
         let epoch = mutationEpoch
+        let token = UUID()
+        activeRefreshToken = token
         activeRefreshTask = Task(priority: .utility) { [weak self] in
             guard let self else {
                 return TranscriptedMemoryRefreshStats(
@@ -194,7 +206,7 @@ actor LocalTranscriptedMemoryStore {
                     embeddedChunks: 0
                 )
             }
-            return await self.performRefresh(expectedEpoch: epoch)
+            return await self.performRefresh(expectedEpoch: epoch, token: token)
         }
     }
 
@@ -208,6 +220,8 @@ actor LocalTranscriptedMemoryStore {
             return await existing.value
         }
         let epoch = mutationEpoch
+        let token = UUID()
+        activeRefreshToken = token
         let task = Task(priority: .utility) { [weak self] in
             guard let self else {
                 return TranscriptedMemoryRefreshStats(
@@ -219,7 +233,7 @@ actor LocalTranscriptedMemoryStore {
                     embeddedChunks: 0
                 )
             }
-            return await self.performRefresh(expectedEpoch: epoch)
+            return await self.performRefresh(expectedEpoch: epoch, token: token)
         }
         activeRefreshTask = task
         return await task.value
@@ -296,21 +310,24 @@ actor LocalTranscriptedMemoryStore {
         mutationEpoch &+= 1
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
+        activeRefreshToken = nil
         fileRecords.removeAll()
         flatCandidates.removeAll()
         hasAnyEmbeddings = false
         hasLoadedFromDisk = false
         isCacheCleared = true
         activeEmbeddingDimension = nil
+        loadedModelFingerprint = nil
         needsPersistAfterLoad = false
     }
 
     // MARK: - Incremental Indexing Pipeline
 
-    private func performRefresh(expectedEpoch: UInt64) async -> TranscriptedMemoryRefreshStats {
+    private func performRefresh(expectedEpoch: UInt64, token: UUID) async -> TranscriptedMemoryRefreshStats {
         defer {
-            if mutationEpoch == expectedEpoch {
+            if activeRefreshToken == token {
                 activeRefreshTask = nil
+                activeRefreshToken = nil
             }
         }
 
@@ -739,9 +756,13 @@ actor LocalTranscriptedMemoryStore {
     // MARK: - Owner-Only Binary Persistence (`0700` dir / `0600` file)
 
     private func currentModelFingerprint() -> UInt64 {
-        let identifier = embeddingClient?.embeddingModelIdentifier
-            ?? Self.defaultEmbeddingModelIdentifier
-        return Self.fnv1a64(identifier)
+        if let client = embeddingClient {
+            return Self.fnv1a64(client.embeddingModelIdentifier)
+        }
+        if let loadedModelFingerprint {
+            return loadedModelFingerprint
+        }
+        return Self.fnv1a64(Self.defaultEmbeddingModelIdentifier)
     }
 
     static func fnv1a64(_ input: String) -> UInt64 {
@@ -850,7 +871,8 @@ actor LocalTranscriptedMemoryStore {
 
         guard isEnabled, mutationEpoch == expectedEpoch else { return }
 
-        let tempURL = indexDirectory.appendingPathComponent(".index.bin.tmp.\(UUID().uuidString)")
+        let tempName = ".index.bin.tmp.\(UUID().uuidString)"
+        let tempURL = indexDirectory.appendingPathComponent(tempName)
         guard let handle = SecureLocalStorage.openFileForReadingAndAppending(at: tempURL) else {
             return
         }
@@ -860,17 +882,17 @@ actor LocalTranscriptedMemoryStore {
             try handle.close()
         } catch {
             try? handle.close()
-            forceRemoveFile(at: tempURL)
+            removePersistedFile(named: tempName)
             return
         }
 
         guard isEnabled, mutationEpoch == expectedEpoch else {
-            forceRemoveFile(at: tempURL)
+            removePersistedFile(named: tempName)
             return
         }
 
         if !SecureLocalStorage.replaceOwnerOnlyFile(at: indexFileURL, with: tempURL) {
-            forceRemoveFile(at: tempURL)
+            removePersistedFile(named: tempName)
         }
     }
 
@@ -887,7 +909,7 @@ actor LocalTranscriptedMemoryStore {
         guard sizeValid else {
             try? handle.close()
             if isEnabled && mutationEpoch == expectedEpoch {
-                forceRemoveFile(at: indexFileURL)
+                removePersistedFile(named: Self.indexFileName)
             }
             return
         }
@@ -903,13 +925,14 @@ actor LocalTranscriptedMemoryStore {
                   expectedModelFingerprint: expectedFingerprint
               ) else {
             // Corrupt, truncated, or older-version index file: discard cleanly so next refresh rebuilds.
-            forceRemoveFile(at: indexFileURL)
+            removePersistedFile(named: Self.indexFileName)
             return
         }
 
         guard isEnabled, mutationEpoch == expectedEpoch else { return }
         fileRecords = decoded.records
         activeEmbeddingDimension = decoded.dimension
+        loadedModelFingerprint = decoded.modelFingerprint
         needsPersistAfterLoad = decoded.invalidatedVectors
         rebuildFlatCandidates()
     }
@@ -1021,34 +1044,148 @@ actor LocalTranscriptedMemoryStore {
         return DecodedIndex(
             records: records,
             dimension: resolvedDimension,
+            modelFingerprint: storedFingerprint,
             invalidatedVectors: invalidatedAny
         )
     }
 
+    /// Removes `index.bin`, any stale `.index.bin.tmp.*` files, and an empty `indexDirectory`
+    /// strictly via descriptor-based `O_NOFOLLOW` traversal. Never follows symlinks, never
+    /// deletes entries outside an owner-owned real directory, and never performs recursive removal.
     private func removePersistedFiles() {
-        forceRemoveFile(at: indexFileURL)
-        if let contents = try? FileManager.default.contentsOfDirectory(
-            at: indexDirectory,
-            includingPropertiesForKeys: nil
-        ) {
-            for item in contents where item.lastPathComponent.hasPrefix(".index.bin.tmp.") {
-                forceRemoveFile(at: item)
+        guard let opened = Self.openExistingOwnerOwnedDirectoryWithParent(at: indexDirectory) else {
+            return
+        }
+        let parentFD = opened.parentFD
+        let dirFD = opened.dirFD
+        let leafName = opened.leafName
+
+        var dirClosed = false
+        defer {
+            if !dirClosed {
+                close(dirFD)
+            }
+            close(parentFD)
+        }
+
+        guard flock(dirFD, LOCK_EX) == 0 else { return }
+        var dirInfo = stat()
+        guard fstat(dirFD, &dirInfo) == 0,
+              dirInfo.st_mode & S_IFMT == S_IFDIR,
+              dirInfo.st_uid == getuid(),
+              dirInfo.st_nlink > 0 else {
+            return
+        }
+
+        Self.unlinkOwnerOwnedRegularFile(named: Self.indexFileName, in: dirFD)
+
+        let dupFD = dup(dirFD)
+        if dupFD >= 0 {
+            if let dirStream = fdopendir(dupFD) {
+                defer { closedir(dirStream) }
+                var tempNames: [String] = []
+                while let entryPtr = readdir(dirStream) {
+                    var entry = entryPtr.pointee
+                    let nameLength = Int(entry.d_namlen)
+                    let name: String = withUnsafeBytes(of: &entry.d_name) { rawBuffer in
+                        let count = min(nameLength, rawBuffer.count)
+                        return String(decoding: rawBuffer.prefix(count), as: UTF8.self)
+                    }
+                    if name.hasPrefix(".index.bin.tmp.") {
+                        tempNames.append(name)
+                    }
+                }
+                for name in tempNames {
+                    Self.unlinkOwnerOwnedRegularFile(named: name, in: dirFD)
+                }
+            } else {
+                close(dupFD)
             }
         }
-        _ = rmdir(indexDirectory.path)
+
+        close(dirFD)
+        dirClosed = true
+        _ = unlinkat(parentFD, leafName, AT_REMOVEDIR)
     }
 
-    /// Deletes a persisted file, falling back to direct `unlink` / `FileManager.removeItem`
-    /// if `SecureLocalStorage.removeOwnerOnlyFile` fails (for instance due to mode drift),
-    /// so a user privacy wipe always deletes `index.bin`.
-    private func forceRemoveFile(at url: URL) {
-        if SecureLocalStorage.removeOwnerOnlyFile(at: url) {
+    private func removePersistedFile(named leafName: String) {
+        guard let opened = Self.openExistingOwnerOwnedDirectoryWithParent(at: indexDirectory) else {
             return
         }
-        if unlink(url.path) == 0 || errno == ENOENT {
+        defer {
+            close(opened.dirFD)
+            close(opened.parentFD)
+        }
+        guard flock(opened.dirFD, LOCK_EX) == 0 else { return }
+        Self.unlinkOwnerOwnedRegularFile(named: leafName, in: opened.dirFD)
+    }
+
+    /// Walks path components from `/` using `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+    /// without creating missing directories, returning descriptors for the penultimate parent and
+    /// validated owner-owned leaf directory.
+    private static func openExistingOwnerOwnedDirectoryWithParent(
+        at directory: URL
+    ) -> (parentFD: Int32, dirFD: Int32, leafName: String)? {
+        let components = directory.path.split(separator: "/").map(String.init)
+        guard directory.isFileURL,
+              !components.isEmpty,
+              !components.contains(where: { $0 == "." || $0 == ".." }) else {
+            return nil
+        }
+
+        var parent = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parent >= 0 else { return nil }
+
+        for index in 0..<(components.count - 1) {
+            let component = components[index]
+            let child = openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            close(parent)
+            guard child >= 0 else { return nil }
+            var info = stat()
+            guard fstat(child, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFDIR else {
+                close(child)
+                return nil
+            }
+            parent = child
+        }
+
+        let leafName = components[components.count - 1]
+        let leafFD = openat(parent, leafName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard leafFD >= 0 else {
+            close(parent)
+            return nil
+        }
+
+        var leafInfo = stat()
+        guard fstat(leafFD, &leafInfo) == 0,
+              leafInfo.st_mode & S_IFMT == S_IFDIR,
+              leafInfo.st_uid == getuid() else {
+            close(leafFD)
+            close(parent)
+            return nil
+        }
+
+        return (parentFD: parent, dirFD: leafFD, leafName: leafName)
+    }
+
+    /// Unlinks `leafName` inside `dirFD` ONLY if `fstatat(..., AT_SYMLINK_NOFOLLOW)` confirms
+    /// it is an owner-owned regular file (never follows symlinks, never unlinks directories).
+    /// Tolerates file mode drift (e.g. `0644`) so user privacy wipes still remove `index.bin`.
+    private static func unlinkOwnerOwnedRegularFile(named leafName: String, in dirFD: Int32) {
+        guard !leafName.isEmpty,
+              leafName != ".",
+              leafName != "..",
+              !leafName.contains("/") else {
             return
         }
-        try? FileManager.default.removeItem(at: url)
+        var info = stat()
+        guard fstatat(dirFD, leafName, &info, AT_SYMLINK_NOFOLLOW) == 0,
+              info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == getuid() else {
+            return
+        }
+        _ = unlinkat(dirFD, leafName, 0)
     }
 
     private func appendUInt32LE(_ value: UInt32, to data: inout Data) {

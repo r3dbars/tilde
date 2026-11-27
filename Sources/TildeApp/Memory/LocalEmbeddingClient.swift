@@ -16,7 +16,7 @@ protocol LocalEmbeddingProviding: Sendable {
 }
 
 extension LocalEmbeddingProviding {
-    var embeddingModelIdentifier: String { "embeddinggemma-2-q8_0" }
+    var embeddingModelIdentifier: String { "embeddinggemma-2-Q8_0.gguf" }
 
     func embedBatch(_ texts: [String], timeout: Duration) async -> [[Float]?] {
         var results: [[Float]?] = []
@@ -111,6 +111,14 @@ private final class ManagedEmbeddingProcessBox: @unchecked Sendable {
         return current
     }
 
+    func takeIfMatching(_ expected: Process) -> Process? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard process === expected else { return nil }
+        process = nil
+        return expected
+    }
+
     deinit {
         if let current = take() {
             LlamaServerProcessHost.shutDownNow(current)
@@ -144,6 +152,7 @@ actor LocalLlamaEmbeddingClient: LocalEmbeddingProviding {
     private let processBox = ManagedEmbeddingProcessBox()
     private var subprocessState: SubprocessState = .idle
     private var startupTask: Task<Bool, Never>?
+    private var startupToken: UUID?
     private var isStopped = false
 
     init(
@@ -165,7 +174,7 @@ actor LocalLlamaEmbeddingClient: LocalEmbeddingProviding {
 
     nonisolated var embeddingModelIdentifier: String {
         let name = configuration.modelURL.lastPathComponent
-        return name.isEmpty ? "embeddinggemma-2-q8_0" : name
+        return name.isEmpty ? "embeddinggemma-2-Q8_0.gguf" : name
     }
 
     /// Loopback-only arguments for a managed `llama-server --embedding` child.
@@ -254,6 +263,7 @@ actor LocalLlamaEmbeddingClient: LocalEmbeddingProviding {
         isStopped = true
         startupTask?.cancel()
         startupTask = nil
+        startupToken = nil
         subprocessState = .idle
         if let child = processBox.take() {
             await Task.detached(priority: .utility) {
@@ -387,9 +397,11 @@ actor LocalLlamaEmbeddingClient: LocalEmbeddingProviding {
         }
 
         subprocessState = .starting
+        let token = UUID()
+        startupToken = token
         let task = Task<Bool, Never> { [weak self] in
             guard let self else { return false }
-            return await self.launchAndWaitForHealth()
+            return await self.launchAndWaitForHealth(token: token)
         }
         startupTask = task
 
@@ -404,10 +416,17 @@ actor LocalLlamaEmbeddingClient: LocalEmbeddingProviding {
             && fm.isReadableFile(atPath: configuration.modelURL.path)
     }
 
-    private func launchAndWaitForHealth() async -> Bool {
-        defer { startupTask = nil }
-        guard !isStopped, !Task.isCancelled else {
-            subprocessState = .idle
+    private func launchAndWaitForHealth(token: UUID) async -> Bool {
+        defer {
+            if startupToken == token {
+                startupTask = nil
+                startupToken = nil
+            }
+        }
+        guard !isStopped, !Task.isCancelled, startupToken == token else {
+            if startupToken == token {
+                subprocessState = .idle
+            }
             return false
         }
 
@@ -430,7 +449,9 @@ actor LocalLlamaEmbeddingClient: LocalEmbeddingProviding {
         do {
             try child.run()
         } catch {
-            subprocessState = .failed(Date())
+            if startupToken == token {
+                subprocessState = .failed(Date())
+            }
             return false
         }
 
@@ -439,24 +460,54 @@ actor LocalLlamaEmbeddingClient: LocalEmbeddingProviding {
         // Poll loopback `/health` up to ~4 seconds while checking process liveness.
         let attempts = 20
         for _ in 0..<attempts {
-            guard !isStopped, !Task.isCancelled, child.isRunning else {
-                _ = processBox.take().map(LlamaServerProcessHost.shutDownNow)
-                subprocessState = .failed(Date())
+            guard !isStopped, !Task.isCancelled, startupToken == token else {
+                if let ownedChild = processBox.takeIfMatching(child) {
+                    await Task.detached(priority: .utility) {
+                        LlamaServerProcessHost.shutDownNow(ownedChild)
+                    }.value
+                }
+                if startupToken == token {
+                    subprocessState = .idle
+                }
+                return false
+            }
+            guard child.isRunning else {
+                if let ownedChild = processBox.takeIfMatching(child) {
+                    await Task.detached(priority: .utility) {
+                        LlamaServerProcessHost.shutDownNow(ownedChild)
+                    }.value
+                }
+                if startupToken == token {
+                    subprocessState = .failed(Date())
+                }
                 return false
             }
             if await probeHealth() {
+                guard !isStopped, !Task.isCancelled, startupToken == token else {
+                    if let ownedChild = processBox.takeIfMatching(child) {
+                        await Task.detached(priority: .utility) {
+                            LlamaServerProcessHost.shutDownNow(ownedChild)
+                        }.value
+                    }
+                    if startupToken == token {
+                        subprocessState = .idle
+                    }
+                    return false
+                }
                 subprocessState = .ready
                 return true
             }
             try? await Task.sleep(for: .milliseconds(200))
         }
 
-        if let current = processBox.take() {
+        if let ownedChild = processBox.takeIfMatching(child) {
             await Task.detached(priority: .utility) {
-                LlamaServerProcessHost.shutDownNow(current)
+                LlamaServerProcessHost.shutDownNow(ownedChild)
             }.value
         }
-        subprocessState = .failed(Date())
+        if startupToken == token {
+            subprocessState = .failed(Date())
+        }
         return false
     }
 

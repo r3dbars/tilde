@@ -429,6 +429,58 @@ struct TranscriptedMemoryTests {
         #expect(matchedResults[0].text == strongMatch.chunk.text)
     }
 
+    @Test("Mixed embedded and unembedded chunks use consistent hybrid scale when query embedding is present")
+    func mixedEmbeddedAndUnembeddedChunksUseHybridScale() {
+        let queryEmbedding = SemanticMemoryRanker.l2Normalize([1.0, 0.0, 0.0])
+
+        let semanticMatch = IndexedMemoryChunk(
+            chunk: TranscriptedMemoryChunk(
+                id: "embedded-match",
+                sourceKind: .meeting,
+                dateISO: "2026-11-26",
+                text: "Confirmed quarterly rollout timeline for cluster infrastructure upgrades next week.",
+                salientTerms: ["confirmed", "quarterly", "rollout", "timeline", "cluster", "infrastructure", "upgrades"]
+            ),
+            embedding: SemanticMemoryRanker.l2Normalize([0.85, 0.527, 0.0])
+        )
+        let unembeddedStrongLexical = IndexedMemoryChunk(
+            chunk: TranscriptedMemoryChunk(
+                id: "unembedded-strong",
+                sourceKind: .writing,
+                dateISO: "2026-11-27",
+                text: "Kubernetes staging deployment rollout checklist with load test verification and rollback thresholds.",
+                salientTerms: ["kubernetes", "staging", "deployment", "rollout", "checklist", "load", "test", "verification", "rollback"]
+            ),
+            embedding: nil
+        )
+        let unembeddedWeakLexical = IndexedMemoryChunk(
+            chunk: TranscriptedMemoryChunk(
+                id: "unembedded-weak",
+                sourceKind: .dictation,
+                dateISO: "2026-11-27",
+                text: "General weekly notes mentioning rollout alongside unrelated grocery items and errands.",
+                salientTerms: ["general", "weekly", "notes", "mentioning", "rollout", "alongside", "grocery", "errands"]
+            ),
+            embedding: nil
+        )
+
+        let results = SemanticMemoryRanker.rank(
+            query: "kubernetes staging deployment rollout checklist",
+            queryEmbedding: queryEmbedding,
+            candidates: [unembeddedStrongLexical, unembeddedWeakLexical, semanticMatch],
+            referenceDateISO: "2026-11-27"
+        )
+
+        // The real semantic match must outrank the partially backfilled unembedded chunk
+        // (semantic=0 on hybrid scale caps unembedded score below lexicalWeight + recencyWeight = 0.28).
+        #expect(!results.isEmpty)
+        #expect(results[0].text == semanticMatch.chunk.text)
+        #expect(!results.contains(where: { $0.text == unembeddedWeakLexical.chunk.text }))
+        for item in results where item.text == unembeddedStrongLexical.chunk.text {
+            #expect(item.score < results[0].score)
+        }
+    }
+
     // MARK: - CloudPausePromptBuilder
 
     @Test("Builds scrubbed empty-cursor and pause-escalation prompts targeting gpt-6.2-sol")
@@ -466,6 +518,8 @@ struct TranscriptedMemoryTests {
         #expect(emptyPrompt.includedMemoryCount == 1)
         #expect(emptyPrompt.systemInstructions.contains("4-10 words"))
         #expect(emptyPrompt.systemInstructions.contains("NO quotes"))
+        #expect(emptyPrompt.systemInstructions.contains("Never output \u{27E8}redacted:...\u{27E9} placeholders"))
+        #expect(emptyPrompt.systemInstructions.contains("Begin with a single space if starting a new word; no space if completing the current word."))
         #expect(emptyPrompt.userPrompt.contains("CursorState: empty_cursor"))
         #expect(emptyPrompt.userPrompt.contains("Memories"))
         // Secrets and PII must be scrubbed across scene, windowTitle, and memories.
@@ -686,20 +740,24 @@ struct TranscriptedMemoryTests {
         #expect(!refPrompt.combinedPrompt.contains("EXAMPLE"))
     }
 
-    @Test("Scrubs local POSIX user file paths to ⟨redacted:path⟩ and rejects PII/paths in model output")
+    @Test("Scrubs local POSIX user file paths to ⟨redacted:path⟩ and rejects PII/paths/placeholders in model output")
     func scrubsLocalPathsAndRejectsOutputPII() {
         let prompt = CloudPausePromptBuilder.build(
             requestKind: .pauseEscalation,
-            textBeforeCursor: "Open /Users/alice/secret/project and /home/bob/.config/keys.json but keep https://example.com/home/docs ",
+            textBeforeCursor: "Open /Users/alice/secret/project, /System/Volumes/Data/Users/alice/vault.txt, /Volumes/Macintosh/Users/bob/notes.md, /users/charlie/private.md, and /home/bob/.config/keys.json but keep https://example.com/home/docs ",
             register: .prose
         )
         #expect(!prompt.combinedPrompt.contains("/Users/alice"))
         #expect(!prompt.combinedPrompt.contains("secret/project"))
+        #expect(!prompt.combinedPrompt.contains("/System/Volumes/Data/Users/alice"))
+        #expect(!prompt.combinedPrompt.contains("vault.txt"))
+        #expect(!prompt.combinedPrompt.contains("/Volumes/Macintosh/Users/bob"))
+        #expect(!prompt.combinedPrompt.contains("/users/charlie"))
         #expect(!prompt.combinedPrompt.contains("/home/bob"))
         #expect(prompt.combinedPrompt.contains("\u{27E8}redacted:path\u{27E9}"))
         #expect(prompt.combinedPrompt.contains("https://example.com/home/docs"))
 
-        // Model output checks use strict `.forPersistence`: emails, phones, and local paths fail closed.
+        // Model output checks use strict `.forPersistence`: emails, phones, local paths, and redaction placeholders fail closed.
         #expect(
             CloudPausePromptBuilder.cleanAndSliceCloudOutput(
                 raw: "email me at alice@example.com tomorrow",
@@ -720,6 +778,57 @@ struct TranscriptedMemoryTests {
                 textBeforeCursor: "",
                 isEmptyCursor: true
             ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "check /System/Volumes/Data/Users/alice/notes.md",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "check /Volumes/Macintosh/Users/alice/notes.md",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "check /users/alice/notes.md",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        // Redaction placeholders echoed by the model must NEVER become ghost text.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "send it to \u{27E8}redacted:email\u{27E9}",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "[REDACTED:path]",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "use (redacted) or <redacted> or {redacted} here",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        // Normal English usage of the word "redacted" without placeholder delimiters stays allowed.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "the redacted report looks ready",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "the redacted report looks ready"
         )
     }
 
@@ -776,6 +885,33 @@ struct TranscriptedMemoryTests {
                 textBeforeCursor: "Sounds good.",
                 isEmptyCursor: false
             ) == " See you Thursday"
+        )
+
+        // Leading-whitespace disagreement in speculative prefix slicing must return nil.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "row at noon",
+                textBeforeCursor: "tomor ",
+                isEmptyCursor: false,
+                baselineTextBeforeCursor: "tomor"
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: " tomorrow",
+                textBeforeCursor: "see yout",
+                isEmptyCursor: false,
+                baselineTextBeforeCursor: "see you"
+            ) == nil
+        )
+        // Matching leading whitespace + partial word still slices cleanly.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: " tomorrow",
+                textBeforeCursor: "see you t",
+                isEmptyCursor: false,
+                baselineTextBeforeCursor: "see you"
+            ) == "omorrow"
         )
     }
 
