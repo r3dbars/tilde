@@ -1,5 +1,14 @@
 import Foundation
 
+/// Which suggestion tier a completion request asks the app to run.
+/// Older input methods omit this field; `GhostBrainRequest.effectiveKind`
+/// defaults absent values to `.standard` for full backward compatibility.
+public enum GhostBrainRequestKind: String, Codable, Equatable, Sendable {
+    case standard
+    case emptyCursor = "empty-cursor"
+    case pauseEscalation = "pause-escalation"
+}
+
 /// The only messages exchanged between Tilde and its input method.
 /// Completion context remains memory-only. Personal History events are the
 /// explicit local-persistence payload and are never sent off-device.
@@ -30,25 +39,31 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     /// echoes it on every response line so a receipt can be matched to the
     /// opportunity it answers; it carries no meaning beyond identity.
     public let opportunityID: String?
+    /// Tier selector for hybrid pause completion (`nil` means `.standard` so
+    /// older peers remain 100% wire-compatible).
+    public let requestKind: GhostBrainRequestKind?
 
     public var supportsStreamingResponses: Bool { streamResponses == true }
+    public var effectiveKind: GhostBrainRequestKind { requestKind ?? .standard }
 
     public init(
         context: String,
         app: String?,
         fieldSessionIdentifier: String? = nil,
         experimentArm: String? = nil,
-        opportunityID: String? = nil
+        opportunityID: String? = nil,
+        requestKind: GhostBrainRequestKind? = nil
     ) {
         self.v = Self.version
         self.context = context
         self.app = app
         self.personalHistoryEvents = nil
         self.screenMemoryEvent = nil
-        self.streamResponses = true
+        self.streamResponses = (requestKind == nil || requestKind == .standard)
         self.fieldSessionIdentifier = fieldSessionIdentifier
         self.experimentArm = experimentArm
         self.opportunityID = opportunityID
+        self.requestKind = requestKind
     }
 
     public init(personalHistoryEvents: [PersonalHistoryEvent]) {
@@ -61,6 +76,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.fieldSessionIdentifier = nil
         self.experimentArm = nil
         self.opportunityID = nil
+        self.requestKind = nil
     }
 
     public init(screenMemoryEvent: ScreenMemoryInputEvent) {
@@ -73,6 +89,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.fieldSessionIdentifier = nil
         self.experimentArm = nil
         self.opportunityID = nil
+        self.requestKind = nil
     }
 }
 
@@ -140,6 +157,10 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
     /// more than one response behind the app's actual configuration.
     public let configurationDigest: String?
     public let interaction: InteractionPolicy?
+    /// Whether the app currently has Tier-2 Cloud Pause active. Stamped on
+    /// responses so the keyboard skips speculative Tier-2 socket handshakes
+    /// completely when Cloud Pause is OFF. Absent from older apps (`nil`).
+    public let cloudPauseEnabled: Bool?
 
     public init(
         outcome: Outcome,
@@ -153,7 +174,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         generatorMilliseconds: Int? = nil,
         firstStableWordMilliseconds: Int? = nil,
         configurationDigest: String? = nil,
-        interaction: InteractionPolicy? = nil
+        interaction: InteractionPolicy? = nil,
+        cloudPauseEnabled: Bool? = nil
     ) {
         self.outcome = outcome
         self.suggestion = suggestion
@@ -167,12 +189,13 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         self.firstStableWordMilliseconds = firstStableWordMilliseconds
         self.configurationDigest = configurationDigest
         self.interaction = interaction
+        self.cloudPauseEnabled = cloudPauseEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
         case outcome, suggestion, final, register, source
         case opportunityID, reason, generated, generatorMilliseconds, firstStableWordMilliseconds
-        case configurationDigest, interaction
+        case configurationDigest, interaction, cloudPauseEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -192,11 +215,15 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         // A policy this keyboard cannot read is a policy it does not adopt;
         // it must never cost the writer the suggestion on the same line.
         interaction = try? container.decodeIfPresent(InteractionPolicy.self, forKey: .interaction)
+        cloudPauseEnabled = try container.decodeIfPresent(Bool.self, forKey: .cloudPauseEnabled)
     }
 
     /// The same line naming the configuration that produced it. Applied by
     /// the app to every line it writes.
-    public func stamped(configuration: TildeEffectiveConfiguration) -> Self {
+    public func stamped(
+        configuration: TildeEffectiveConfiguration,
+        cloudPauseEnabled: Bool? = nil
+    ) -> Self {
         Self(
             outcome: outcome,
             suggestion: suggestion,
@@ -209,7 +236,27 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
             generatorMilliseconds: generatorMilliseconds,
             firstStableWordMilliseconds: firstStableWordMilliseconds,
             configurationDigest: configuration.digestSHA256,
-            interaction: configuration.interaction
+            interaction: configuration.interaction,
+            cloudPauseEnabled: cloudPauseEnabled ?? self.cloudPauseEnabled
+        )
+    }
+
+    /// The same line stamped with whether Tier-2 Cloud Pause is active.
+    public func stamped(cloudPauseEnabled: Bool) -> Self {
+        Self(
+            outcome: outcome,
+            suggestion: suggestion,
+            final: final,
+            register: register,
+            source: source,
+            opportunityID: opportunityID,
+            reason: reason,
+            generated: generated,
+            generatorMilliseconds: generatorMilliseconds,
+            firstStableWordMilliseconds: firstStableWordMilliseconds,
+            configurationDigest: configurationDigest,
+            interaction: interaction,
+            cloudPauseEnabled: cloudPauseEnabled
         )
     }
 
@@ -234,7 +281,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
             generatorMilliseconds: generatorMilliseconds,
             firstStableWordMilliseconds: firstStableWordMilliseconds,
             configurationDigest: configurationDigest,
-            interaction: interaction
+            interaction: interaction,
+            cloudPauseEnabled: cloudPauseEnabled
         )
     }
 

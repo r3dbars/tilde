@@ -42,7 +42,9 @@ public enum DiagnosticsMetadataRedactor {
         // suggestions (experimental)" toggle is on
         // (`PersonalSuggestionPolicy.apply`, `GhostBrainServerHost`) — which
         // engine's word actually reached the user, never the word itself.
-        "base", "personal", "agreed",
+        "base", "personal", "agreed", "cloud-pause",
+        // Tier-2 Cloud Pause request kinds (`GhostBrainRequestKind`).
+        "empty-cursor", "pause-escalation",
         // `screen-capture-completed`/`screen-capture-failed`'s `kind` field
         // (`ScreenCaptureService.performWindowCapture`/`performFullDisplayCapture`)
         // — which capture path ran, never any captured text.

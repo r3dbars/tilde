@@ -2,6 +2,36 @@ import TildeCore
 import Foundation
 import Security
 
+/// Scrubbed, safety-gated payload handed to the injectable Tier-2 Cloud Pause
+/// provider (empty-cursor reply starters and 500 ms silent-pause escalation).
+/// Every text field has already passed `SecretRules.scrub` before this struct
+/// is constructed; excluded apps, sensitive scenes, and prompt-injection scenes
+/// are rejected fail-closed upstream.
+struct CloudPauseRequest: Equatable, Sendable {
+    let kind: GhostBrainRequestKind
+    let scrubbedContext: String
+    let register: ContinuationRegister
+    let scrubbedScene: ScreenScene.Scene?
+    let personalVoiceScaffold: String?
+    let appBundleIdentifier: String?
+
+    init(
+        kind: GhostBrainRequestKind,
+        scrubbedContext: String,
+        register: ContinuationRegister,
+        scrubbedScene: ScreenScene.Scene? = nil,
+        personalVoiceScaffold: String? = nil,
+        appBundleIdentifier: String? = nil
+    ) {
+        self.kind = kind
+        self.scrubbedContext = scrubbedContext
+        self.register = register
+        self.scrubbedScene = scrubbedScene
+        self.personalVoiceScaffold = personalVoiceScaffold
+        self.appBundleIdentifier = appBundleIdentifier
+    }
+}
+
 /// Owner-only unix socket between Tilde and its input method. Completion
 /// context remains memory-only; explicit Personal History batches are routed
 /// to the app-owned encrypted store.
@@ -75,6 +105,14 @@ final class GhostBrainServerHost: @unchecked Sendable {
     private let personalBiasTermsProvider: (@Sendable ([String], String?) -> [WeightedBiasTerm])?
     private let personalVoiceScaffoldProvider: (@Sendable (ContinuationRegister, String?) -> String?)?
     private let personalPhraseMatchProvider: (@Sendable (String, ContinuationRegister, String?) -> PersonalPhraseMatch?)?
+    /// Injectable Tier-2 Cloud Pause provider and opt-in gate. Both default to
+    /// `nil` so existing callers, tests, and default installs remain 100%
+    /// local and zero-egress.
+    private let cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> String?)?
+    private let cloudPauseGate: (@Sendable () -> Bool)?
+    /// Injectable excluded-app lookup for Tier-2 Cloud Pause gating. Defaults
+    /// to live `TildeSettings().personalHistoryExcludedApps` when `nil`.
+    private let excludedAppsProvider: (@Sendable () -> Set<String>)?
     private let productProfile: TildeProductProfile
     /// The whole behaviour the app serves, stamped on every response line
     /// so the keyboard runs the same interaction policy and every outcome
@@ -102,6 +140,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
         personalBiasTermsProvider: (@Sendable ([String], String?) -> [WeightedBiasTerm])? = nil,
         personalVoiceScaffoldProvider: (@Sendable (ContinuationRegister, String?) -> String?)? = nil,
         personalPhraseMatchProvider: (@Sendable (String, ContinuationRegister, String?) -> PersonalPhraseMatch?)? = nil,
+        cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> String?)? = nil,
+        cloudPauseGate: (@Sendable () -> Bool)? = nil,
+        excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
         configuration: TildeEffectiveConfiguration? = nil,
         productProfile: TildeProductProfile = PreviewModelSelection.completionProfile(
             for: TildeProductProfile.current
@@ -137,6 +178,13 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.personalBiasTermsProvider = personalBiasTermsProvider
         self.personalVoiceScaffoldProvider = personalVoiceScaffoldProvider
         self.personalPhraseMatchProvider = personalPhraseMatchProvider
+        self.cloudPauseProvider = cloudPauseProvider
+        self.cloudPauseGate = cloudPauseGate
+        self.excludedAppsProvider = excludedAppsProvider
+    }
+
+    var isCloudPauseEnabled: Bool {
+        (cloudPauseGate?() ?? false) && cloudPauseProvider != nil
     }
 
     func clearTokenBiasCache() {
@@ -281,7 +329,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
             }
             if case let .screenMemory(event) = request {
                 self.onScreenMemoryEvent?(event)
-                _ = Self.write(.recorded, to: connection)
+                _ = Self.write(
+                    GhostBrainResponse.recorded.stamped(cloudPauseEnabled: self.isCloudPauseEnabled),
+                    to: connection
+                )
                 return
             }
             guard case let .completion(completionRequest) = request else { return }
@@ -303,8 +354,50 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 }
                 DiagnosticsLog.shared.record("ghost-request-timing", metadata: timing)
             }
-            self.onCompletionActivity?()
             let opportunityID = completionRequest.opportunityID
+            if completionRequest.effectiveKind != .standard {
+                guard self.isCloudPauseEnabled else {
+                    _ = self.writeStamped(
+                        .silence(reason: .suggestionsPaused, opportunityID: opportunityID),
+                        to: connection
+                    )
+                    return
+                }
+                self.onCompletionActivity?()
+                let cloudTask = Task {
+                    await self.handleCloudPause(completionRequest)
+                }
+                let disconnect = DispatchSource.makeReadSource(
+                    fileDescriptor: connection,
+                    queue: .global(qos: .userInitiated)
+                )
+                disconnect.setEventHandler {
+                    var byte: UInt8 = 0
+                    let count = recv(connection, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+                    if count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        cloudTask.cancel()
+                    }
+                }
+                disconnect.resume()
+                let response = await cloudTask.value
+                if !cloudTask.isCancelled {
+                    if self.writeStamped(response, to: connection),
+                       response.outcome == .suggestion,
+                       let text = response.suggestion {
+                        DiagnosticsLog.shared.record("suggestion-served", metadata: [
+                            "app": completionRequest.app ?? "unknown",
+                            "chars": String(text.count),
+                            "source": TextFreeCandidateSource.cloudPause.rawValue,
+                        ])
+                    }
+                }
+                await withCheckedContinuation { continuation in
+                    disconnect.setCancelHandler { continuation.resume() }
+                    disconnect.cancel()
+                }
+                return
+            }
+            self.onCompletionActivity?()
             guard await self.runtime.isReadyForCompletion() else {
                 _ = self.writeStamped(
                     GhostBrainResponse.unavailable.stamped(
@@ -419,6 +512,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             // prefix for a bounded window rather than giving up streaming
             // for the whole request (see `PartialResponseSink`).
             let configuration = self.configuration
+            let cloudPauseEnabled = self.isCloudPauseEnabled
             let midWordContext = RawContinuationPrompt.endsMidWord(completionRequest.context)
             let partials = PartialResponseSink(
                 enabled: completionRequest.supportsStreamingResponses,
@@ -430,7 +524,13 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 holdDeadlineNanoseconds: Self.personalStreamHoldNanoseconds,
                 targetIsCurrent: targetIsCurrent,
                 write: { response in
-                    Self.write(response.stamped(configuration: configuration), to: connection)
+                    Self.write(
+                        response.stamped(
+                            configuration: configuration,
+                            cloudPauseEnabled: cloudPauseEnabled
+                        ),
+                        to: connection
+                    )
                 }
             )
             let personalVoiceScaffold = self.personalVoiceScaffoldProvider?(register, completionRequest.app)
@@ -624,6 +724,276 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 disconnect.cancel()
             }
         }
+    }
+
+    /// Handles Tier-2 `.emptyCursor` and `.pauseEscalation` requests fail-closed:
+    /// every privacy, permission, excluded-app, target-identity, scene-safety,
+    /// secret-scrubbing, output-cleaning, echo, and grounding gate runs before a
+    /// suggestion can ever be served. `internal` so unit tests can exercise the
+    /// complete orchestrator deterministically without touching the live socket.
+    func handleCloudPause(_ completionRequest: GhostBrainRequest) async -> GhostBrainResponse {
+        let kind = completionRequest.effectiveKind
+        let opportunityID = completionRequest.opportunityID
+        guard kind == .emptyCursor || kind == .pauseEscalation else {
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+        guard cloudPauseGate?() == true,
+              let cloudPauseProvider else {
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        guard screenMemoryToggleGate?() ?? true,
+              suggestionsGate?() ?? true else {
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        // Fail closed when app identity is absent/invalid or on the exclusion list
+        // (shared with Personal History + DefaultExcludedApps password managers).
+        guard let appBundle = completionRequest.app,
+              PersonalHistoryEvent.validBundleIdentifier(appBundle) else {
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+        let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
+        guard !DefaultExcludedApps.isExcluded(appBundle, configuredExcludedApps: configuredExcludedApps) else {
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+
+        let expectedTarget = targetProvider?(
+            completionRequest.app,
+            completionRequest.fieldSessionIdentifier
+        )
+        if targetProvider != nil, expectedTarget == nil {
+            return .silence(reason: .fieldTargetLost, opportunityID: opportunityID)
+        }
+        if let targetBundle = expectedTarget?.bundleIdentifier,
+           DefaultExcludedApps.isExcluded(targetBundle, configuredExcludedApps: configuredExcludedApps) {
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        let targetIsCurrent: @Sendable () -> Bool = { [targetProvider = self.targetProvider] in
+            guard let targetProvider else { return true }
+            return targetProvider(
+                completionRequest.app,
+                completionRequest.fieldSessionIdentifier
+            ) == expectedTarget
+        }
+
+        let trimmedContext = completionRequest.context.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch kind {
+        case .emptyCursor:
+            guard trimmedContext.isEmpty else {
+                return .silence(reason: .emptyPrompt, opportunityID: opportunityID)
+            }
+        case .pauseEscalation:
+            guard !trimmedContext.isEmpty else {
+                return .silence(reason: .emptyPrompt, opportunityID: opportunityID)
+            }
+        case .standard:
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+
+        let scene = await sceneProvider?(
+            completionRequest.app,
+            completionRequest.context,
+            completionRequest.fieldSessionIdentifier,
+            expectedTarget
+        )
+        guard targetIsCurrent() else {
+            return .silence(reason: .fieldTargetLost, opportunityID: opportunityID)
+        }
+        if SensitiveScenePolicy.isSensitive(scene: scene) {
+            DiagnosticsLog.shared.record("suggestion-suppressed", metadata: ["reason": "sensitive-scene"])
+            return .silence(reason: .sensitiveScene, opportunityID: opportunityID)
+        }
+
+        switch kind {
+        case .emptyCursor:
+            if SceneSuggestionPolicy.suppressionReason(scene: scene, textBeforeCursor: nil) == .promptInjection {
+                DiagnosticsLog.shared.record(
+                    "suggestion-suppressed",
+                    metadata: ["reason": SceneSuggestionPolicy.SuppressionReason.promptInjection.rawValue]
+                )
+                return .silence(reason: .promptInjectionScene, opportunityID: opportunityID)
+            }
+            guard CloudPausePolicy.isActionableEmptyCursorScene(scene) else {
+                return .silence(reason: .noIncomingTurn, opportunityID: opportunityID)
+            }
+        case .pauseEscalation:
+            if let reason = SceneSuggestionPolicy.suppressionReason(
+                scene: scene,
+                textBeforeCursor: completionRequest.context,
+                options: productProfile.sceneSuggestionOptions
+            ) {
+                DiagnosticsLog.shared.record(
+                    "suggestion-suppressed",
+                    metadata: ["reason": reason.rawValue]
+                )
+                return .silence(reason: SuggestionDecisionReason(scene: reason), opportunityID: opportunityID)
+            }
+        case .standard:
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+
+        let register = ContinuationRegister.following(
+            scene: scene,
+            hostBundleIdentifier: completionRequest.app
+        )
+        let rawVoiceScaffold = personalVoiceScaffoldProvider?(register, completionRequest.app)
+
+        // Scrub every text surface with `SecretRules` (.forPersistence removes
+        // structured secrets, emails, and phone numbers) BEFORE crossing into
+        // `cloudPauseProvider`.
+        let scrubbedContext = SecretRules.scrub(
+            completionRequest.context,
+            config: .forPersistence
+        ).clean
+        let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: .forPersistence)
+        let scrubbedVoiceScaffold = rawVoiceScaffold.map {
+            SecretRules.scrub($0, config: .forPersistence).clean
+        }
+
+        let cloudRequest = CloudPauseRequest(
+            kind: kind,
+            scrubbedContext: scrubbedContext,
+            register: register,
+            scrubbedScene: scrubbedScene,
+            personalVoiceScaffold: scrubbedVoiceScaffold,
+            appBundleIdentifier: appBundle
+        )
+
+        let providerStartedAt = ProcessInfo.processInfo.systemUptime
+        let rawCandidate = await cloudPauseProvider(cloudRequest)
+        let generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
+
+        guard !Task.isCancelled else {
+            return .silence(
+                reason: .noSuggestion,
+                opportunityID: opportunityID,
+                register: register,
+                generated: rawCandidate?.isEmpty == false,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+        guard cloudPauseGate?() == true,
+              screenMemoryToggleGate?() ?? true,
+              suggestionsGate?() ?? true else {
+            return .silence(
+                reason: .suggestionsPaused,
+                opportunityID: opportunityID,
+                register: register,
+                generated: rawCandidate?.isEmpty == false,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+        guard targetIsCurrent() else {
+            return .silence(
+                reason: .fieldTargetLost,
+                opportunityID: opportunityID,
+                register: register,
+                generated: rawCandidate?.isEmpty == false,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+
+        guard let rawCandidate,
+              !rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .silence(
+                reason: .emptyOutput,
+                opportunityID: opportunityID,
+                register: register,
+                generated: false,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+        // Never surface a redaction placeholder token echoed back by the cloud model.
+        guard !rawCandidate.contains("\u{27E8}redacted:") else {
+            return .silence(
+                reason: .unsafeCharacter,
+                opportunityID: opportunityID,
+                register: register,
+                generated: true,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+
+        let cleanResult: CompletionCleanResult
+        switch kind {
+        case .emptyCursor:
+            cleanResult = CompletionOutputCleaner(
+                maxVisibleWords: CloudPausePolicy.emptyCursorMaximumVisibleWords
+            ).cleanWithReason(rawCandidate, after: nil)
+        case .pauseEscalation:
+            cleanResult = CompletionOutputCleaner(
+                maxVisibleWords: productProfile.maximumVisibleWords
+            ).cleanWithReason(rawCandidate, after: completionRequest.context)
+        case .standard:
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+
+        let cleanedSuggestion: CompletionSuggestion
+        switch cleanResult {
+        case let .accepted(suggestion):
+            cleanedSuggestion = suggestion
+        case let .rejected(reason):
+            return .silence(
+                reason: SuggestionDecisionReason(cleaner: reason),
+                opportunityID: opportunityID,
+                register: register,
+                generated: true,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+
+        if SceneEchoPolicy.isEcho(
+            cleanedSuggestion.visibleText,
+            scene: scene,
+            profile: productProfile
+        ) {
+            return .silence(
+                reason: .sceneEcho,
+                opportunityID: opportunityID,
+                register: register,
+                generated: true,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+
+        let groundingMode: FactualGroundingPolicy.Mode = productProfile.decisionPolicy.factualGrounding == .off
+            ? .numbersAndNames
+            : productProfile.decisionPolicy.factualGrounding
+        if FactualGroundingPolicy.containsUnsupportedFact(
+            cleanedSuggestion.visibleText,
+            typedContext: scrubbedContext,
+            scene: scrubbedScene,
+            mode: groundingMode
+        ) {
+            return .silence(
+                reason: .unsupportedFact,
+                opportunityID: opportunityID,
+                register: register,
+                generated: true,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+
+        let served = Self.servedText(cleanedSuggestion.visibleText, midWord: false)
+        guard !served.isEmpty else {
+            return .silence(
+                reason: .emptyOutput,
+                opportunityID: opportunityID,
+                register: register,
+                generated: true,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+
+        return GhostBrainResponse.suggestion(
+            served,
+            register: register,
+            source: .cloudPause
+        ).stamped(
+            opportunityID: opportunityID,
+            reason: .shown,
+            generated: true,
+            generatorMilliseconds: generatorMilliseconds
+        )
     }
 
     /// The personal model must only ever see finished words. Mid-word
@@ -841,14 +1211,97 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// itself is not unit-testable, this predicate is.
     static func acceptsCompletionContext(
         _ context: String,
+        kind: GhostBrainRequestKind = .standard,
         allowingPunctuation: Bool,
         allowingMidWord: Bool
     ) -> Bool {
-        RawContinuationPrompt.requestBoundary(
-            in: context,
+        switch kind {
+        case .standard:
+            return RawContinuationPrompt.requestBoundary(
+                in: context,
+                allowingPunctuation: allowingPunctuation,
+                allowingMidWord: allowingMidWord
+            ) != nil
+        case .emptyCursor:
+            return context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .pauseEscalation:
+            return RawContinuationPrompt.endsAtRequestBoundary(
+                context,
+                allowingPunctuation: allowingPunctuation
+            )
+        }
+    }
+
+    /// Decodes and validates one newline-stripped wire request line. `internal`
+    /// so tests can prove exact wire acceptance/rejection for `.standard`,
+    /// `.emptyCursor`, `.pauseEscalation`, and non-completion payloads without
+    /// binding the owner's live socket path.
+    static func decodeValidatedCompletionRequest(
+        _ data: Data,
+        allowingPunctuation: Bool,
+        allowingMidWord: Bool
+    ) -> GhostBrainRequest? {
+        guard case let .success(.completion(request)) = parseRequest(
+            data,
             allowingPunctuation: allowingPunctuation,
             allowingMidWord: allowingMidWord
-        ) != nil
+        ) else {
+            return nil
+        }
+        return request
+    }
+
+    private static func parseRequest(
+        _ data: Data,
+        allowingPunctuation: Bool,
+        allowingMidWord: Bool
+    ) -> Result<ValidatedRequest, Error> {
+        guard let request = try? JSONDecoder().decode(GhostBrainRequest.self, from: data),
+              request.v == GhostBrainRequest.version else {
+            return .failure(WireError.invalid)
+        }
+        if let events = request.personalHistoryEvents {
+            guard request.context.isEmpty, request.app == nil,
+                  request.screenMemoryEvent == nil,
+                  request.fieldSessionIdentifier == nil,
+                  request.experimentArm == nil,
+                  request.requestKind == nil,
+                  PersonalHistoryEvent.validBatch(events) else {
+                return .failure(WireError.invalid)
+            }
+            return .success(.personalHistory(events))
+        }
+        if let event = request.screenMemoryEvent {
+            guard request.context.isEmpty, request.app == nil,
+                  request.personalHistoryEvents == nil,
+                  request.fieldSessionIdentifier == nil,
+                  request.experimentArm == nil,
+                  request.requestKind == nil,
+                  UUID(uuidString: event.sessionIdentifier) != nil else {
+                return .failure(WireError.invalid)
+            }
+            return .success(.screenMemory(event))
+        }
+        let effectiveKind = request.effectiveKind
+        let contextLengthValid = effectiveKind == .emptyCursor
+            ? request.context.count <= 3_000
+            : (!request.context.isEmpty && request.context.count <= 3_000)
+        guard contextLengthValid,
+              request.screenMemoryEvent == nil,
+              Self.acceptsCompletionContext(
+                  request.context,
+                  kind: effectiveKind,
+                  allowingPunctuation: allowingPunctuation,
+                  allowingMidWord: allowingMidWord
+              ),
+              request.fieldSessionIdentifier.map({ UUID(uuidString: $0) != nil }) ?? true,
+              // An unknown arm identifier is a malformed request, not a
+              // silent fallback: the harness must never guess a cap.
+              request.experimentArm.map(H01BlockRandomization.isValidArmIdentifier) ?? true,
+              (request.app?.count ?? 0) <= 512 else {
+            return .failure(WireError.invalid)
+        }
+        return .success(.completion(request))
     }
 
     private static func readRequest(
@@ -868,46 +1321,11 @@ final class GhostBrainServerHost: @unchecked Sendable {
             data.append(contentsOf: buffer[0..<count])
             guard let newline = data.firstIndex(of: 0x0A) else { continue }
             data = data.prefix(upTo: newline)
-            guard let request = try? JSONDecoder().decode(GhostBrainRequest.self, from: data),
-                  request.v == GhostBrainRequest.version else {
-                return .failure(WireError.invalid)
-            }
-            if let events = request.personalHistoryEvents {
-                guard request.context.isEmpty, request.app == nil,
-                      request.screenMemoryEvent == nil,
-                      request.fieldSessionIdentifier == nil,
-                      request.experimentArm == nil,
-                      PersonalHistoryEvent.validBatch(events) else {
-                    return .failure(WireError.invalid)
-                }
-                return .success(.personalHistory(events))
-            }
-            if let event = request.screenMemoryEvent {
-                guard request.context.isEmpty, request.app == nil,
-                      request.personalHistoryEvents == nil,
-                      request.fieldSessionIdentifier == nil,
-                      request.experimentArm == nil,
-                      UUID(uuidString: event.sessionIdentifier) != nil else {
-                    return .failure(WireError.invalid)
-                }
-                return .success(.screenMemory(event))
-            }
-            guard !request.context.isEmpty,
-                  request.screenMemoryEvent == nil,
-                  request.context.count <= 3_000,
-                  Self.acceptsCompletionContext(
-                      request.context,
-                      allowingPunctuation: allowingPunctuation,
-                      allowingMidWord: allowingMidWord
-                  ),
-                  request.fieldSessionIdentifier.map({ UUID(uuidString: $0) != nil }) ?? true,
-                  // An unknown arm identifier is a malformed request, not a
-                  // silent fallback: the harness must never guess a cap.
-                  request.experimentArm.map(H01BlockRandomization.isValidArmIdentifier) ?? true,
-                  (request.app?.count ?? 0) <= 512 else {
-                return .failure(WireError.invalid)
-            }
-            return .success(.completion(request))
+            return parseRequest(
+                data,
+                allowingPunctuation: allowingPunctuation,
+                allowingMidWord: allowingMidWord
+            )
         }
         return .failure(WireError.invalid)
     }
@@ -1210,9 +1628,16 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
     }
 
-    /// Every completion-path line carries the configuration stamp.
+    /// Every completion-path line carries the configuration stamp and current
+    /// Tier-2 Cloud Pause availability.
     private func writeStamped(_ response: GhostBrainResponse, to fd: Int32) -> Bool {
-        Self.write(response.stamped(configuration: configuration), to: fd)
+        Self.write(
+            response.stamped(
+                configuration: configuration,
+                cloudPauseEnabled: isCloudPauseEnabled
+            ),
+            to: fd
+        )
     }
 
     private static func write(_ response: GhostBrainResponse, to fd: Int32) -> Bool {

@@ -273,10 +273,15 @@ public struct TildeEffectiveConfiguration: Codable, Equatable, Sendable {
 public struct ServedInteractionPolicy: Equatable, Sendable {
     public private(set) var policy: InteractionPolicy
     public private(set) var configurationDigest: String?
+    /// Whether the app currently has Tier-2 Cloud Pause active. Starts `false`
+    /// so the keyboard never opens speculative Tier-2 sockets until the app
+    /// explicitly advertises it on a response line.
+    public private(set) var cloudPauseEnabled: Bool
 
     public init(default policy: InteractionPolicy) {
         self.policy = policy
         configurationDigest = nil
+        cloudPauseEnabled = false
     }
 
     /// Returns true when the policy changed.
@@ -284,6 +289,9 @@ public struct ServedInteractionPolicy: Equatable, Sendable {
     public mutating func adopt(_ response: GhostBrainResponse) -> Bool {
         if let digest = response.configurationDigest, !digest.isEmpty {
             configurationDigest = digest
+        }
+        if let enabled = response.cloudPauseEnabled {
+            cloudPauseEnabled = enabled
         }
         guard let served = response.interaction, served != policy else { return false }
         policy = served

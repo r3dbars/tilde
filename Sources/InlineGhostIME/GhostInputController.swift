@@ -210,6 +210,16 @@ final class GhostInputController: IMKInputController {
     private var revealTask: Task<Void, Never>?
     private var modelTask: Task<Void, Never>?
     private var speculativeChain: SpeculativeChainState?
+    /// Pending delay timer before launching a Tier-2 Cloud Pause request
+    /// (120 ms empty-cursor focus debounce, post-Return clear check, or 500 ms
+    /// silent-pause escalation timer). Cancelled immediately on any keystroke.
+    private var cloudPauseTimerTask: Task<Void, Never>?
+    /// In-flight Tier-2 Cloud Pause socket request (`emptyCursor` or
+    /// `pauseEscalation`). Survives printable typing so `CloudPausePolicy.sliceMatchingPrefix`
+    /// can salvage a matching prefix; cancelled immediately on Escape, Backspace,
+    /// navigation, accept, blur, Secure Event Input, or when Tier-1 shows a ghost.
+    private var inFlightCloudPauseTask: Task<Void, Never>?
+    private var cloudPauseRevision = 0
     private var bufferedReveal: (text: String, ticket: InlineSuggestionTicket, provenance: GhostProvenance, isChainedFinal: Bool)?
     /// The app's receipt for the ghost most recently handed to the reducer,
     /// read back by `recordOutcomeShown` when the `.shown` effect fires.
@@ -258,7 +268,8 @@ final class GhostInputController: IMKInputController {
                 final: true
             )
         }
-        if event.keyCode == 36 || event.keyCode == 76 { // Return, keypad Enter
+        let isCommitKey = event.keyCode == 36 || event.keyCode == 76 // Return, keypad Enter
+        if isCommitKey {
             noteCommitKey(client)
         }
 
@@ -314,6 +325,7 @@ final class GhostInputController: IMKInputController {
         let previousOwner = fallbackOwner
         let insertionObservation = synchronizeFallback(with: client)
         if previousOwner != insertionObservation.owner {
+            cancelCloudPauseWork(cancelInFlight: true)
             notifyScreenMemory(.textFieldFocused)
         }
         if typedGrapheme != nil {
@@ -377,7 +389,10 @@ final class GhostInputController: IMKInputController {
         if let grapheme = typedGrapheme {
             let match = matchingVisibleState(for: client)
             let willTypeThrough = match != nil && state.visibleText.first.map(String.init) == grapheme
-            cancelPendingWork(preservingSpeculativeChain: willTypeThrough)
+            cancelPendingWork(
+                preservingSpeculativeChain: willTypeThrough,
+                preservingInFlightCloudPause: true
+            )
             let advanced = match.map { match in
                 match.ticket.advancing(
                     with: grapheme,
@@ -420,11 +435,15 @@ final class GhostInputController: IMKInputController {
         dismiss(client)
         breakHistorySegment()
         resetFallback()
+        if isCommitKey {
+            scheduleEmptyCursorPrefetchAfterCommit()
+        }
         return false
     }
 
     /// Client-driven composition endings must never commit an unaccepted ghost.
     override func commitComposition(_ sender: Any!) {
+        cancelCloudPauseWork(cancelInFlight: true)
         if let client = sender as? IMKTextInput { dismiss(client) }
         GhostOutcomeLedger.closeOpenGhost()
         breakHistorySegment()
@@ -433,6 +452,7 @@ final class GhostInputController: IMKInputController {
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         Self.cadence.breakRun()
+        cancelCloudPauseWork(cancelInFlight: true)
         GhostOutcomeLedger.configure { [weak self] in
             guard let self, let liveClient = self.client() else { return nil }
             if IsSecureEventInputEnabled() { return nil }
@@ -440,11 +460,13 @@ final class GhostInputController: IMKInputController {
         }
         guard !IsSecureEventInputEnabled() else { return }
         notifyScreenMemory(.textFieldFocused)
+        scheduleEmptyCursorPrefetch()
     }
 
     override func deactivateServer(_ sender: Any!) {
         screenMemoryTypingTask?.cancel()
         screenMemoryTypingTask = nil
+        cancelCloudPauseWork(cancelInFlight: true)
         notifyScreenMemory(.textFieldBlurred)
         GhostStats.flush(force: true)
         PersonalHistoryCapture.shared.flush()
@@ -490,7 +512,12 @@ final class GhostInputController: IMKInputController {
             kind: kind,
             sessionIdentifier: suggestionSessionIdentifier
         )
-        Task { _ = await GhostBrainClient.notifyScreenMemory(event) }
+        Task {
+            let response = await GhostBrainClient.notifyScreenMemory(event)
+            await MainActor.run {
+                ServedConfiguration.adopt(response)
+            }
+        }
     }
 
     // MARK: - Input and effects
@@ -1208,6 +1235,19 @@ final class GhostInputController: IMKInputController {
             case .silence, .recorded:
                 self.endOpenOpportunity(.noSuggestion, ticket: requestTicket, receipt: receipt)
                 self.settle(ticket: requestTicket)
+                if result.outcome == .silence {
+                    self.schedulePauseEscalationIfEligible(
+                        expectedRevision: revision,
+                        expectedBundle: bundleIdentifier,
+                        expectedContext: settledContext,
+                        boundary: Self.opportunityBoundary(
+                            context: settledContext,
+                            allowsPunctuation: Self.requestsAfterPunctuation,
+                            allowsMidWordContinuation: false
+                        ),
+                        receiptReason: receipt.reason
+                    )
+                }
             }
         }
     }
@@ -1414,7 +1454,7 @@ final class GhostInputController: IMKInputController {
         chained: Bool = false,
         expectedBundle providedBundle: String? = nil
     ) {
-        cancelPendingWork()
+        cancelPendingWork(preservingInFlightCloudPause: !chained)
         scheduleRevision += 1
         let revision = scheduleRevision
         let expectedBundle = providedBundle ?? fallbackOwner?.bundle ?? client.bundleIdentifier() ?? ""
@@ -1514,6 +1554,7 @@ final class GhostInputController: IMKInputController {
         let context = contextBeforeCaret(client, selection: field.selection)
         let contextTail = String(context.suffix(Self.contextLimit))
         if ContextResetDetector.isReset(previous: lastScheduledContextTail, current: contextTail) {
+            cancelCloudPauseWork(cancelInFlight: true)
             notifyScreenMemory(.contentReset)
         }
         lastScheduledContextTail = contextTail
@@ -1769,8 +1810,19 @@ final class GhostInputController: IMKInputController {
             case .silence, .recorded:
                 // The app's reason rides on the receipt; a pre-receipt app
                 // leaves only "no suggestion".
-                await MainActor.run { self?.endOpenOpportunity(.noSuggestion, ticket: requestTicket, receipt: receipt) }
-                await self?.settle(ticket: requestTicket)
+                await MainActor.run {
+                    self?.endOpenOpportunity(.noSuggestion, ticket: requestTicket, receipt: receipt)
+                    self?.settle(ticket: requestTicket)
+                    if result.outcome == .silence {
+                        self?.schedulePauseEscalationIfEligible(
+                            expectedRevision: revision,
+                            expectedBundle: bundleIdentifier,
+                            expectedContext: context,
+                            boundary: boundary,
+                            receiptReason: receipt.reason
+                        )
+                    }
+                }
             }
         }
     }
@@ -1824,6 +1876,9 @@ final class GhostInputController: IMKInputController {
         let wasVisible = state.isVisible && state.visibleTicket == requestTicket
         let effects = state.reduce(.update(text, requestTicket))
         apply(effects, to: liveClient)
+        if state.isVisible {
+            cancelCloudPauseWork(cancelInFlight: true)
+        }
         guard state.visibleTicket == requestTicket else { return }
         if wasVisible {
             // A ghost was already on screen for this ticket (the dictionary,
@@ -1890,6 +1945,7 @@ final class GhostInputController: IMKInputController {
             }
         }
         bufferedReveal = (text, ticket, provenance, preservedChainedFinal)
+        cancelCloudPauseWork(cancelInFlight: true)
         revealTask?.cancel()
         let nanoseconds = UInt64(max(0, deadline.timeIntervalSinceNow) * 1_000_000_000)
         revealTask = Task { @MainActor [weak self] in
@@ -1924,7 +1980,10 @@ final class GhostInputController: IMKInputController {
         apply(state.reduce(.dismissTicket(requestTicket)), to: liveClient)
     }
 
-    private func cancelPendingWork(preservingSpeculativeChain: Bool = false) {
+    private func cancelPendingWork(
+        preservingSpeculativeChain: Bool = false,
+        preservingInFlightCloudPause: Bool = false
+    ) {
         let bufferedReceipt = bufferedReveal?.provenance.receipt
         endOpenOpportunity(
             .supersededByTyping,
@@ -1941,12 +2000,323 @@ final class GhostInputController: IMKInputController {
         if !preservingSpeculativeChain {
             cancelSpeculativeChain()
         }
+        cancelCloudPauseWork(cancelInFlight: !preservingInFlightCloudPause)
     }
 
     private func cancelSpeculativeChain() {
         speculativeChain?.onPartial = nil
         speculativeChain?.task?.cancel()
         speculativeChain = nil
+    }
+
+    // MARK: - Tier-2 Cloud Pause (empty-cursor prefetch & 500 ms silent-pause escalation)
+
+    private static func suggestionsActiveInDefaults() -> Bool {
+        let defaults = UserDefaults.standard
+        let suggestionsEnabled = defaults.object(forKey: "GhostSuggestionsEnabled") as? Bool ?? true
+        let paused = defaults.double(forKey: "GhostPausedUntil") > Date().timeIntervalSince1970
+        return suggestionsEnabled && !paused
+    }
+
+    /// Pure presentation gate for arriving Tier-2 Cloud Pause suggestions.
+    /// Enforces every hard invariant in one testable place: never overwrites a
+    /// visible or buffered Tier-1 ghost, respects Secure Event Input, excluded
+    /// apps, Cloud Pause toggle, growing edge, and slices any matching prefix
+    /// the writer typed while the cloud call was in flight.
+    static func resolveCloudPausePresentation(
+        suggestion: String,
+        requestContext: String,
+        currentContext: String,
+        trailingTextAfterCaret: String,
+        isGhostVisible: Bool,
+        hasBufferedReveal: Bool,
+        isSecureInput: Bool,
+        cloudPauseEnabled: Bool,
+        bundleIdentifier: String
+    ) -> String? {
+        guard cloudPauseEnabled,
+              !isSecureInput,
+              !isGhostVisible,
+              !hasBufferedReveal,
+              !isOutcomeExcluded(bundleIdentifier: bundleIdentifier, secureInput: isSecureInput),
+              SuggestionActivationPolicy.isAtGrowingEdge(trailingTextAfterCaret: trailingTextAfterCaret) else {
+            return nil
+        }
+        return CloudPausePolicy.sliceMatchingPrefix(
+            suggestion: suggestion,
+            requestContext: requestContext,
+            currentContext: currentContext
+        )
+    }
+
+    private func cancelCloudPauseWork(cancelInFlight: Bool) {
+        cloudPauseTimerTask?.cancel()
+        cloudPauseTimerTask = nil
+        if cancelInFlight {
+            cloudPauseRevision += 1
+            inFlightCloudPauseTask?.cancel()
+            inFlightCloudPauseTask = nil
+        }
+    }
+
+    /// Schedules a debounced (~120 ms) background empty-cursor reply starter
+    /// when a field is focused so the ~1.2 s warm cloud call overlaps while the
+    /// user reads the incoming message. No socket is opened if Cloud Pause is OFF.
+    private func scheduleEmptyCursorPrefetch() {
+        cancelCloudPauseWork(cancelInFlight: true)
+        let focusedAt = Date()
+        let revision = cloudPauseRevision
+        cloudPauseTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: CloudPausePolicy.emptyCursorDebounceNanoseconds)
+            guard !Task.isCancelled,
+                  let self,
+                  self.cloudPauseRevision == revision else { return }
+            self.cloudPauseTimerTask = nil
+            self.beginEmptyCursorPrefetchIfEligible(focusedAt: focusedAt, revision: revision)
+        }
+    }
+
+    /// Checks after Return-send whether the host cleared the composer (e.g.
+    /// Messages/Slack send) and, if empty, starts the same debounced
+    /// empty-cursor prefetch without opening a socket when Cloud Pause is OFF.
+    private func scheduleEmptyCursorPrefetchAfterCommit() {
+        cancelCloudPauseWork(cancelInFlight: true)
+        let revision = cloudPauseRevision
+        cloudPauseTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: CloudPausePolicy.emptyCursorDebounceNanoseconds)
+            guard !Task.isCancelled,
+                  let self,
+                  self.cloudPauseRevision == revision else { return }
+            self.cloudPauseTimerTask = nil
+            self.beginEmptyCursorPrefetchIfEligible(focusedAt: Date(), revision: revision)
+        }
+    }
+
+    @MainActor
+    private func beginEmptyCursorPrefetchIfEligible(focusedAt: Date, revision: Int) {
+        guard ServedConfiguration.cloudPauseEnabled,
+              Self.suggestionsActiveInDefaults(),
+              !state.isVisible,
+              bufferedReveal == nil,
+              let liveClient = client(),
+              !stopForSecureInput(liveClient) else { return }
+        let field = fieldSnapshot(liveClient)
+        guard !field.bundleIdentifier.isEmpty,
+              field.selection.location != NSNotFound,
+              field.selection.length == 0,
+              !Self.isOutcomeExcluded(bundleIdentifier: field.bundleIdentifier) else { return }
+        let context = contextBeforeCaret(liveClient, selection: field.selection)
+        guard context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let trailingText = trailingTextAfterCaret(liveClient, selection: field.selection)
+        guard SuggestionActivationPolicy.isAtGrowingEdge(trailingTextAfterCaret: trailingText) else {
+            return
+        }
+        let revealNotBefore = focusedAt.addingTimeInterval(
+            Double(CloudPausePolicy.emptyCursorMinimumRevealAgeNanoseconds) / 1_000_000_000
+        )
+        launchCloudPauseRequest(
+            kind: .emptyCursor,
+            requestContext: context,
+            bundleIdentifier: field.bundleIdentifier,
+            separator: "",
+            revealNotBeforeIfEmpty: revealNotBefore,
+            revision: revision
+        )
+    }
+
+    /// After a standard Tier-1 request ends in silence at a word/punctuation
+    /// boundary with `>= 3` typed characters, waits 500 ms before escalating
+    /// to Tier-2. Cancelled immediately by any keystroke, blur, or ghost display.
+    @MainActor
+    private func schedulePauseEscalationIfEligible(
+        expectedRevision: Int,
+        expectedBundle: String,
+        expectedContext: String,
+        boundary: TextFreeCursorBoundary?,
+        receiptReason: SuggestionDecisionReason?
+    ) {
+        guard ServedConfiguration.cloudPauseEnabled,
+              Self.suggestionsActiveInDefaults(),
+              scheduleRevision == expectedRevision,
+              !state.isVisible,
+              bufferedReveal == nil,
+              boundary == .wordBoundary || boundary == .sentenceBoundary,
+              CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: receiptReason),
+              let liveClient = client(),
+              !stopForSecureInput(liveClient) else { return }
+        let field = fieldSnapshot(liveClient)
+        guard field.bundleIdentifier == expectedBundle,
+              !field.bundleIdentifier.isEmpty,
+              field.selection.location != NSNotFound,
+              field.selection.length == 0,
+              !Self.isOutcomeExcluded(bundleIdentifier: field.bundleIdentifier) else { return }
+        let liveContext = contextBeforeCaret(liveClient, selection: field.selection)
+        let trailingText = trailingTextAfterCaret(liveClient, selection: field.selection)
+        guard liveContext == expectedContext,
+              CloudPausePolicy.shouldSchedulePauseEscalation(
+                  context: liveContext,
+                  trailingTextAfterCaret: trailingText,
+                  allowsPunctuation: Self.requestsAfterPunctuation
+              ) else { return }
+
+        cloudPauseTimerTask?.cancel()
+        cloudPauseTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: CloudPausePolicy.pauseEscalationDelayNanoseconds)
+            guard !Task.isCancelled,
+                  let self,
+                  self.scheduleRevision == expectedRevision,
+                  ServedConfiguration.cloudPauseEnabled,
+                  Self.suggestionsActiveInDefaults(),
+                  !self.state.isVisible,
+                  self.bufferedReveal == nil,
+                  let liveClient = self.client(),
+                  !self.stopForSecureInput(liveClient) else { return }
+            self.cloudPauseTimerTask = nil
+            let liveField = self.fieldSnapshot(liveClient)
+            guard liveField.bundleIdentifier == expectedBundle,
+                  liveField.selection.location != NSNotFound,
+                  liveField.selection.length == 0,
+                  !Self.isOutcomeExcluded(bundleIdentifier: liveField.bundleIdentifier) else { return }
+            let currentContext = self.contextBeforeCaret(liveClient, selection: liveField.selection)
+            let currentTrailing = self.trailingTextAfterCaret(liveClient, selection: liveField.selection)
+            guard currentContext == expectedContext,
+                  CloudPausePolicy.shouldSchedulePauseEscalation(
+                      context: currentContext,
+                      trailingTextAfterCaret: currentTrailing,
+                      allowsPunctuation: Self.requestsAfterPunctuation
+                  ) else { return }
+            let separator = currentContext.last.map(RawContinuationPrompt.requestPunctuation.contains) == true
+                ? " "
+                : ""
+            self.cloudPauseRevision += 1
+            let escalationRevision = self.cloudPauseRevision
+            self.launchCloudPauseRequest(
+                kind: .pauseEscalation,
+                requestContext: currentContext,
+                bundleIdentifier: liveField.bundleIdentifier,
+                separator: separator,
+                revealNotBeforeIfEmpty: nil,
+                revision: escalationRevision
+            )
+        }
+    }
+
+    @MainActor
+    private func launchCloudPauseRequest(
+        kind: GhostBrainRequestKind,
+        requestContext: String,
+        bundleIdentifier: String,
+        separator: String,
+        revealNotBeforeIfEmpty: Date?,
+        revision: Int
+    ) {
+        inFlightCloudPauseTask?.cancel()
+        let tail = String(requestContext.suffix(Self.contextLimit))
+        let fieldSessionIdentifier = suggestionSessionIdentifier
+        inFlightCloudPauseTask = Task { [weak self] in
+            let result = await GhostBrainClient.complete(
+                context: tail,
+                app: bundleIdentifier,
+                fieldSessionIdentifier: fieldSessionIdentifier,
+                requestKind: kind
+            )
+            guard !Task.isCancelled else { return }
+            await self?.presentCloudPauseResponse(
+                result,
+                kind: kind,
+                requestContext: requestContext,
+                expectedBundle: bundleIdentifier,
+                separator: separator,
+                revealNotBeforeIfEmpty: revealNotBeforeIfEmpty,
+                revision: revision
+            )
+        }
+    }
+
+    @MainActor
+    private func presentCloudPauseResponse(
+        _ result: GhostBrainResponse,
+        kind: GhostBrainRequestKind,
+        requestContext: String,
+        expectedBundle: String,
+        separator: String,
+        revealNotBeforeIfEmpty: Date?,
+        revision: Int
+    ) async {
+        guard !Task.isCancelled, cloudPauseRevision == revision else { return }
+        ServedConfiguration.adopt(result)
+        guard result.outcome == .suggestion,
+              let rawSuggestion = result.suggestion,
+              !rawSuggestion.isEmpty else {
+            if cloudPauseRevision == revision { inFlightCloudPauseTask = nil }
+            return
+        }
+
+        if kind == .emptyCursor,
+           let revealNotBeforeIfEmpty,
+           let liveClient = client(),
+           !IsSecureEventInputEnabled() {
+            let preField = fieldSnapshot(liveClient)
+            let preContext = contextBeforeCaret(liveClient, selection: preField.selection)
+            let remaining = revealNotBeforeIfEmpty.timeIntervalSinceNow
+            if preContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, remaining > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                guard !Task.isCancelled, cloudPauseRevision == revision else { return }
+            }
+        }
+
+        defer {
+            if cloudPauseRevision == revision { inFlightCloudPauseTask = nil }
+        }
+
+        guard Self.suggestionsActiveInDefaults(),
+              let liveClient = client(),
+              !stopForSecureInput(liveClient) else { return }
+        let field = fieldSnapshot(liveClient)
+        guard field.bundleIdentifier == expectedBundle,
+              field.selection.location != NSNotFound,
+              field.selection.length == 0 else { return }
+
+        let liveContext = contextBeforeCaret(liveClient, selection: field.selection)
+        let liveTrailing = trailingTextAfterCaret(liveClient, selection: field.selection)
+        let candidateWithSeparator = separator + rawSuggestion
+
+        guard let sliced = Self.resolveCloudPausePresentation(
+            suggestion: candidateWithSeparator,
+            requestContext: requestContext,
+            currentContext: liveContext,
+            trailingTextAfterCaret: liveTrailing,
+            isGhostVisible: state.isVisible,
+            hasBufferedReveal: bufferedReveal != nil,
+            isSecureInput: IsSecureEventInputEnabled(),
+            cloudPauseEnabled: ServedConfiguration.cloudPauseEnabled,
+            bundleIdentifier: field.bundleIdentifier
+        ) else {
+            return
+        }
+
+        // Supersede any pending Tier-1 task/timer without touching visible state
+        // (guaranteed empty above) so a slower Tier-1 answer cannot clobber the
+        // cloud-pause ghost once shown.
+        endOpenOpportunity(.supersededByTyping, deadlineMissed: true)
+        cloudPauseTimerTask?.cancel()
+        cloudPauseTimerTask = nil
+        modelTask?.cancel()
+        modelTask = nil
+        revealTask?.cancel()
+        revealTask = nil
+        bufferedReveal = nil
+        pendingChainedRevision = nil
+        scheduleRevision += 1
+
+        let liveTicket = ticket(context: liveContext, field: field)
+        let provenance = GhostProvenance(
+            receipt: result,
+            hostBundleIdentifier: field.bundleIdentifier
+        )
+        presentedProvenance = (liveTicket, provenance)
+        apply(state.reduce(.awaitSuggestion(liveTicket)), to: liveClient)
+        apply(state.reduce(.present(sliced, liveTicket)), to: liveClient)
     }
 
     private func breakHistorySegment() {

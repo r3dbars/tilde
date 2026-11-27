@@ -15,6 +15,9 @@ enum GhostBrainClient {
     }
 
     private static let timeoutNanoseconds: UInt64 = 2_000_000_000
+    /// Tier-2 cloud pause requests overlap with a warm ~1.2 s cloud call and
+    /// allow a wider socket budget than local Tier-1 inference.
+    private static let cloudPauseTimeoutNanoseconds: UInt64 = 5_000_000_000
     private static let worker = DispatchQueue(
         label: "bar.r3d.tilde.ghost-client",
         qos: .userInitiated,
@@ -30,16 +33,22 @@ enum GhostBrainClient {
         fieldSessionIdentifier: String? = nil,
         experimentArm: String? = nil,
         opportunityID: String? = nil,
+        requestKind: GhostBrainRequestKind? = nil,
         onPartial: (@Sendable (GhostBrainResponse) -> Void)? = nil
     ) async -> GhostBrainResponse {
-        await send(
+        let timeout = (requestKind == nil || requestKind == .standard)
+            ? timeoutNanoseconds
+            : cloudPauseTimeoutNanoseconds
+        return await send(
             GhostBrainRequest(
                 context: context,
                 app: app,
                 fieldSessionIdentifier: fieldSessionIdentifier,
                 experimentArm: experimentArm,
-                opportunityID: opportunityID
+                opportunityID: opportunityID,
+                requestKind: requestKind
             ),
+            timeoutNanoseconds: timeout,
             onPartial: onPartial
         )
     }
@@ -62,10 +71,13 @@ enum GhostBrainClient {
 
     private static func send(
         _ request: GhostBrainRequest,
+        timeoutNanoseconds: UInt64 = timeoutNanoseconds,
         onPartial: (@Sendable (GhostBrainResponse) -> Void)? = nil
     ) async -> GhostBrainResponse {
         guard let payload = encoded(request) else { return .invalidRequest }
-        guard let connection = Connection(path: socketPath) else { return .unavailable }
+        guard let connection = Connection(path: socketPath, timeoutNanoseconds: timeoutNanoseconds) else {
+            return .unavailable
+        }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 worker.async {
@@ -85,6 +97,7 @@ enum GhostBrainClient {
 
     private final class Connection: @unchecked Sendable {
         private let fd: Int32
+        private let timeoutNanoseconds: UInt64
         /// Idle deadline: every received line extends it, so a stream that is
         /// still producing stable words is never torn down mid-sentence.
         private var deadline: UInt64
@@ -93,7 +106,8 @@ enum GhostBrainClient {
         private var closed = false
         private var receiveBuffer = Data()
 
-        init?(path: String) {
+        init?(path: String, timeoutNanoseconds: UInt64 = GhostBrainClient.timeoutNanoseconds) {
+            self.timeoutNanoseconds = timeoutNanoseconds
             let directory = (path as NSString).deletingLastPathComponent
             var directoryInfo = stat()
             var info = stat()
