@@ -831,6 +831,29 @@ final class GhostBrainServerHost: @unchecked Sendable {
         ).clean
         let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: .forPersistence)
 
+        // `SceneSuggestionPolicy.suppressionReason` scans turns and reference
+        // snippets; also screen `windowTitle` (raw and scrubbed) so a prompt
+        // injection placed in a window title fails closed before calling cloud.
+        let windowTitles = [scene?.windowTitle, scrubbedScene?.windowTitle]
+            .compactMap { $0 }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !windowTitles.isEmpty,
+           SceneSuggestionPolicy.suppressionReason(
+               scene: ScreenScene.Scene(
+                   mode: .referencing,
+                   conversationTurns: [],
+                   referenceSnippets: windowTitles
+               ),
+               textBeforeCursor: nil,
+               options: productProfile.sceneSuggestionOptions
+           ) == .promptInjection {
+            DiagnosticsLog.shared.record(
+                "suggestion-suppressed",
+                metadata: ["reason": SceneSuggestionPolicy.SuppressionReason.promptInjection.rawValue]
+            )
+            return .silence(reason: .promptInjectionScene, opportunityID: opportunityID)
+        }
+
         switch kind {
         case .emptyCursor:
             if let reason = SceneSuggestionPolicy.suppressionReason(
@@ -880,7 +903,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         let providerResponse = await cloudPauseProvider(cloudRequest)
         let generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
         let rawCandidate = providerResponse?.text
-        let groundingSnippets = providerResponse?.groundingSnippets ?? []
+        let groundingSnippets = Self.sanitizeGroundingSnippets(providerResponse?.groundingSnippets ?? [])
 
         guard !Task.isCancelled else {
             return .silence(
@@ -1022,6 +1045,41 @@ final class GhostBrainServerHost: @unchecked Sendable {
             generated: true,
             generatorMilliseconds: generatorMilliseconds
         )
+    }
+
+    static let maximumGroundingSnippetCount = 8
+    static let maximumGroundingSnippetCharacters = 1_024
+
+    /// Scrubs, deduplicates, and bounds provider-returned grounding snippets
+    /// before they may enter `FactualGroundingPolicy`. Any snippet that is
+    /// empty or fails a post-truncation re-scrub verification is dropped
+    /// fail-closed so unscrubbed PII in a provider snippet can never ground a
+    /// leaked email, phone number, or structured secret.
+    static func sanitizeGroundingSnippets(_ rawSnippets: [String]) -> [String] {
+        var sanitized: [String] = []
+        sanitized.reserveCapacity(min(rawSnippets.count, maximumGroundingSnippetCount))
+        var seenRaw = Set<String>()
+        var seenClean = Set<String>()
+
+        for raw in rawSnippets {
+            guard sanitized.count < maximumGroundingSnippetCount else { break }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenRaw.insert(trimmed).inserted else { continue }
+
+            let scrubbed = SecretRules.scrub(trimmed, config: .forPersistence).clean
+            let bounded = scrubbed.count > maximumGroundingSnippetCharacters
+                ? String(scrubbed.prefix(maximumGroundingSnippetCharacters))
+                : scrubbed
+
+            // Fail closed if post-cap verification still flags any secret or
+            // leaves nothing usable.
+            let verified = SecretRules.scrub(bounded, config: .forPersistence)
+            guard verified.findings.isEmpty else { continue }
+            let clean = verified.clean.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, seenClean.insert(clean).inserted else { continue }
+            sanitized.append(clean)
+        }
+        return sanitized
     }
 
     /// The personal model must only ever see finished words. Mid-word

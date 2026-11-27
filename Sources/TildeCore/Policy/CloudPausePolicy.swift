@@ -37,6 +37,16 @@ public enum CloudPausePolicy {
         guard SceneSuggestionPolicy.suppressionReason(scene: scene, textBeforeCursor: nil) != .promptInjection else {
             return false
         }
+        if let windowTitle = scene.windowTitle, !windowTitle.isEmpty {
+            let titleScene = ScreenScene.Scene(
+                mode: .referencing,
+                conversationTurns: [],
+                referenceSnippets: [windowTitle]
+            )
+            guard SceneSuggestionPolicy.suppressionReason(scene: titleScene, textBeforeCursor: nil) != .promptInjection else {
+                return false
+            }
+        }
         return true
     }
 
@@ -180,7 +190,7 @@ public enum CloudPausePolicy {
     /// safety, privacy, pause, scene-suppression, availability, keyboard-state,
     /// or future unknown reason.
     public static func shouldEscalateAfterTier1Silence(reason: SuggestionDecisionReason?) -> Bool {
-        guard let reason else { return true }
+        guard let reason else { return false }
         switch reason {
         case .lowConfidence,
              .emptyOutput,

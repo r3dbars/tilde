@@ -2085,9 +2085,11 @@ final class GhostInputController: IMKInputController {
     /// apps, Cloud Pause toggle, growing edge, and slices any matching prefix
     /// the writer typed while the cloud call was in flight.
     static func resolveCloudPausePresentation(
+        kind: GhostBrainRequestKind = .pauseEscalation,
         suggestion: String,
         requestContext: String,
         currentContext: String,
+        typedFallback: String = "",
         trailingTextAfterCaret: String,
         isGhostVisible: Bool,
         hasBufferedReveal: Bool,
@@ -2102,6 +2104,11 @@ final class GhostInputController: IMKInputController {
               !isOutcomeExcluded(bundleIdentifier: bundleIdentifier, secureInput: isSecureInput),
               SuggestionActivationPolicy.isAtGrowingEdge(trailingTextAfterCaret: trailingTextAfterCaret) else {
             return nil
+        }
+        if kind == .emptyCursor, !currentContext.isEmpty {
+            guard currentContext == typedFallback else {
+                return nil
+            }
         }
         return CloudPausePolicy.sliceMatchingPrefix(
             suggestion: suggestion,
@@ -2350,21 +2357,32 @@ final class GhostInputController: IMKInputController {
               field.selection.length == 0 else { return }
 
         let liveContext = contextBeforeCaret(liveClient, selection: field.selection)
-        if kind == .emptyCursor,
-           liveContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            // Confirm the composer is genuinely empty (not an unreadable field
-            // or caret at 0 above existing text) whenever no prefix was typed.
-            guard isConfirmedEmptyComposer(client: liveClient, field: field) else {
-                return
+        if kind == .emptyCursor {
+            if liveContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // Confirm the composer is genuinely empty (not an unreadable field
+                // or caret at 0 above existing text) whenever no prefix was typed.
+                guard isConfirmedEmptyComposer(client: liveClient, field: field) else {
+                    return
+                }
+            }
+            if !liveContext.isEmpty {
+                // Verify the writer actually typed this prefix into this field
+                // since focus so a same-app field switch to an unrelated field
+                // with matching prefix can never receive the slice.
+                guard liveContext == typedFallback else {
+                    return
+                }
             }
         }
         let liveTrailing = trailingTextAfterCaret(liveClient, selection: field.selection)
         let candidateWithSeparator = separator + rawSuggestion
 
         guard let sliced = Self.resolveCloudPausePresentation(
+            kind: kind,
             suggestion: candidateWithSeparator,
             requestContext: requestContext,
             currentContext: liveContext,
+            typedFallback: typedFallback,
             trailingTextAfterCaret: liveTrailing,
             isGhostVisible: state.isVisible,
             hasBufferedReveal: bufferedReveal != nil,
