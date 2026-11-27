@@ -131,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hasInitializedCloudPauseCoordinator = true
         return CloudPauseCoordinator(
             isEnabled: Self.cloudPauseGate,
+            backendProvider: Self.cloudPauseBackend,
             memoryStore: LocalTranscriptedMemoryStore(
                 embeddingClient: LocalLlamaEmbeddingClient(
                     configuration: LocalLlamaEmbeddingConfiguration(
@@ -139,7 +140,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                 )
             ),
-            codexClient: CodexCloudPauseClient(isEnabledProvider: Self.cloudPauseGate)
+            clientFactory: { choice in
+                Self.makeCloudPauseClient(for: choice)
+            }
         )
     }()
 
@@ -180,6 +183,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private nonisolated static func cloudPauseGate() -> Bool {
         TildeSettings().cloudPauseThinkerEnabled
+    }
+
+    private nonisolated static func cloudPauseBackend() -> CloudPauseBackendChoice {
+        TildeSettings().cloudPauseBackend
+    }
+
+    private nonisolated static func makeCloudPauseClient(
+        for choice: CloudPauseBackendChoice
+    ) -> any CloudPauseCompletionServing {
+        switch choice {
+        case .antigravityNeon:
+            return AntigravityCloudPauseClient(
+                modelId: AntigravityCloudPauseClient.defaultModel,
+                isEnabledProvider: Self.cloudPauseGate
+            )
+        case .antigravityHydrogen:
+            return AntigravityCloudPauseClient(
+                modelId: AntigravityCloudPauseClient.hydrogenModel,
+                isEnabledProvider: Self.cloudPauseGate
+            )
+        case .codexSol:
+            return CodexCloudPauseClient(
+                isEnabledProvider: Self.cloudPauseGate
+            )
+        }
     }
 
     private nonisolated static func cloudPauseProvider(
@@ -751,6 +779,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if hasInitializedCloudPauseCoordinator {
             let coordinator = self.cloudPauseCoordinator
             Task { await coordinator.handleEnabledChanged(false) }
+        }
+    }
+
+    func setCloudPauseBackend(_ backend: CloudPauseBackendChoice) {
+        guard launchMode == .production else { return }
+        if TildeSettings().cloudPauseThinkerEnabled || hasInitializedCloudPauseCoordinator {
+            let coordinator = self.cloudPauseCoordinator
+            Task { await coordinator.handleBackendChanged(backend) }
         }
     }
 

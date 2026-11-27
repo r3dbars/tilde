@@ -9,16 +9,20 @@ egress check loopback-only. The owner-approved opt-in Cloud Pause Thinker
 (`CloudPauseThinkerEnabled == true`) is strictly OFF by default, with zero
 cloud subprocesses and zero user-derived network egress while OFF (matching the
 Screen Memory covenant and loopback-only release egress proof). When explicitly
-enabled by the user, only three locally scrubbed context sources may be sent on
-empty-cursor / 500ms-pause fallbacks (with owner-approved 250ms speculative
-pause prefetch behind a strict 500ms pause/reveal gate): (1) locally scrubbed
-text before cursor in
+enabled by the user, only three locally scrubbed context sources may be sent
+through the user's selected local authenticated CLI subscription
+(`antigravity`/`agy acp` for Google Gemini 4 Neon [default] / Hydrogen, or
+`codex app-server` for OpenAI) on empty-cursor / 500ms-pause fallbacks (with
+owner-approved 250ms speculative pause prefetch behind a strict 500ms
+pause/reveal gate): (1) locally scrubbed text before cursor in
 the focused field, (2) locally scrubbed active screen scene/conversation
 context (only when Screen Memory is ON and neither sensitive nor excluded), and
 (3) top-K locally scrubbed relevant on-device Transcripted memory snippets.
 **Personal History is NEVER sent off-device** (even when Cloud Pause Thinker is
-enabled); raw unscrubbed text, secrets, and local paths are never sent; and
-macOS Secure Event Input and excluded apps always fail closed.
+enabled); raw unscrubbed text, secrets, and local paths are never sent;
+isolated sandboxed `cwd` / no MCP / no tools / `-32601` server-request
+rejection are enforced; and macOS Secure Event Input and excluded apps always
+fail closed.
 
 For Tilde Lab or autocomplete research work, also read
 [the staged research roadmap](docs/research-roadmap.md),

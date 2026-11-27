@@ -1,6 +1,21 @@
 import TildeCore
 import Foundation
 
+enum CloudPauseBackendChoice: String, CaseIterable, Identifiable, Sendable {
+    case antigravityNeon = "antigravity-neon"
+    case antigravityHydrogen = "antigravity-hydrogen"
+    case codexSol = "codex-sol"
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .antigravityNeon: "Gemini 4 Neon (Google · Writer)"
+        case .antigravityHydrogen: "Gemini 4 Hydrogen (Google · Fast ~1.1s)"
+        case .codexSol: "GPT-6.2 Sol (OpenAI Codex)"
+        }
+    }
+}
+
 /// Every menu setting, the process that owns it, and its default.
 ///
 /// The keyboard is a separate process, so its settings must be written to the
@@ -13,6 +28,7 @@ struct TildeSettings {
         case accessibilityRequested = "AccessibilityRequested"
         case localOCREvaluation = "LocalOCREvaluationEnabled"
         case cloudPauseThinkerEnabled = "CloudPauseThinkerEnabled"
+        case cloudPauseBackend = "CloudPauseBackend"
     }
 
     static let currentSetupVersion = 2
@@ -73,13 +89,29 @@ struct TildeSettings {
         nonmutating set { app.set(newValue, forKey: AppKey.localOCREvaluation.rawValue) }
     }
 
-    /// Opt-in Cloud Pause Thinker (`codex app-server` using the user's local
-    /// Codex / OpenAI subscription + local Transcripted embeddings on empty
-    /// actionable replies and 500 ms silent pauses). Strictly OFF by default so
-    /// fresh installs remain 100% local with zero external network egress.
+    /// Opt-in Cloud Pause Thinker (selected local Antigravity ACP or Codex CLI
+    /// subscription + local Transcripted embeddings on empty actionable replies
+    /// and 500 ms silent pauses). Strictly OFF by default so fresh installs
+    /// remain 100% local with zero external network egress.
     var cloudPauseThinkerEnabled: Bool {
         get { app.object(forKey: AppKey.cloudPauseThinkerEnabled.rawValue) as? Bool ?? false }
         nonmutating set { app.set(newValue, forKey: AppKey.cloudPauseThinkerEnabled.rawValue) }
+    }
+
+    /// Selected Tier-2 Cloud Pause Thinker backend when opt-in Cloud Pause
+    /// Thinker is enabled. Defaults to Google Gemini 4 Neon via local
+    /// Antigravity ACP. Has zero effect while `cloudPauseThinkerEnabled == false`.
+    var cloudPauseBackend: CloudPauseBackendChoice {
+        get {
+            guard let raw = app.string(forKey: AppKey.cloudPauseBackend.rawValue),
+                  let choice = CloudPauseBackendChoice(rawValue: raw) else {
+                return .antigravityNeon
+            }
+            return choice
+        }
+        nonmutating set {
+            app.set(newValue.rawValue, forKey: AppKey.cloudPauseBackend.rawValue)
+        }
     }
 
     var suggestionsEnabled: Bool {

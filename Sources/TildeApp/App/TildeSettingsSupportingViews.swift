@@ -6,7 +6,7 @@ struct CloudPauseThinkerToggleRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Toggle("Cloud Pause Thinker (Codex)", isOn: Binding(
+            Toggle("Cloud Pause Thinker", isOn: Binding(
                 get: { model.cloudPauseThinkerEnabled },
                 set: { enabled in
                     if enabled {
@@ -16,6 +16,17 @@ struct CloudPauseThinkerToggleRow: View {
                     }
                 }
             ))
+
+            if model.cloudPauseThinkerEnabled {
+                Picker("Cloud model", selection: Binding(
+                    get: { model.cloudPauseBackend },
+                    set: { model.setCloudPauseBackend($0) }
+                )) {
+                    ForEach(CloudPauseBackendChoice.allCases) { choice in
+                        Text(choice.displayName).tag(choice)
+                    }
+                }
+            }
 
             Text(model.cloudPauseThinkerExplanation)
                 .font(.caption)
@@ -29,7 +40,7 @@ struct CloudPauseThinkerToggleRow: View {
             Button("Turn On") { model.setCloudPauseThinkerEnabled(true) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When on, Tilde uses your local Codex / OpenAI subscription (gpt-6.2-sol ultrafast) with local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Secrets are scrubbed locally, and Secure Input and ignored apps are always honored.")
+            Text("When on, Tilde uses your selected local Antigravity (Google Gemini 4 Neon / Hydrogen) or Codex (OpenAI) subscription with local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Secrets are scrubbed locally, Personal History is never sent off-device, and Secure Input and ignored apps are always honored.")
         }
     }
 }
@@ -64,7 +75,9 @@ struct PrivacyAndDataView: View {
 
                 LabeledContent(
                     "Cloud Pause Thinker",
-                    value: model.cloudPauseThinkerEnabled ? "On (Codex)" : "Off (100% local)"
+                    value: model.cloudPauseThinkerEnabled
+                        ? "On (\(model.cloudPauseBackend.displayName))"
+                        : "Off (100% local)"
                 )
 
                 LabeledContent("Exact Screen Text", value: model.exactScreenTextGranted ? "On" : "Off")

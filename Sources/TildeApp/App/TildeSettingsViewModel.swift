@@ -67,6 +67,9 @@ extension Notification.Name {
     static let tildeCloudPauseThinkerEnabledDidChange = Notification.Name(
         "bar.r3d.tilde.cloudPauseThinkerEnabledDidChange"
     )
+    static let tildeCloudPauseBackendDidChange = Notification.Name(
+        "bar.r3d.tilde.cloudPauseBackendDidChange"
+    )
 }
 
 @MainActor
@@ -79,6 +82,7 @@ final class TildeSettingsViewModel: ObservableObject {
     @Published private(set) var screenRecordingGranted = false
     @Published private(set) var personalizationEnabled = false
     @Published private(set) var cloudPauseThinkerEnabled = false
+    @Published private(set) var cloudPauseBackend: CloudPauseBackendChoice = .antigravityNeon
     @Published private(set) var selectedProductionModel: TildeModelChoice?
     @Published private(set) var selectedPreviewModel: PreviewModelChoice?
     @Published private(set) var hasLocalOCREvaluationSamples = false
@@ -94,6 +98,7 @@ final class TildeSettingsViewModel: ObservableObject {
     private let personalHistory: PersonalHistoryController
     private let settings: TildeSettings
     private let onCloudPauseThinkerEnabledChanged: ((Bool) -> Void)?
+    private let onCloudPauseBackendChanged: ((CloudPauseBackendChoice) -> Void)?
     private let onDeleteCloudPauseMemoryIndex: (@Sendable () async -> Void)?
     private let deleteLocalOutcomeStores: () -> Void
     private var localOCREvaluationSummaryGeneration: UInt64 = 0
@@ -107,6 +112,7 @@ final class TildeSettingsViewModel: ObservableObject {
         personalHistory: PersonalHistoryController,
         settings: TildeSettings = TildeSettings(),
         onCloudPauseThinkerEnabledChanged: ((Bool) -> Void)? = nil,
+        onCloudPauseBackendChanged: ((CloudPauseBackendChoice) -> Void)? = nil,
         onDeleteCloudPauseMemoryIndex: (@Sendable () async -> Void)? = nil,
         deleteLocalOutcomeStores: @escaping () -> Void = { _ = TildeLocalOutcomeStores.deleteAll() }
     ) {
@@ -114,6 +120,7 @@ final class TildeSettingsViewModel: ObservableObject {
         self.personalHistory = personalHistory
         self.settings = settings
         self.onCloudPauseThinkerEnabledChanged = onCloudPauseThinkerEnabledChanged
+        self.onCloudPauseBackendChanged = onCloudPauseBackendChanged
         self.onDeleteCloudPauseMemoryIndex = onDeleteCloudPauseMemoryIndex
         self.deleteLocalOutcomeStores = deleteLocalOutcomeStores
         refresh()
@@ -180,6 +187,7 @@ final class TildeSettingsViewModel: ObservableObject {
         exactScreenTextGranted = AccessibilityPermission.isGranted()
         personalizationEnabled = personalHistory.isEnabled
         cloudPauseThinkerEnabled = settings.cloudPauseThinkerEnabled
+        cloudPauseBackend = settings.cloudPauseBackend
         selectedProductionModel = appDelegate?.selectedProductionModel()
         selectedPreviewModel = appDelegate?.selectedPreviewModel()
         Task { [weak self] in
@@ -348,13 +356,25 @@ final class TildeSettingsViewModel: ObservableObject {
         )
     }
 
+    func setCloudPauseBackend(_ backend: CloudPauseBackendChoice) {
+        guard backend != cloudPauseBackend || settings.cloudPauseBackend != backend else { return }
+        settings.cloudPauseBackend = backend
+        cloudPauseBackend = backend
+        onCloudPauseBackendChanged?(backend)
+        NotificationCenter.default.post(
+            name: .tildeCloudPauseBackendDidChange,
+            object: self,
+            userInfo: ["backend": backend.rawValue]
+        )
+    }
+
     var cloudPauseThinkerExplanation: String {
-        "Off by default (100% local). When on, uses your local Codex / OpenAI subscription (gpt-6.2-sol ultrafast) + local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Scrubs secrets locally and always honors Secure Input and ignored apps."
+        "Off by default (100% local). When on, uses your selected local Antigravity (Google Gemini 4 Neon / Hydrogen) or Codex (OpenAI) subscription + local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Scrubs secrets locally, never sends Personal History, and always honors Secure Input and ignored apps."
     }
 
     var privacySummaryText: String {
         cloudPauseThinkerEnabled
-            ? "Fast typing stays 100% on this Mac. Optional Cloud Pause Thinker is on: redacted context is sent through your local Codex subscription only on empty actionable replies and 500 ms silent pauses."
+            ? "Fast typing stays 100% on this Mac. Optional Cloud Pause Thinker is on (\(cloudPauseBackend.displayName)): redacted context is sent through your selected local Antigravity / Codex subscription only on empty actionable replies and 500 ms silent pauses."
             : "Your screen, writing, and learning stay on this Mac."
     }
 

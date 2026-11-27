@@ -15,9 +15,9 @@ enum GhostBrainClient {
     }
 
     private static let timeoutNanoseconds: UInt64 = 2_000_000_000
-    /// Tier-2 cloud pause requests overlap with a warm ~1.2 s cloud call and
-    /// allow a wider socket budget than local Tier-1 inference.
-    private static let cloudPauseTimeoutNanoseconds: UInt64 = 5_000_000_000
+    /// Tier-2 cloud pause requests allow a wider socket budget than local
+    /// Tier-1 inference so Gemini 4 Neon (2.2-4.2 s) and Codex complete cleanly.
+    private static let cloudPauseTimeoutNanoseconds: UInt64 = 7_000_000_000
     private static let worker = DispatchQueue(
         label: "bar.r3d.tilde.ghost-client",
         qos: .userInitiated,

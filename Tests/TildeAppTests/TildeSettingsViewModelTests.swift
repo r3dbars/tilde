@@ -126,6 +126,8 @@ struct TildeSettingsViewModelTests {
 
         var observedCallbacks: [Bool] = []
         var observedNotifications: [Bool] = []
+        var observedBackends: [CloudPauseBackendChoice] = []
+        var observedBackendNotifications: [String] = []
         let observer = NotificationCenter.default.addObserver(
             forName: .tildeCloudPauseThinkerEnabledDidChange,
             object: nil,
@@ -135,7 +137,19 @@ struct TildeSettingsViewModelTests {
                 observedNotifications.append(enabled)
             }
         }
-        defer { NotificationCenter.default.removeObserver(observer) }
+        let backendObserver = NotificationCenter.default.addObserver(
+            forName: .tildeCloudPauseBackendDidChange,
+            object: nil,
+            queue: nil
+        ) { notification in
+            if let backend = notification.userInfo?["backend"] as? String {
+                observedBackendNotifications.append(backend)
+            }
+        }
+        defer {
+            NotificationCenter.default.removeObserver(observer)
+            NotificationCenter.default.removeObserver(backendObserver)
+        }
 
         let model = TildeSettingsViewModel(
             appDelegate: nil,
@@ -144,13 +158,16 @@ struct TildeSettingsViewModelTests {
                 settings: settings
             ),
             settings: settings,
-            onCloudPauseThinkerEnabledChanged: { observedCallbacks.append($0) }
+            onCloudPauseThinkerEnabledChanged: { observedCallbacks.append($0) },
+            onCloudPauseBackendChanged: { observedBackends.append($0) }
         )
 
         #expect(!model.cloudPauseThinkerEnabled)
+        #expect(model.cloudPauseBackend == .antigravityNeon)
         #expect(model.privacySummaryText.contains("stay on this Mac"))
         #expect(model.cloudPauseThinkerExplanation.contains("100% local"))
-        #expect(model.cloudPauseThinkerExplanation.contains("gpt-6.2-sol"))
+        #expect(model.cloudPauseThinkerExplanation.contains("Antigravity"))
+        #expect(model.cloudPauseThinkerExplanation.contains("Codex"))
         #expect(model.cloudPauseThinkerExplanation.contains("Transcripted"))
         #expect(model.cloudPauseThinkerExplanation.contains("500 ms"))
         #expect(model.cloudPauseThinkerExplanation.contains("Secure Input"))
@@ -159,8 +176,23 @@ struct TildeSettingsViewModelTests {
         #expect(model.cloudPauseThinkerEnabled)
         #expect(settings.cloudPauseThinkerEnabled)
         #expect(model.privacySummaryText.contains("Cloud Pause Thinker"))
+        #expect(model.privacySummaryText.contains("Gemini 4 Neon"))
         #expect(observedCallbacks == [true])
         #expect(observedNotifications == [true])
+
+        model.setCloudPauseBackend(.antigravityHydrogen)
+        #expect(model.cloudPauseBackend == .antigravityHydrogen)
+        #expect(settings.cloudPauseBackend == .antigravityHydrogen)
+        #expect(model.privacySummaryText.contains("Gemini 4 Hydrogen"))
+        #expect(observedBackends == [.antigravityHydrogen])
+        #expect(observedBackendNotifications == ["antigravity-hydrogen"])
+
+        model.setCloudPauseBackend(.codexSol)
+        #expect(model.cloudPauseBackend == .codexSol)
+        #expect(settings.cloudPauseBackend == .codexSol)
+        #expect(model.privacySummaryText.contains("GPT-6.2 Sol"))
+        #expect(observedBackends == [.antigravityHydrogen, .codexSol])
+        #expect(observedBackendNotifications == ["antigravity-hydrogen", "codex-sol"])
 
         let reopened = TildeSettingsViewModel(
             appDelegate: nil,
@@ -171,6 +203,7 @@ struct TildeSettingsViewModelTests {
             settings: settings
         )
         #expect(reopened.cloudPauseThinkerEnabled)
+        #expect(reopened.cloudPauseBackend == .codexSol)
 
         model.setCloudPauseThinkerEnabled(false)
         #expect(!model.cloudPauseThinkerEnabled)

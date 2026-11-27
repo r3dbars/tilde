@@ -15,6 +15,9 @@ final class TildeSettingsWindowController: NSWindowController, NSWindowDelegate 
             personalHistory: personalHistory,
             onCloudPauseThinkerEnabledChanged: { [weak appDelegate] enabled in
                 appDelegate?.setCloudPauseThinkerEnabled(enabled)
+            },
+            onCloudPauseBackendChanged: { [weak appDelegate] backend in
+                appDelegate?.setCloudPauseBackend(backend)
             }
         )
         progressModel = YourTildeViewModel(personalHistory: personalHistory)

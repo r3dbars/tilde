@@ -4,25 +4,55 @@ import TildeCore
 
 /// Coordinates Tier-2 Cloud Pause completions across on-device Transcripted
 /// memory retrieval (`LocalTranscriptedMemoryStore`), scrubbed prompt assembly
-/// (`CloudPausePromptBuilder`), and the isolated `codex app-server` client
-/// (`CloudPauseCompletionServing`).
+/// (`CloudPausePromptBuilder`), and the selected isolated local CLI backend
+/// (`AntigravityCloudPauseClient` for Google Gemini 4 Neon / Hydrogen, or
+/// `CodexCloudPauseClient` for OpenAI GPT-6.2 Sol).
 ///
 /// Privacy & zero-work invariants:
 /// - `init` performs zero disk I/O, zero embedding calls, and zero subprocess
 ///   launches.
 /// - While `isEnabled()` is `false`, `complete(_:)` returns `nil` immediately
-///   and tears down any warm state.
+///   and tears down any warm state; `handleBackendChanged(_:)` performs zero
+///   work when disabled.
+/// - At most one cloud backend client is ever active at a time: switching
+///   backends stops the previous client cleanly before creating or prewarming
+///   the newly selected client.
 /// - Personal History is NEVER sent off-device: `personalVoiceScaffold` is
 ///   unconditionally `nil`.
 actor CloudPauseCoordinator {
-    static let defaultTurnTimeoutNanoseconds: UInt64 = CodexCloudPauseClient.defaultTimeoutNanoseconds
+    static let defaultTurnTimeoutNanoseconds: UInt64 = 6_000_000_000
     static let defaultMemoryResultLimit = 4
     static let maxRetrievalQueryCharacters = 600
 
     private let isEnabled: @Sendable () -> Bool
+    private let backendProvider: (@Sendable () -> CloudPauseBackendChoice)?
     private let memoryStore: LocalTranscriptedMemoryStore
-    private let codexClient: any CloudPauseCompletionServing
+    private let clientFactory: @Sendable (CloudPauseBackendChoice) -> any CloudPauseCompletionServing
+    private let retainsFixedClient: Bool
     private let turnTimeoutNanoseconds: UInt64
+
+    private var selectedBackend: CloudPauseBackendChoice
+    private var activeBackend: CloudPauseBackendChoice?
+    private var activeClient: (any CloudPauseCompletionServing)?
+    private var backendSwitchGeneration: UInt64 = 0
+
+    init(
+        isEnabled: @escaping @Sendable () -> Bool,
+        backendProvider: (@Sendable () -> CloudPauseBackendChoice)? = nil,
+        memoryStore: LocalTranscriptedMemoryStore,
+        clientFactory: @escaping @Sendable (CloudPauseBackendChoice) -> any CloudPauseCompletionServing,
+        turnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultTurnTimeoutNanoseconds
+    ) {
+        self.isEnabled = isEnabled
+        self.backendProvider = backendProvider
+        self.memoryStore = memoryStore
+        self.clientFactory = clientFactory
+        self.retainsFixedClient = false
+        self.turnTimeoutNanoseconds = max(1_000_000, turnTimeoutNanoseconds)
+        self.selectedBackend = backendProvider?() ?? .antigravityNeon
+        self.activeBackend = nil
+        self.activeClient = nil
+    }
 
     init(
         isEnabled: @escaping @Sendable () -> Bool,
@@ -31,12 +61,50 @@ actor CloudPauseCoordinator {
         turnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultTurnTimeoutNanoseconds
     ) {
         self.isEnabled = isEnabled
+        self.backendProvider = { .codexSol }
         self.memoryStore = memoryStore
-        self.codexClient = codexClient
+        self.clientFactory = { _ in codexClient }
+        self.retainsFixedClient = true
         self.turnTimeoutNanoseconds = max(1_000_000, turnTimeoutNanoseconds)
+        self.selectedBackend = .codexSol
+        self.activeBackend = .codexSol
+        self.activeClient = codexClient
+    }
+
+    private func desiredBackend() -> CloudPauseBackendChoice {
+        backendProvider?() ?? selectedBackend
+    }
+
+    private func resolveActiveClient() async -> (CloudPauseBackendChoice, any CloudPauseCompletionServing) {
+        while true {
+            let desired = desiredBackend()
+            if let current = activeClient {
+                if activeBackend == desired {
+                    return (desired, current)
+                }
+                activeClient = nil
+                activeBackend = nil
+                await current.stop()
+                continue
+            }
+            let next = clientFactory(desired)
+            activeBackend = desired
+            activeClient = next
+            return (desired, next)
+        }
     }
 
     func startIfEnabled() async {
+        guard isEnabled() else {
+            await stop()
+            return
+        }
+        let desired = desiredBackend()
+        if let previous = activeClient, activeBackend != desired {
+            activeClient = nil
+            activeBackend = nil
+            await previous.stop()
+        }
         guard isEnabled() else {
             await stop()
             return
@@ -51,7 +119,13 @@ actor CloudPauseCoordinator {
             await stop()
             return
         }
-        await codexClient.prewarm()
+        let (resolvedBackend, client) = await resolveActiveClient()
+        guard isEnabled() else {
+            await stop()
+            return
+        }
+        guard activeBackend == resolvedBackend else { return }
+        await client.prewarm()
         guard isEnabled() else {
             await stop()
             return
@@ -66,9 +140,41 @@ actor CloudPauseCoordinator {
         }
     }
 
+    func handleBackendChanged(_ backend: CloudPauseBackendChoice) async {
+        backendSwitchGeneration &+= 1
+        let switchGen = backendSwitchGeneration
+        selectedBackend = backend
+
+        if let previous = activeClient, activeBackend != backend {
+            activeClient = nil
+            activeBackend = nil
+            await previous.stop()
+        }
+
+        guard backendSwitchGeneration == switchGen else { return }
+        guard isEnabled() else {
+            if let lingering = activeClient {
+                if !retainsFixedClient {
+                    activeClient = nil
+                    activeBackend = nil
+                }
+                await lingering.stop()
+            }
+            return
+        }
+
+        await startIfEnabled()
+    }
+
     func stop() async {
         await memoryStore.stopAndClearMemoryCache()
-        await codexClient.stop()
+        if let client = activeClient {
+            if !retainsFixedClient {
+                activeClient = nil
+                activeBackend = nil
+            }
+            await client.stop()
+        }
     }
 
     /// Bounded synchronous quit-time teardown used by `AppDelegate.applicationWillTerminate`.
@@ -83,7 +189,13 @@ actor CloudPauseCoordinator {
 
     func deleteAllMemoryIndex() async {
         await memoryStore.deleteIndex()
-        await codexClient.stop()
+        if let client = activeClient {
+            if !retainsFixedClient {
+                activeClient = nil
+                activeBackend = nil
+            }
+            await client.stop()
+        }
     }
 
     func complete(_ request: CloudPauseRequest) async -> CloudPauseProviderResponse? {
@@ -166,7 +278,12 @@ actor CloudPauseCoordinator {
             fieldSessionIdentifier: request.fieldSessionIdentifier,
             scene: request.scrubbedScene
         )
-        let result = await codexClient.complete(
+        let (usedBackend, client) = await resolveActiveClient()
+        guard isEnabled(), !Task.isCancelled else {
+            if !isEnabled() { await stop() }
+            return nil
+        }
+        let result = await client.complete(
             prompt: prompt,
             timeoutNanoseconds: turnTimeoutNanoseconds,
             scopeKey: scopeKey
@@ -175,7 +292,8 @@ actor CloudPauseCoordinator {
             await stop()
             return nil
         }
-        guard !Task.isCancelled,
+        guard activeBackend == usedBackend,
+              !Task.isCancelled,
               result.outcome == .completed,
               let raw = result.text,
               !raw.isEmpty else {

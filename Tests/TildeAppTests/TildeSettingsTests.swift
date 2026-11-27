@@ -105,6 +105,38 @@ struct TildeSettingsTests {
         #expect(app.object(forKey: "CloudPauseThinkerEnabled") as? Bool == false)
     }
 
+    @Test("Cloud Pause backend defaults to Gemini 4 Neon and persists in the app domain")
+    func cloudPauseBackendPreference() {
+        let keyboardName = "tilde.tests.keyboard.\(UUID().uuidString)"
+        let appName = "tilde.tests.app.\(UUID().uuidString)"
+        let keyboard = UserDefaults(suiteName: keyboardName)!
+        let app = UserDefaults(suiteName: appName)!
+        keyboard.removePersistentDomain(forName: keyboardName)
+        app.removePersistentDomain(forName: appName)
+        let settings = TildeSettings(keyboard: keyboard, app: app)
+
+        #expect(settings.cloudPauseBackend == .antigravityNeon)
+        #expect(app.object(forKey: "CloudPauseBackend") == nil)
+        #expect(!settings.cloudPauseThinkerEnabled)
+
+        settings.cloudPauseBackend = .antigravityHydrogen
+        #expect(settings.cloudPauseBackend == .antigravityHydrogen)
+        #expect(app.string(forKey: "CloudPauseBackend") == "antigravity-hydrogen")
+        #expect(keyboard.object(forKey: "CloudPauseBackend") == nil)
+
+        settings.cloudPauseBackend = .codexSol
+        #expect(settings.cloudPauseBackend == .codexSol)
+        #expect(app.string(forKey: "CloudPauseBackend") == "codex-sol")
+
+        // Unknown persisted raw value safely falls back to Gemini 4 Neon.
+        app.set("unknown-backend", forKey: "CloudPauseBackend")
+        #expect(settings.cloudPauseBackend == .antigravityNeon)
+
+        #expect(CloudPauseBackendChoice.antigravityNeon.displayName.contains("Gemini 4 Neon"))
+        #expect(CloudPauseBackendChoice.antigravityHydrogen.displayName.contains("Gemini 4 Hydrogen"))
+        #expect(CloudPauseBackendChoice.codexSol.displayName.contains("GPT-6.2 Sol"))
+    }
+
     @Test("Incremental OCR's toggle lands in the keyboard domain, off by default, explicitly settable either way")
     func incrementalOCRToggle() {
         let (settings, keyboard) = makeSettings()

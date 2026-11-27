@@ -26,9 +26,11 @@ safer, or simpler.
   when OFF (preserving 100% local operation and the loopback-only release
   egress proof). When explicitly enabled by the user
   (`CloudPauseThinkerEnabled == true`), only these three locally scrubbed
-  context sources may be sent through the user's local authenticated `codex`
-  subscription on empty-cursor / 500ms-pause fallbacks (with owner-approved
-  250ms speculative pause prefetch behind a strict 500ms pause/reveal gate):
+  context sources may be sent through the user's selected local authenticated
+  CLI subscription (`antigravity`/`agy acp` for Google Gemini 4 Neon [default]
+  or Gemini 4 Hydrogen, or `codex app-server` for OpenAI GPT-6.2 Sol) on
+  empty-cursor / 500ms-pause fallbacks (with owner-approved 250ms speculative
+  pause prefetch behind a strict 500ms pause/reveal gate):
   1. locally scrubbed text before cursor in the focused field,
   2. locally scrubbed active screen scene/conversation context (only when
      Screen Memory is ON and neither sensitive nor excluded), and
@@ -36,10 +38,14 @@ safer, or simpler.
   **Personal History is NEVER sent off-device** (even when Cloud Pause Thinker
   is enabled). Raw unscrubbed text, secrets, and local paths are never sent;
   local `SecretRules` scrubbing, macOS Secure Event Input, and excluded-app
-  gates always fail closed. `codex app-server` runs inside an isolated
-  owner-only `CODEX_HOME` and private `cwd` with history persistence disabled,
-  MCP servers and interactive/agentic tools and features disabled, server
-  requests rejected, and fresh ephemeral unsubscribed threads per turn.
+  gates always fail closed. Both backends run inside an isolated owner-only
+  sandboxed `cwd` (plus an isolated owner-only `CODEX_HOME` with history
+  persistence disabled for Codex, and `--sandbox --disable-telemetry
+  --include-default-customizations=false` with empty `clientCapabilities` for
+  Antigravity ACP), with MCP servers and interactive/agentic tools and features
+  disabled, all JSON-RPC server requests rejected with `-32601`, at most one
+  active cloud CLI child at a time, and clean/ephemeral sessions closed or
+  unsubscribed on rotation, abort, or teardown.
 - The product is the input method. Render with IMKit marked text in the focused
   app; do not add an Accessibility/overlay insertion path. Reading screen
   text through the Accessibility API is permitted under the same Screen

@@ -988,4 +988,339 @@ struct HybridCloudPauseIntegrationTests {
         #expect(await stack.embedder.batchCallCount == 0)
         #expect(stack.transport.launchCount == 0)
     }
+
+    @Test("10. Switching Cloud Pause backends stops the old client, prewarms the new one, and does zero work while OFF")
+    func switchingBackendsStopsOldAndPrewarmsNew() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        #expect(CloudPauseCoordinator.defaultTurnTimeoutNanoseconds == 6_000_000_000)
+
+        let enabled = AtomicBoolBox(false)
+        final class AtomicBackendBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: CloudPauseBackendChoice
+            init(_ initial: CloudPauseBackendChoice) { self.value = initial }
+            var current: CloudPauseBackendChoice {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+        let backendBox = AtomicBackendBox(.antigravityNeon)
+
+        let neonClient = SpyCloudPauseClient(label: "neon")
+        let hydrogenClient = SpyCloudPauseClient(label: "hydrogen")
+        let codexClient = SpyCloudPauseClient(label: "codex")
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { enabled.current },
+            backendProvider: { backendBox.current },
+            memoryStore: store,
+            clientFactory: { choice in
+                switch choice {
+                case .antigravityNeon: neonClient
+                case .antigravityHydrogen: hydrogenClient
+                case .codexSol: codexClient
+                }
+            }
+        )
+
+        // While OFF, switching backends performs ZERO prewarms or launches.
+        backendBox.current = .codexSol
+        await coordinator.handleBackendChanged(.codexSol)
+        #expect(await neonClient.prewarmCount == 0)
+        #expect(await codexClient.prewarmCount == 0)
+
+        // Enable on default Gemini 4 Neon -> prewarms only Neon.
+        backendBox.current = .antigravityNeon
+        enabled.current = true
+        await coordinator.handleEnabledChanged(true)
+        #expect(await neonClient.prewarmCount == 1)
+        #expect(await neonClient.stopCount == 0)
+        #expect(await hydrogenClient.prewarmCount == 0)
+        #expect(await codexClient.prewarmCount == 0)
+
+        // Switch Neon -> Hydrogen: stops Neon first, then prewarms Hydrogen.
+        backendBox.current = .antigravityHydrogen
+        await coordinator.handleBackendChanged(.antigravityHydrogen)
+        #expect(await neonClient.stopCount == 1)
+        #expect(await hydrogenClient.prewarmCount == 1)
+        #expect(await codexClient.prewarmCount == 0)
+
+        // Switch Hydrogen -> Codex: stops Hydrogen first, then prewarms Codex.
+        backendBox.current = .codexSol
+        await coordinator.handleBackendChanged(.codexSol)
+        #expect(await hydrogenClient.stopCount == 1)
+        #expect(await codexClient.prewarmCount == 1)
+
+        await coordinator.stop()
+        #expect(await codexClient.stopCount == 1)
+    }
+
+    @Test("11. End-to-end GhostBrainServerHost -> CloudPauseCoordinator -> AntigravityCloudPauseClient (Gemini 4 Neon default)")
+    func endToEndAntigravityACPIntegration() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-27-infra.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: meeting
+            ---
+            Dana confirmed the staging proxy deployment runs on port 8443.
+            """
+        )
+
+        let geminiDir = fixture.rootURL.appendingPathComponent(".gemini", isDirectory: true)
+        let antigravityDir = geminiDir.appendingPathComponent("antigravity", isDirectory: true)
+        let antigravityCwd = fixture.rootURL.appendingPathComponent("antigravity-cwd", isDirectory: true)
+        try FileManager.default.createDirectory(at: antigravityDir, withIntermediateDirectories: true)
+
+        let enabled = AtomicBoolBox(true)
+        let prompts = PromptRecorder()
+        let embedder = IntegrationMockEmbedder()
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: embedder,
+            nowProvider: { Date(timeIntervalSince1970: 1_795_737_600) }
+        )
+
+        let acpTransport = IntegrationMockAntigravityTransport { prompt in
+            prompts.append(prompt)
+            return "I'll confirm port 8443 with Dana."
+        }
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { enabled.current },
+            backendProvider: { .antigravityNeon },
+            memoryStore: store,
+            clientFactory: { choice in
+                let modelId = (choice == .antigravityHydrogen)
+                    ? AntigravityCloudPauseClient.hydrogenModel
+                    : AntigravityCloudPauseClient.defaultModel
+                return AntigravityCloudPauseClient(
+                    modelId: modelId,
+                    transport: acpTransport,
+                    executablePathProvider: { "/mock/bin/agy" },
+                    isEnabledProvider: { enabled.current },
+                    cwdURL: antigravityCwd,
+                    geminiDirURL: geminiDir,
+                    enableStandbyPriming: false,
+                    diagnostics: .disabled
+                )
+            }
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(
+                    speaker: .other,
+                    text: "Which port should we use for the staging proxy deployment?"
+                ),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack"
+        )
+        let runtime = LlamaServerProcessHost(port: 19_922, assetResolver: { nil })
+        let host = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: StubPersonalHistoryIngester(),
+            sceneProvider: { _, _, _, _ in scene },
+            suggestionsGate: { true },
+            screenMemoryToggleGate: { true },
+            personalVoiceScaffoldProvider: { _, _ in "UNIQUE_PERSONAL_HISTORY_SENTINEL_NEVER_CLOUD" },
+            cloudPauseProvider: { request in
+                await coordinator.complete(request)
+            },
+            cloudPauseGate: { enabled.current },
+            excludedAppsProvider: { [] },
+            secureEventInputChecker: { false },
+            productProfile: .production
+        )
+
+        await store.refreshNow()
+        let response = await host.handleCloudPause(
+            GhostBrainRequest(
+                context: "",
+                app: "com.tinyspeck.slackmacgap",
+                fieldSessionIdentifier: sessionID,
+                requestKind: .emptyCursor
+            )
+        ).stamped(cloudPauseEnabled: host.isCloudPauseEnabled)
+
+        #expect(response.outcome == .suggestion)
+        #expect(response.suggestion == "I'll confirm port 8443 with Dana.")
+        #expect(response.source == TextFreeCandidateSource.cloudPause.rawValue)
+        #expect(response.cloudPauseEnabled == true)
+        #expect(acpTransport.launchCount == 1)
+        #expect(acpTransport.configuredModels == ["gemini-4-neon"])
+
+        let sentPrompt = try #require(prompts.all.first)
+        #expect(sentPrompt.contains("Dana"))
+        #expect(sentPrompt.contains("8443"))
+        #expect(!sentPrompt.contains("UNIQUE_PERSONAL_HISTORY_SENTINEL_NEVER_CLOUD"))
+    }
+}
+
+private actor SpyCloudPauseClient: CloudPauseCompletionServing {
+    let label: String
+    private(set) var prewarmCount = 0
+    private(set) var stopCount = 0
+    private(set) var completeCount = 0
+
+    init(label: String) {
+        self.label = label
+    }
+
+    func complete(prompt: String, timeoutNanoseconds: UInt64, scopeKey: String?) async -> CloudPauseResult {
+        completeCount += 1
+        return CloudPauseResult(
+            text: "from-\(label)",
+            outcome: .completed,
+            firstTokenMilliseconds: 10,
+            totalMilliseconds: 20,
+            rotatedThread: true
+        )
+    }
+
+    func prewarm() async {
+        prewarmCount += 1
+    }
+
+    func stop() async {
+        stopCount += 1
+    }
+
+    func availabilityStatus() async -> CloudPauseClientStatus {
+        .ready
+    }
+}
+
+private final class IntegrationMockAntigravitySession: CodexProcessSession, @unchecked Sendable {
+    let incomingLines: AsyncStream<Data>
+    private let continuation: AsyncStream<Data>.Continuation
+    private let lock = NSLock()
+    private var _isRunning = true
+    private var _sessionCounter = 0
+    private var _configuredModels: [String] = []
+    private let onPrompt: @Sendable (String) -> String
+
+    var isRunning: Bool { lock.withLock { _isRunning } }
+    var configuredModels: [String] { lock.withLock { _configuredModels } }
+
+    init(onPrompt: @escaping @Sendable (String) -> String) {
+        let (stream, cont) = AsyncStream.makeStream(of: Data.self)
+        self.incomingLines = stream
+        self.continuation = cont
+        self.onPrompt = onPrompt
+    }
+
+    func sendLine(_ line: Data) async throws {
+        guard isRunning else { throw CodexProcessTransportError.sessionClosed }
+        guard let msg = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let method = msg["method"] as? String else {
+            return
+        }
+        let id = msg["id"]
+        switch method {
+        case "initialize":
+            emit(["jsonrpc": "2.0", "id": id as Any, "result": ["protocolVersion": 1]])
+        case "session/new":
+            let num = lock.withLock { () -> Int in
+                _sessionCounter += 1
+                return _sessionCounter
+            }
+            emit(["jsonrpc": "2.0", "id": id as Any, "result": ["sessionId": "acp-int-\(num)"]])
+        case "session/set_config_option":
+            if let params = msg["params"] as? [String: Any],
+               params["configId"] as? String == "model",
+               let val = params["value"] as? String {
+                lock.withLock { _configuredModels.append(val) }
+            }
+            emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+        case "session/prompt":
+            let params = msg["params"] as? [String: Any] ?? [:]
+            let sid = params["sessionId"] as? String ?? ""
+            let prompt = (params["prompt"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+            let reply = onPrompt(prompt)
+            // Emit a thought chunk that must be ignored before the message chunk.
+            emit([
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": [
+                    "sessionId": sid,
+                    "update": [
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": ["type": "text", "text": "hidden thinking"],
+                    ],
+                ],
+            ])
+            if !reply.isEmpty {
+                emit([
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": [
+                        "sessionId": sid,
+                        "update": [
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": ["type": "text", "text": reply],
+                        ],
+                    ],
+                ])
+            }
+            emit(["jsonrpc": "2.0", "id": id as Any, "result": ["stopReason": "end_turn"]])
+        case "session/close":
+            emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+        default:
+            break
+        }
+    }
+
+    func terminate() async {
+        lock.withLock { _isRunning = false }
+        continuation.finish()
+    }
+
+    private func emit(_ object: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        continuation.yield(data)
+    }
+}
+
+private final class IntegrationMockAntigravityTransport: CodexProcessTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _sessions: [IntegrationMockAntigravitySession] = []
+    private var _launchCount = 0
+    private let onPrompt: @Sendable (String) -> String
+
+    init(onPrompt: @escaping @Sendable (String) -> String) {
+        self.onPrompt = onPrompt
+    }
+
+    var launchCount: Int { lock.withLock { _launchCount } }
+    var configuredModels: [String] {
+        lock.withLock { _sessions.flatMap(\.configuredModels) }
+    }
+
+    func launch(
+        executablePath: String,
+        arguments: [String],
+        currentDirectoryURL: URL,
+        environment: [String: String]
+    ) async throws -> any CodexProcessSession {
+        let session = IntegrationMockAntigravitySession(onPrompt: onPrompt)
+        lock.withLock {
+            _launchCount += 1
+            _sessions.append(session)
+        }
+        return session
+    }
 }
