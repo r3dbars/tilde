@@ -19,10 +19,24 @@ the focused field, (2) locally scrubbed active screen scene/conversation
 context (only when Screen Memory is ON and neither sensitive nor excluded), and
 (3) top-K locally scrubbed relevant on-device Transcripted memory snippets.
 **Personal History is NEVER sent off-device** (even when Cloud Pause Thinker is
-enabled); raw unscrubbed text, secrets, and local paths are never sent;
-isolated sandboxed `cwd` / no MCP / no tools / `-32601` server-request
-rejection are enforced; and macOS Secure Event Input and excluded apps always
-fail closed.
+enabled); raw unscrubbed text, secrets, and local paths are never sent; macOS
+Secure Event Input and excluded apps always fail closed; and at most one cloud
+CLI child runs at a time (teardown is serialized before starting a replacement).
+**OpenAI Codex (`codex app-server`)** runs in a dedicated Tilde-owned `0700`
+`CODEX_HOME` (minimal `config.toml`, `history.persistence = "none"`, zero MCP
+servers, interactive/agentic tools and features disabled) and private `0700`
+empty `cwd`, rejecting server requests (`-32601`) and using fresh/scoped
+ephemeral unsubscribed threads. **Google Antigravity (`antigravity`/`agy acp`)**
+runs with `--stdio --sandbox --disable-telemetry
+--include-default-customizations=false`, private `0700` empty `cwd`, empty
+`clientCapabilities`, `mcpServers: []`, `mode: "default"`, rejecting all
+server/permission requests (`-32601`), and closing ephemeral sessions
+(`session/close`); it uses the user's `--gemini-dir ~/.gemini --app-data-dir
+antigravity` profile for Google OAuth auth (so local ACP session/log metadata
+may be written under `~/.gemini/antigravity` outside Tilde's Delete Learning
+Data button, and read-only built-in agent capabilities that do not request
+permission are constrained only by `--sandbox`, empty `cwd`, and prompt
+instructions).
 
 For Tilde Lab or autocomplete research work, also read
 [the staged research roadmap](docs/research-roadmap.md),

@@ -192,20 +192,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private nonisolated static func makeCloudPauseClient(
         for choice: CloudPauseBackendChoice
     ) -> any CloudPauseCompletionServing {
+        let clientEnabled: @Sendable () -> Bool = {
+            Self.cloudPauseGate() && Self.cloudPauseBackend() == choice
+        }
         switch choice {
         case .antigravityNeon:
             return AntigravityCloudPauseClient(
                 modelId: AntigravityCloudPauseClient.defaultModel,
-                isEnabledProvider: Self.cloudPauseGate
+                isEnabledProvider: clientEnabled
             )
         case .antigravityHydrogen:
             return AntigravityCloudPauseClient(
                 modelId: AntigravityCloudPauseClient.hydrogenModel,
-                isEnabledProvider: Self.cloudPauseGate
+                isEnabledProvider: clientEnabled
             )
         case .codexSol:
             return CodexCloudPauseClient(
-                isEnabledProvider: Self.cloudPauseGate
+                isEnabledProvider: clientEnabled
             )
         }
     }

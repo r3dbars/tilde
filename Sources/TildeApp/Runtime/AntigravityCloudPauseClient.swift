@@ -33,8 +33,8 @@ import TildeCore
 ///   `session/close` so no sessions accumulate in RAM and zero cross-conversation
 ///   bleed occurs. Recycles the child process after `maxSessionsPerProcess` (256)
 ///   sessions as a memory backstop.
-/// - Exponential crash backoff resets ONLY on clean completion (never on boot or
-///   intentional `stop()`).
+/// - Exponential crash backoff resets on clean completion or intentional
+///   `stop()` (never merely on process boot).
 /// - Privacy-safe diagnostics only (`cloud-pause-timing` with numeric timings,
 ///   fixed outcome enum, and boolean `rotatedThread` — never prompt or output).
 actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
@@ -105,8 +105,10 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
             candidates.append("/usr/local/bin/agy")
         }
         if let pathEnv = environment["PATH"] {
-            for entry in pathEnv.split(separator: ":") where !entry.isEmpty {
-                candidates.append(URL(fileURLWithPath: String(entry)).appendingPathComponent("agy").path)
+            for entry in pathEnv.split(separator: ":") {
+                let dir = String(entry)
+                guard dir.hasPrefix("/") else { continue }
+                candidates.append(URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent("agy").path)
             }
         }
         var seen = Set<String>()
@@ -1960,11 +1962,13 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
     }
 
     private func extractRequestId(_ value: Any?) -> Int64? {
-        if let int64 = value as? Int64 { return int64 }
-        if let int = value as? Int { return Int64(int) }
-        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+        guard let value else { return nil }
+        if let number = value as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
             return number.int64Value
         }
+        if let int64 = value as? Int64 { return int64 }
+        if let int = value as? Int { return Int64(int) }
         return nil
     }
 

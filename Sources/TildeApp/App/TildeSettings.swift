@@ -10,7 +10,7 @@ enum CloudPauseBackendChoice: String, CaseIterable, Identifiable, Sendable {
     var displayName: String {
         switch self {
         case .antigravityNeon: "Gemini 4 Neon (Google · Writer)"
-        case .antigravityHydrogen: "Gemini 4 Hydrogen (Google · Fast ~1.1s)"
+        case .antigravityHydrogen: "Gemini 4 Hydrogen (Google · Fast)"
         case .codexSol: "GPT-6.2 Sol (OpenAI Codex)"
         }
     }

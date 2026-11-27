@@ -28,13 +28,14 @@ actor CloudPauseCoordinator {
     private let backendProvider: (@Sendable () -> CloudPauseBackendChoice)?
     private let memoryStore: LocalTranscriptedMemoryStore
     private let clientFactory: @Sendable (CloudPauseBackendChoice) -> any CloudPauseCompletionServing
-    private let retainsFixedClient: Bool
     private let turnTimeoutNanoseconds: UInt64
 
     private var selectedBackend: CloudPauseBackendChoice
     private var activeBackend: CloudPauseBackendChoice?
     private var activeClient: (any CloudPauseCompletionServing)?
     private var backendSwitchGeneration: UInt64 = 0
+    private var retiringTask: Task<Void, Never>?
+    private var retiringTaskID: UInt64 = 0
 
     init(
         isEnabled: @escaping @Sendable () -> Bool,
@@ -47,7 +48,6 @@ actor CloudPauseCoordinator {
         self.backendProvider = backendProvider
         self.memoryStore = memoryStore
         self.clientFactory = clientFactory
-        self.retainsFixedClient = false
         self.turnTimeoutNanoseconds = max(1_000_000, turnTimeoutNanoseconds)
         self.selectedBackend = backendProvider?() ?? .antigravityNeon
         self.activeBackend = nil
@@ -64,7 +64,6 @@ actor CloudPauseCoordinator {
         self.backendProvider = { .codexSol }
         self.memoryStore = memoryStore
         self.clientFactory = { _ in codexClient }
-        self.retainsFixedClient = true
         self.turnTimeoutNanoseconds = max(1_000_000, turnTimeoutNanoseconds)
         self.selectedBackend = .codexSol
         self.activeBackend = .codexSol
@@ -75,16 +74,56 @@ actor CloudPauseCoordinator {
         backendProvider?() ?? selectedBackend
     }
 
-    private func resolveActiveClient() async -> (CloudPauseBackendChoice, any CloudPauseCompletionServing) {
+    private func clearRetiringTaskIfMatching(_ id: UInt64) {
+        if retiringTaskID == id {
+            retiringTask = nil
+        }
+    }
+
+    private func waitForRetiringTasks() async {
+        while let pending = retiringTask {
+            await pending.value
+        }
+    }
+
+    @discardableResult
+    private func enqueueRetireActiveClient() -> Task<Void, Never>? {
+        guard let previous = activeClient else {
+            return retiringTask
+        }
+        activeClient = nil
+        activeBackend = nil
+
+        let priorTask = retiringTask
+        retiringTaskID &+= 1
+        let taskID = retiringTaskID
+        let task = Task {
+            await priorTask?.value
+            await previous.stop()
+            await self.clearRetiringTaskIfMatching(taskID)
+        }
+        retiringTask = task
+        return task
+    }
+
+    private func retireActiveClient() async {
+        _ = enqueueRetireActiveClient()
+        await waitForRetiringTasks()
+    }
+
+    private func resolveActiveClient() async -> (CloudPauseBackendChoice, any CloudPauseCompletionServing)? {
         while true {
+            await waitForRetiringTasks()
+            guard isEnabled() else {
+                await retireActiveClient()
+                return nil
+            }
             let desired = desiredBackend()
             if let current = activeClient {
                 if activeBackend == desired {
                     return (desired, current)
                 }
-                activeClient = nil
-                activeBackend = nil
-                await current.stop()
+                await retireActiveClient()
                 continue
             }
             let next = clientFactory(desired)
@@ -95,15 +134,14 @@ actor CloudPauseCoordinator {
     }
 
     func startIfEnabled() async {
+        await waitForRetiringTasks()
         guard isEnabled() else {
             await stop()
             return
         }
         let desired = desiredBackend()
-        if let previous = activeClient, activeBackend != desired {
-            activeClient = nil
-            activeBackend = nil
-            await previous.stop()
+        if activeClient != nil, activeBackend != desired {
+            await retireActiveClient()
         }
         guard isEnabled() else {
             await stop()
@@ -119,16 +157,32 @@ actor CloudPauseCoordinator {
             await stop()
             return
         }
-        let (resolvedBackend, client) = await resolveActiveClient()
-        guard isEnabled() else {
-            await stop()
+        guard let (resolvedBackend, client) = await resolveActiveClient() else {
             return
         }
-        guard activeBackend == resolvedBackend else { return }
+        guard isEnabled() else {
+            let wasActive = (client === activeClient)
+            await stop()
+            if !wasActive {
+                await client.stop()
+            }
+            return
+        }
+        guard client === activeClient, activeBackend == resolvedBackend else {
+            await client.stop()
+            return
+        }
         await client.prewarm()
         guard isEnabled() else {
+            let wasActive = (client === activeClient)
             await stop()
+            if !wasActive {
+                await client.stop()
+            }
             return
+        }
+        if client !== activeClient || activeBackend != resolvedBackend {
+            await client.stop()
         }
     }
 
@@ -145,21 +199,15 @@ actor CloudPauseCoordinator {
         let switchGen = backendSwitchGeneration
         selectedBackend = backend
 
-        if let previous = activeClient, activeBackend != backend {
-            activeClient = nil
-            activeBackend = nil
-            await previous.stop()
+        if activeClient != nil, activeBackend != backend {
+            await retireActiveClient()
+        } else {
+            await waitForRetiringTasks()
         }
 
         guard backendSwitchGeneration == switchGen else { return }
         guard isEnabled() else {
-            if let lingering = activeClient {
-                if !retainsFixedClient {
-                    activeClient = nil
-                    activeBackend = nil
-                }
-                await lingering.stop()
-            }
+            await retireActiveClient()
             return
         }
 
@@ -167,14 +215,9 @@ actor CloudPauseCoordinator {
     }
 
     func stop() async {
+        _ = enqueueRetireActiveClient()
         await memoryStore.stopAndClearMemoryCache()
-        if let client = activeClient {
-            if !retainsFixedClient {
-                activeClient = nil
-                activeBackend = nil
-            }
-            await client.stop()
-        }
+        await retireActiveClient()
     }
 
     /// Bounded synchronous quit-time teardown used by `AppDelegate.applicationWillTerminate`.
@@ -188,14 +231,9 @@ actor CloudPauseCoordinator {
     }
 
     func deleteAllMemoryIndex() async {
+        _ = enqueueRetireActiveClient()
         await memoryStore.deleteIndex()
-        if let client = activeClient {
-            if !retainsFixedClient {
-                activeClient = nil
-                activeBackend = nil
-            }
-            await client.stop()
-        }
+        await retireActiveClient()
     }
 
     func complete(_ request: CloudPauseRequest) async -> CloudPauseProviderResponse? {
@@ -278,9 +316,19 @@ actor CloudPauseCoordinator {
             fieldSessionIdentifier: request.fieldSessionIdentifier,
             scene: request.scrubbedScene
         )
-        let (usedBackend, client) = await resolveActiveClient()
+        guard let (usedBackend, client) = await resolveActiveClient() else {
+            return nil
+        }
         guard isEnabled(), !Task.isCancelled else {
-            if !isEnabled() { await stop() }
+            if !isEnabled() {
+                let wasActive = (client === activeClient)
+                await stop()
+                if !wasActive {
+                    await client.stop()
+                }
+            } else if client !== activeClient {
+                await client.stop()
+            }
             return nil
         }
         let result = await client.complete(
@@ -289,11 +337,19 @@ actor CloudPauseCoordinator {
             scopeKey: scopeKey
         )
         guard isEnabled() else {
+            let wasActive = (client === activeClient)
             await stop()
+            if !wasActive {
+                await client.stop()
+            }
             return nil
         }
-        guard activeBackend == usedBackend,
-              !Task.isCancelled,
+        guard client === activeClient,
+              activeBackend == usedBackend else {
+            await client.stop()
+            return nil
+        }
+        guard !Task.isCancelled,
               result.outcome == .completed,
               let raw = result.text,
               !raw.isEmpty else {

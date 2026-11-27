@@ -929,6 +929,20 @@ struct AntigravityCloudPauseClientTests {
                 searchStandardBinPaths: false
             ) == pathAgy.path)
 
+            // Relative PATH entries must be ignored (never matched against cwd).
+            #expect(AntigravityCloudPauseClient.resolveExecutablePath(
+                fileManager: fm,
+                environment: ["PATH": ".:relative/bin:\(pathBinDir.path)"],
+                homeDirectoryURL: homeRoot,
+                searchStandardBinPaths: false
+            ) == pathAgy.path)
+            #expect(AntigravityCloudPauseClient.resolveExecutablePath(
+                fileManager: fm,
+                environment: ["PATH": ".:relative/bin"],
+                homeDirectoryURL: homeRoot,
+                searchStandardBinPaths: false
+            ) == vNew.path)
+
             // Step 1 (`~/.local/bin/agy`) overrides PATH.
             let localBinAgy = homeRoot.appendingPathComponent(".local/bin/agy")
             try makeFile(at: localBinAgy, executable: true, mtime: Date(timeIntervalSince1970: 1_700_000_100))
@@ -939,6 +953,65 @@ struct AntigravityCloudPauseClientTests {
                 searchStandardBinPaths: false
             ) == localBinAgy.path)
         }
+    }
+
+    @Test("Boolean JSON-RPC response id: true is rejected instead of coerced to numeric request id 1")
+    func booleanResponseIdIsNotCoercedToNumericRequestId() async throws {
+        let env = try AntigravityIsolatedTestEnv()
+        let sessionCounter = AntigravityCounter()
+        let transport = MockAntigravityTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    // Emit a bogus response with boolean `id: true` BEFORE the real `id: 1` response.
+                    // If `true` were coerced to Int(1), initialize would fail with that bogus error!
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "id": true,
+                        "error": ["code": -32000, "message": "boolean id trap"],
+                    ])
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["protocolVersion": 1]])
+                case "session/new":
+                    let sid = "acp-bool-\(sessionCounter.next())"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["sessionId": sid]])
+                case "session/set_config_option", "session/close":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "session/prompt":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let sid = params["sessionId"] as? String ?? ""
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": [
+                            "sessionId": sid,
+                            "update": [
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": ["type": "text", "text": "clean response"],
+                            ],
+                        ],
+                    ])
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["stopReason": "end_turn"]])
+                default:
+                    break
+                }
+            }
+        }
+
+        let client = AntigravityCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/agy" },
+            isEnabledProvider: { true },
+            cwdURL: env.cwdURL,
+            geminiDirURL: env.geminiDirURL,
+            enableStandbyPriming: false,
+            diagnostics: .disabled
+        )
+        let result = await client.complete(prompt: "hello", timeoutNanoseconds: 2_000_000_000)
+        #expect(result.outcome == .completed)
+        #expect(result.text == "clean response")
+        await client.stop()
     }
 
     // MARK: - Helpers

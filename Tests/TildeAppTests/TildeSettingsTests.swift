@@ -132,9 +132,10 @@ struct TildeSettingsTests {
         app.set("unknown-backend", forKey: "CloudPauseBackend")
         #expect(settings.cloudPauseBackend == .antigravityNeon)
 
-        #expect(CloudPauseBackendChoice.antigravityNeon.displayName.contains("Gemini 4 Neon"))
-        #expect(CloudPauseBackendChoice.antigravityHydrogen.displayName.contains("Gemini 4 Hydrogen"))
-        #expect(CloudPauseBackendChoice.codexSol.displayName.contains("GPT-6.2 Sol"))
+        #expect(CloudPauseBackendChoice.antigravityNeon.displayName == "Gemini 4 Neon (Google · Writer)")
+        #expect(CloudPauseBackendChoice.antigravityHydrogen.displayName == "Gemini 4 Hydrogen (Google · Fast)")
+        #expect(!CloudPauseBackendChoice.antigravityHydrogen.displayName.contains("~1.1s"))
+        #expect(CloudPauseBackendChoice.codexSol.displayName == "GPT-6.2 Sol (OpenAI Codex)")
     }
 
     @Test("Incremental OCR's toggle lands in the keyboard domain, off by default, explicitly settable either way")

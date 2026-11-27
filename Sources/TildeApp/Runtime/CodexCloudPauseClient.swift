@@ -29,7 +29,7 @@ struct CloudPauseResult: Equatable, Sendable {
     let rotatedThread: Bool
 }
 
-protocol CloudPauseCompletionServing: Sendable {
+protocol CloudPauseCompletionServing: AnyObject, Sendable {
     func complete(prompt: String, timeoutNanoseconds: UInt64, scopeKey: String?) async -> CloudPauseResult
     func prewarm() async
     func stop() async
@@ -2428,11 +2428,13 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     }
 
     private func extractRequestId(_ value: Any?) -> Int64? {
-        if let int64 = value as? Int64 { return int64 }
-        if let int = value as? Int { return Int64(int) }
-        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+        guard let value else { return nil }
+        if let number = value as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
             return number.int64Value
         }
+        if let int64 = value as? Int64 { return int64 }
+        if let int = value as? Int { return Int64(int) }
         return nil
     }
 

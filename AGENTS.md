@@ -38,14 +38,27 @@ safer, or simpler.
   **Personal History is NEVER sent off-device** (even when Cloud Pause Thinker
   is enabled). Raw unscrubbed text, secrets, and local paths are never sent;
   local `SecretRules` scrubbing, macOS Secure Event Input, and excluded-app
-  gates always fail closed. Both backends run inside an isolated owner-only
-  sandboxed `cwd` (plus an isolated owner-only `CODEX_HOME` with history
-  persistence disabled for Codex, and `--sandbox --disable-telemetry
-  --include-default-customizations=false` with empty `clientCapabilities` for
-  Antigravity ACP), with MCP servers and interactive/agentic tools and features
-  disabled, all JSON-RPC server requests rejected with `-32601`, at most one
-  active cloud CLI child at a time, and clean/ephemeral sessions closed or
-  unsubscribed on rotation, abort, or teardown.
+  gates always fail closed, and at most one active cloud CLI child process may
+  run at a time (teardown is serialized before starting a replacement backend).
+  Backend-specific isolation boundaries:
+  - **OpenAI Codex (`codex app-server`):** runs inside a dedicated Tilde-owned
+    `0700` `CODEX_HOME` (with minimal `config.toml`,
+    `history.persistence = "none"`, zero MCP servers, interactive/agentic tools
+    and features disabled) and a private `0700` empty `cwd`, rejecting all
+    JSON-RPC server requests with `-32601` and using fresh/scoped ephemeral
+    unsubscribed threads.
+  - **Google Antigravity (`antigravity`/`agy acp`):** runs with `--stdio
+    --sandbox --disable-telemetry --include-default-customizations=false`, a
+    private `0700` empty `cwd`, empty `clientCapabilities`, `mcpServers: []`,
+    `mode: "default"`, rejecting all JSON-RPC server and permission requests
+    with `-32601`, and closing ephemeral sessions (`session/close`) on
+    rotation, abort, or teardown. Note that Antigravity ACP uses the user's
+    `--gemini-dir ~/.gemini --app-data-dir antigravity` profile for Google
+    OAuth authentication, so local ACP session/log metadata may be written
+    under `~/.gemini/antigravity` outside Tilde's own Delete Learning Data
+    button, and read-only built-in agent capabilities that do not request
+    permission are constrained only by `--sandbox`, the empty `cwd`, and prompt
+    instructions.
 - The product is the input method. Render with IMKit marked text in the focused
   app; do not add an Accessibility/overlay insertion path. Reading screen
   text through the Accessibility API is permitted under the same Screen

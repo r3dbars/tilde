@@ -1168,6 +1168,316 @@ struct HybridCloudPauseIntegrationTests {
         #expect(sentPrompt.contains("8443"))
         #expect(!sentPrompt.contains("UNIQUE_PERSONAL_HISTORY_SENTINEL_NEVER_CLOUD"))
     }
+
+    @Test("12. Mid-turn backend switch serializes teardown before launching replacement, rejects stale results, and handles A->B->A identity")
+    func midTurnBackendSwitchSerializesTeardownAndDiscardsLateResult() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let enabled = AtomicBoolBox(true)
+        final class AtomicBackendBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: CloudPauseBackendChoice
+            init(_ initial: CloudPauseBackendChoice) { self.value = initial }
+            var current: CloudPauseBackendChoice {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+        let backendBox = AtomicBackendBox(.antigravityNeon)
+        let ledger = SwitchConcurrencyLedger()
+
+        let clientAEnteredComplete = SwitchAsyncSignal()
+        let clientACompleteRelease = SwitchAsyncSignal()
+        let clientAEnteredStop = SwitchAsyncSignal()
+        let clientAStopRelease = SwitchAsyncSignal()
+
+        final class CreatedClientsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [ControlledSwitchClient] = []
+            func append(_ client: ControlledSwitchClient) -> Int {
+                lock.withLock {
+                    items.append(client)
+                    return items.count
+                }
+            }
+            var all: [ControlledSwitchClient] { lock.withLock { items } }
+            var count: Int { lock.withLock { items.count } }
+        }
+        let createdClients = CreatedClientsBox()
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { enabled.current },
+            backendProvider: { backendBox.current },
+            memoryStore: store,
+            clientFactory: { choice in
+                let index = createdClients.count + 1
+                let client: ControlledSwitchClient
+                if index == 1 {
+                    client = ControlledSwitchClient(
+                        instanceID: index,
+                        backend: choice,
+                        replyText: "Late stale output from client A.",
+                        ledger: ledger,
+                        onCompleteEntered: clientAEnteredComplete,
+                        completeRelease: clientACompleteRelease,
+                        onStopEntered: clientAEnteredStop,
+                        stopRelease: clientAStopRelease
+                    )
+                } else {
+                    client = ControlledSwitchClient(
+                        instanceID: index,
+                        backend: choice,
+                        replyText: "Fresh answer from backend \(index).",
+                        ledger: ledger
+                    )
+                }
+                _ = createdClients.append(client)
+                return client
+            }
+        )
+
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(
+                    speaker: .other,
+                    text: "Can you confirm the rollout window?"
+                ),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack"
+        )
+        let request = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: scene,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+
+        // 1. Start turn on Client A (instance #1, .antigravityNeon) and wait until it is mid-turn.
+        let turnATask = Task {
+            await coordinator.complete(request)
+        }
+        await clientAEnteredComplete.wait()
+        #expect(createdClients.count == 1)
+        #expect(await ledger.liveCount == 1)
+        #expect(await ledger.maxConcurrentLiveCount == 1)
+        let clientA = try #require(createdClients.all.first)
+
+        // 2. Switch to backend B (.antigravityHydrogen) while Client A is in flight.
+        backendBox.current = .antigravityHydrogen
+        let switchToBTask = Task {
+            await coordinator.handleBackendChanged(.antigravityHydrogen)
+        }
+        await clientAEnteredStop.wait()
+
+        // While Client A's stop() is still in progress, even a concurrent complete()
+        // for backend B MUST wait on retiringTask before calling clientFactory!
+        let concurrentBTask = Task {
+            await coordinator.complete(request)
+        }
+        for _ in 0..<25 {
+            await Task.yield()
+        }
+        #expect(createdClients.count == 1)
+        #expect(await ledger.maxConcurrentLiveCount == 1)
+
+        // 3. Release Client A's stop(). Now Client B (instance #2) may launch cleanly.
+        await clientAStopRelease.signal()
+        await switchToBTask.value
+        let responseB = await concurrentBTask.value
+        #expect(createdClients.count == 2)
+        #expect(responseB?.text == "Fresh answer from backend 2.")
+        #expect(await ledger.maxConcurrentLiveCount == 1)
+
+        // 4. Release Client A's late complete() result -> MUST be discarded and A stays stopped.
+        await clientACompleteRelease.signal()
+        let lateResponseA = await turnATask.value
+        #expect(lateResponseA == nil)
+        #expect(await clientA.isStopped == true)
+        #expect(await clientA.isLive == false)
+        #expect(await clientA.stopCount >= 1)
+        #expect(await ledger.maxConcurrentLiveCount == 1)
+
+        // 5. Verify A -> B -> A exact instance-identity check: suspend Client B (#2),
+        // switch B -> A (#3) -> B (#4, brand-new instance of the SAME .antigravityHydrogen choice),
+        // then let Client B (#2) return a late completed result -> MUST still be discarded!
+        let clientB1 = createdClients.all[1]
+        let b1EnteredComplete = SwitchAsyncSignal()
+        let b1CompleteRelease = SwitchAsyncSignal()
+        await clientB1.armNextComplete(entered: b1EnteredComplete, release: b1CompleteRelease)
+
+        let turnB1Task = Task {
+            await coordinator.complete(request)
+        }
+        await b1EnteredComplete.wait()
+
+        backendBox.current = .antigravityNeon
+        await coordinator.handleBackendChanged(.antigravityNeon)
+        backendBox.current = .antigravityHydrogen
+        await coordinator.handleBackendChanged(.antigravityHydrogen)
+        #expect(createdClients.count == 4)
+        #expect(createdClients.all[3] !== clientB1)
+
+        await b1CompleteRelease.signal()
+        let staleB1Response = await turnB1Task.value
+        #expect(staleB1Response == nil)
+        #expect(await clientB1.isStopped == true)
+        #expect(await clientB1.isLive == false)
+
+        await coordinator.stop()
+        #expect(await ledger.liveCount == 0)
+        #expect(await ledger.maxConcurrentLiveCount == 1)
+    }
+}
+
+private actor SwitchAsyncSignal {
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        guard !signaled else { return }
+        signaled = true
+        let list = waiters
+        waiters = []
+        for waiter in list {
+            waiter.resume()
+        }
+    }
+
+    func wait() async {
+        if signaled { return }
+        await withCheckedContinuation { cont in
+            if signaled {
+                cont.resume()
+            } else {
+                waiters.append(cont)
+            }
+        }
+    }
+}
+
+private actor SwitchConcurrencyLedger {
+    private(set) var liveCount = 0
+    private(set) var maxConcurrentLiveCount = 0
+
+    func childStarted() {
+        liveCount += 1
+        if liveCount > maxConcurrentLiveCount {
+            maxConcurrentLiveCount = liveCount
+        }
+    }
+
+    func childStopped() {
+        liveCount = max(0, liveCount - 1)
+    }
+}
+
+private actor ControlledSwitchClient: CloudPauseCompletionServing {
+    let instanceID: Int
+    let backend: CloudPauseBackendChoice
+    let replyText: String
+    private let ledger: SwitchConcurrencyLedger
+
+    private var onCompleteEntered: SwitchAsyncSignal?
+    private var completeRelease: SwitchAsyncSignal?
+    private var onStopEntered: SwitchAsyncSignal?
+    private var stopRelease: SwitchAsyncSignal?
+    private var didAwaitFirstStop = false
+
+    private(set) var isLive = false
+    private(set) var isStopped = false
+    private(set) var stopCount = 0
+    private(set) var prewarmCount = 0
+    private(set) var completeCount = 0
+
+    init(
+        instanceID: Int,
+        backend: CloudPauseBackendChoice,
+        replyText: String,
+        ledger: SwitchConcurrencyLedger,
+        onCompleteEntered: SwitchAsyncSignal? = nil,
+        completeRelease: SwitchAsyncSignal? = nil,
+        onStopEntered: SwitchAsyncSignal? = nil,
+        stopRelease: SwitchAsyncSignal? = nil
+    ) {
+        self.instanceID = instanceID
+        self.backend = backend
+        self.replyText = replyText
+        self.ledger = ledger
+        self.onCompleteEntered = onCompleteEntered
+        self.completeRelease = completeRelease
+        self.onStopEntered = onStopEntered
+        self.stopRelease = stopRelease
+    }
+
+    func armNextComplete(entered: SwitchAsyncSignal, release: SwitchAsyncSignal) {
+        onCompleteEntered = entered
+        completeRelease = release
+    }
+
+    private func ensureLive() async {
+        guard !isLive && !isStopped else { return }
+        isLive = true
+        await ledger.childStarted()
+    }
+
+    func complete(prompt: String, timeoutNanoseconds: UInt64, scopeKey: String?) async -> CloudPauseResult {
+        completeCount += 1
+        await ensureLive()
+        let entered = onCompleteEntered
+        let release = completeRelease
+        onCompleteEntered = nil
+        completeRelease = nil
+        if let entered {
+            await entered.signal()
+        }
+        if let release {
+            await release.wait()
+        }
+        return CloudPauseResult(
+            text: replyText,
+            outcome: .completed,
+            firstTokenMilliseconds: 5,
+            totalMilliseconds: 10,
+            rotatedThread: true
+        )
+    }
+
+    func prewarm() async {
+        prewarmCount += 1
+        await ensureLive()
+    }
+
+    func stop() async {
+        stopCount += 1
+        if !didAwaitFirstStop {
+            didAwaitFirstStop = true
+            if let entered = onStopEntered {
+                await entered.signal()
+            }
+            if let release = stopRelease {
+                await release.wait()
+            }
+        }
+        isStopped = true
+        if isLive {
+            isLive = false
+            await ledger.childStopped()
+        }
+    }
+
+    func availabilityStatus() async -> CloudPauseClientStatus {
+        isStopped ? .off : .ready
+    }
 }
 
 private actor SpyCloudPauseClient: CloudPauseCompletionServing {
