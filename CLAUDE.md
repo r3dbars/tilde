@@ -5,9 +5,18 @@ product rules, architecture, and proof commands. The release app contains the
 signed helper and input method but no GGUF; first-run asset setup downloads only
 the pinned Gemma 4 E2B file into external app-owned storage. Release proof uses
 an explicitly named `--proof-model` preseed and keeps the post-download runtime
-egress check loopback-only (the owner-approved opt-in Cloud Pause Thinker is
-strictly OFF by default with zero cloud subprocesses or network egress unless
-explicitly enabled by the user).
+egress check loopback-only. The owner-approved opt-in Cloud Pause Thinker
+(`CloudPauseThinkerEnabled == true`) is strictly OFF by default, with zero
+cloud subprocesses and zero user-derived network egress while OFF (matching the
+Screen Memory covenant and loopback-only release egress proof). When explicitly
+enabled by the user, only three locally scrubbed context sources may be sent on
+empty-cursor/500ms-pause fallbacks: (1) locally scrubbed text before cursor in
+the focused field, (2) locally scrubbed active screen scene/conversation
+context (only when Screen Memory is ON and neither sensitive nor excluded), and
+(3) top-K locally scrubbed relevant on-device Transcripted memory snippets.
+**Personal History is NEVER sent off-device** (even when Cloud Pause Thinker is
+enabled); raw unscrubbed text, secrets, and local paths are never sent; and
+macOS Secure Event Input and excluded apps always fail closed.
 
 For Tilde Lab or autocomplete research work, also read
 [the staged research roadmap](docs/research-roadmap.md),

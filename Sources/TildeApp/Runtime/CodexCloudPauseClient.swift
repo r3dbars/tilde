@@ -171,11 +171,12 @@ private final class ProcessCodexSession: CodexProcessSession, @unchecked Sendabl
             throw CodexProcessTransportError.launchFailed
         }
 
-        // Duplicate parent ends so we hold exclusive POSIX ownership of both
-        // file descriptors, then immediately close the Foundation Pipe handles
-        // so FileHandle can never double-close or raise NSFileHandleOperationException.
-        let dupStdin = Darwin.dup(stdinPipe.fileHandleForWriting.fileDescriptor)
-        let dupStdout = Darwin.dup(stdoutPipe.fileHandleForReading.fileDescriptor)
+        // Duplicate parent ends atomically with FD_CLOEXEC so we hold exclusive
+        // POSIX ownership of both file descriptors without an exec race window,
+        // then immediately close the Foundation Pipe handles so FileHandle can
+        // never double-close or raise NSFileHandleOperationException.
+        let dupStdin = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+        let dupStdout = fcntl(stdoutPipe.fileHandleForReading.fileDescriptor, F_DUPFD_CLOEXEC, 0)
         try? stdinPipe.fileHandleForReading.close()
         try? stdinPipe.fileHandleForWriting.close()
         try? stdoutPipe.fileHandleForReading.close()
@@ -190,10 +191,7 @@ private final class ProcessCodexSession: CodexProcessSession, @unchecked Sendabl
         }
 
         _ = fcntl(dupStdin, F_SETNOSIGPIPE, 1)
-        _ = fcntl(dupStdin, F_SETFD, FD_CLOEXEC)
         _ = Self.setNonBlocking(dupStdin)
-
-        _ = fcntl(dupStdout, F_SETFD, FD_CLOEXEC)
         _ = Self.setNonBlocking(dupStdout)
 
         self.stdinFd = dupStdin
@@ -267,6 +265,9 @@ private final class ProcessCodexSession: CodexProcessSession, @unchecked Sendabl
                     case .retryAfterBackoff:
                         eagainRetries += 1
                         if eagainRetries > Self.maxWriteRetryAttempts {
+                            if offset > 0 {
+                                closeIOIfNeeded()
+                            }
                             continuation.resume(throwing: CodexProcessTransportError.writeFailed)
                             return
                         }
@@ -275,6 +276,9 @@ private final class ProcessCodexSession: CodexProcessSession, @unchecked Sendabl
                         continuation.resume(throwing: CodexProcessTransportError.sessionClosed)
                         return
                     case .failed:
+                        if offset > 0 {
+                            closeIOIfNeeded()
+                        }
                         continuation.resume(throwing: CodexProcessTransportError.writeFailed)
                         return
                     }
@@ -371,17 +375,24 @@ private final class ProcessCodexSession: CodexProcessSession, @unchecked Sendabl
 ///   stops any warm child when `isEnabled()` transitions to `false`.
 /// - Launches `codex app-server` inside an isolated owner-only (`0700`)
 ///   `CODEX_HOME` and private (`0700`) `cwd` with an owner-only (`0600`)
-///   `config.toml` that disables all MCP servers, tools, and features, plus a
-///   symlinked `auth.json` (never reading or logging auth contents).
+///   `config.toml` that disables history persistence, MCP servers, and
+///   interactive/agentic tools and features, plus a symlinked `auth.json`
+///   (never reading or logging auth contents).
 /// - Rejects every JSON-RPC server request (`id` + `method`) immediately with
 ///   `-32601` so approvals, elicitations, and tool callbacks can never run.
 /// - Starts a fresh ephemeral `thread/start` for every completion turn on the
-///   warm `codex app-server` process to prevent cross-app bleed and turn steering.
+///   warm `codex app-server` process to prevent cross-app bleed and turn steering,
+///   sends best-effort `thread/unsubscribe` after every turn (and after late
+///   aborted `thread/start` responses or turns aborted before `turn/start`), and
+///   recycles the child process after `maxThreadsPerSession` threads as a memory
+///   backstop.
 /// - Single-flight: at most one cloud turn in flight; superseding, timeout, or
-///   task cancellation sends best-effort `turn/interrupt` (even if `turn/start`
-///   responds late after abort) and isolates turn IDs via `discardedTurnIds`.
+///   task cancellation sends best-effort `turn/interrupt` followed by
+///   `thread/unsubscribe` (even if `turn/start` responds late after abort) and
+///   isolates turn IDs via `discardedTurnIds`.
 /// - Exponential crash backoff that resets ONLY when a turn finishes without
-///   crashing (never inside `performBoot()`), and never penalizes intentional `stop()`.
+///   crashing (never inside `performBoot()`), restarts a wedged child after
+///   consecutive `thread/start` timeouts, and never penalizes intentional `stop()`.
 /// - Privacy-safe diagnostics only (`cloud-pause-timing` with numeric timings,
 ///   fixed outcome enum, and boolean `rotatedThread` — never prompt or output).
 actor CodexCloudPauseClient: CloudPauseCompletionServing {
@@ -392,6 +403,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     static let defaultHandshakeTimeoutNanoseconds: UInt64 = 10_000_000_000
     static let defaultBaseCrashBackoffNanoseconds: UInt64 = 2_000_000_000
     static let defaultMaxCrashBackoffNanoseconds: UInt64 = 60_000_000_000
+    static let defaultMaxThreadsPerSession = 256
+    static let defaultMaxConsecutiveThreadStartTimeouts = 3
 
     static let defaultBaseInstructions =
         "You are an inline text autocomplete engine. Output ONLY the exact raw continuation text with no commentary, markdown, or tool calls. Never execute commands, read files, browse, or call tools."
@@ -402,6 +415,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     model_reasoning_effort = "low"
     project_doc_max_bytes = 0
     web_search = "disabled"
+
+    [history]
+    persistence = "none"
 
     [tools]
     web_search = false
@@ -422,6 +438,12 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     skill_search = false
     tool_suggest = false
     shell_snapshot = false
+    multi_agent = false
+    plugins = false
+    remote_plugin = false
+    goals = false
+    skill_mcp_dependency_install = false
+    daemon_auto_start = false
     """
 
     static let defaultLaunchArguments: [String] = [
@@ -479,7 +501,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         return nil
     }
 
-    private enum ClientError: Error {
+    private enum ClientError: Error, Equatable {
         case disabled
         case cliMissing
         case authMissing
@@ -489,7 +511,20 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         case invalidResponse
         case timeout
         case cancelled
+        case superseded
         case sessionClosed
+    }
+
+    private enum SessionReadyOutcome {
+        case ready
+        case unavailable
+        case timeout
+        case cancelled
+    }
+
+    private struct PendingThreadStart {
+        let generation: UInt64
+        let requestId: Int64
     }
 
     private enum TurnAbortReason {
@@ -536,6 +571,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private let handshakeTimeoutNanoseconds: UInt64
     private let baseCrashBackoffNanoseconds: UInt64
     private let maxCrashBackoffNanoseconds: UInt64
+    private let maxThreadsPerSession: Int
     private let nowNanoseconds: @Sendable () -> UInt64
     private let diagnostics: DiagnosticsLog
 
@@ -544,12 +580,16 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private var lifecycleEpoch: UInt64 = 0
     private var readerTask: Task<Void, Never>?
     private var bootTask: Task<Bool, Never>?
+    private var bootTaskID: UInt64 = 0
     private var initialized = false
+    private var threadsStartedOnSession = 0
+    private var consecutiveThreadStartTimeouts = 0
 
     private var nextRequestId: Int64 = 1
     private var nextGeneration: UInt64 = 1
     private var latestGeneration: UInt64 = 0
     private var pendingRPCs: [Int64: CheckedContinuation<RPCResponse, Error>] = [:]
+    private var pendingThreadStart: PendingThreadStart?
     private var activeTurn: ActiveTurn?
     private var earlyTurnOutcomes: [UInt64: TurnOutcome] = [:]
     private var abortedGenerations: Set<UInt64> = []
@@ -557,6 +597,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private var discardedTurnIdOrder: [String] = []
     private var abortedPendingTurnStarts: [Int64: String] = [:]
     private var abortedPendingTurnStartOrder: [Int64] = []
+    private var abortedPendingThreadStarts: Set<Int64> = []
+    private var abortedPendingThreadStartOrder: [Int64] = []
 
     private var consecutiveCrashFailures = 0
     private var backoffUntilNanos: UInt64 = 0
@@ -572,6 +614,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         handshakeTimeoutNanoseconds: UInt64 = CodexCloudPauseClient.defaultHandshakeTimeoutNanoseconds,
         baseCrashBackoffNanoseconds: UInt64 = CodexCloudPauseClient.defaultBaseCrashBackoffNanoseconds,
         maxCrashBackoffNanoseconds: UInt64 = CodexCloudPauseClient.defaultMaxCrashBackoffNanoseconds,
+        maxThreadsPerSession: Int = CodexCloudPauseClient.defaultMaxThreadsPerSession,
         nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
         diagnostics: DiagnosticsLog = .shared
     ) {
@@ -584,6 +627,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         self.handshakeTimeoutNanoseconds = max(100_000_000, handshakeTimeoutNanoseconds)
         self.baseCrashBackoffNanoseconds = max(1_000_000, baseCrashBackoffNanoseconds)
         self.maxCrashBackoffNanoseconds = max(baseCrashBackoffNanoseconds, maxCrashBackoffNanoseconds)
+        self.maxThreadsPerSession = max(1, maxThreadsPerSession)
         self.nowNanoseconds = nowNanoseconds
         self.diagnostics = diagnostics
     }
@@ -608,12 +652,13 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         guard executablePathProvider() != nil else { return }
         guard authSourceExists() else { return }
         guard nowNanoseconds() >= backoffUntilNanos else { return }
-        _ = await ensureSessionReady()
+        _ = await ensureSessionReady(maxWaitNanoseconds: nil)
     }
 
     func stop() async {
         lifecycleEpoch &+= 1
         latestGeneration &+= 1
+        bootTaskID &+= 1
         bootTask?.cancel()
         bootTask = nil
         isBooting = false
@@ -675,6 +720,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         latestGeneration = generation
         trimAbortedGenerations()
 
+        abortPendingThreadStart(reason: .superseded)
         await abortActiveTurn(reason: .superseded)
 
         let deadlineNanos = startedAtNanos &+ max(1_000_000, timeoutNanoseconds)
@@ -711,7 +757,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                     rotatedThread: rotatedThread
                 )
             }
-            guard remainingNanoseconds(until: deadlineNanos) > 0 else {
+            let remainingForBoot = remainingNanoseconds(until: deadlineNanos)
+            guard remainingForBoot > 0 else {
                 return recordAndReturn(
                     text: nil,
                     outcome: .timeout,
@@ -721,7 +768,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
             }
 
-            let ready = await ensureSessionReady()
+            let readyOutcome = await ensureSessionReady(maxWaitNanoseconds: remainingForBoot)
             if Task.isCancelled || abortedGenerations.contains(generation) {
                 return recordAndReturn(
                     text: nil,
@@ -750,7 +797,26 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                     rotatedThread: rotatedThread
                 )
             }
-            guard ready else {
+            switch readyOutcome {
+            case .ready:
+                break
+            case .timeout:
+                return recordAndReturn(
+                    text: nil,
+                    outcome: .timeout,
+                    startedAtNanos: startedAtNanos,
+                    firstTokenAtNanos: nil,
+                    rotatedThread: rotatedThread
+                )
+            case .cancelled:
+                return recordAndReturn(
+                    text: nil,
+                    outcome: .cancelled,
+                    startedAtNanos: startedAtNanos,
+                    firstTokenAtNanos: nil,
+                    rotatedThread: rotatedThread
+                )
+            case .unavailable:
                 let outcome: CloudPauseOutcome = executablePathProvider() == nil ? .cliMissing : .unavailable
                 return recordAndReturn(
                     text: nil,
@@ -776,9 +842,18 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             // cross-app bleed and eliminate turn-steering hazards.
             let threadId: String
             do {
-                threadId = try await startFreshThread(timeoutNanoseconds: remainingForThread)
+                threadId = try await startFreshThread(
+                    generation: generation,
+                    timeoutNanoseconds: remainingForThread
+                )
                 rotatedThread = true
             } catch ClientError.timeout {
+                consecutiveThreadStartTimeouts += 1
+                if consecutiveThreadStartTimeouts >= Self.defaultMaxConsecutiveThreadStartTimeouts {
+                    consecutiveThreadStartTimeouts = 0
+                    await tearDownSession(clearBackoff: false)
+                    recordCrashFailure()
+                }
                 return recordAndReturn(
                     text: nil,
                     outcome: .timeout,
@@ -790,6 +865,14 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 return recordAndReturn(
                     text: nil,
                     outcome: .cancelled,
+                    startedAtNanos: startedAtNanos,
+                    firstTokenAtNanos: nil,
+                    rotatedThread: rotatedThread
+                )
+            } catch ClientError.superseded {
+                return recordAndReturn(
+                    text: nil,
+                    outcome: .superseded,
                     startedAtNanos: startedAtNanos,
                     firstTokenAtNanos: nil,
                     rotatedThread: rotatedThread
@@ -851,6 +934,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             }
 
             if Task.isCancelled || abortedGenerations.contains(generation) {
+                await sendBestEffortThreadUnsubscribe(threadId: threadId)
+                await recycleSessionIfThreadLimitReached()
                 return recordAndReturn(
                     text: nil,
                     outcome: .cancelled,
@@ -860,6 +945,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
             }
             if generation != latestGeneration {
+                await sendBestEffortThreadUnsubscribe(threadId: threadId)
+                await recycleSessionIfThreadLimitReached()
                 return recordAndReturn(
                     text: nil,
                     outcome: .superseded,
@@ -869,6 +956,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
             }
             guard isEnabledProvider() else {
+                await sendBestEffortThreadUnsubscribe(threadId: threadId)
                 await stop()
                 return recordAndReturn(
                     text: nil,
@@ -898,6 +986,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 // finishes without crashing.
                 consecutiveCrashFailures = 0
                 backoffUntilNanos = 0
+                await recycleSessionIfThreadLimitReached()
                 let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     return recordAndReturn(
@@ -917,6 +1006,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
 
             case .timeout:
+                await recycleSessionIfThreadLimitReached()
                 return recordAndReturn(
                     text: nil,
                     outcome: .timeout,
@@ -926,6 +1016,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
 
             case .cancelled:
+                await recycleSessionIfThreadLimitReached()
                 return recordAndReturn(
                     text: nil,
                     outcome: .cancelled,
@@ -935,6 +1026,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
 
             case .superseded:
+                await recycleSessionIfThreadLimitReached()
                 return recordAndReturn(
                     text: nil,
                     outcome: .superseded,
@@ -944,6 +1036,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
 
             case .interrupted:
+                await recycleSessionIfThreadLimitReached()
                 let mapped: CloudPauseOutcome = (generation != latestGeneration) ? .superseded : .cancelled
                 return recordAndReturn(
                     text: nil,
@@ -954,6 +1047,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
 
             case .rpcError, .failed:
+                await recycleSessionIfThreadLimitReached()
                 if !didRetryThreadError, remainingNanoseconds(until: deadlineNanos) > 0 {
                     didRetryThreadError = true
                     continue
@@ -1088,27 +1182,119 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         }
     }
 
-    private func ensureSessionReady() async -> Bool {
-        guard isEnabledProvider() else { return false }
+    private func ensureSessionReady(maxWaitNanoseconds: UInt64?) async -> SessionReadyOutcome {
+        guard isEnabledProvider() else { return .unavailable }
         if session != nil, session?.isRunning == true, initialized {
-            return true
+            if threadsStartedOnSession >= maxThreadsPerSession,
+               activeTurn == nil,
+               pendingThreadStart == nil {
+                await tearDownSession(clearBackoff: false)
+            } else {
+                return .ready
+            }
         }
-        if let existingBoot = bootTask {
-            return await existingBoot.value
-        }
+        let task = startOrGetBootTask()
+        return await awaitBootTask(task, maxWaitNanoseconds: maxWaitNanoseconds)
+    }
 
+    private func startOrGetBootTask() -> Task<Bool, Never> {
+        if let existingBoot = bootTask {
+            return existingBoot
+        }
+        bootTaskID &+= 1
+        let currentBootID = bootTaskID
         isBooting = true
         let task = Task<Bool, Never> { [weak self] in
             guard let self else { return false }
-            return await self.performBoot()
+            let ok = await self.performBoot()
+            await self.finishBootTask(id: currentBootID)
+            return ok
         }
         bootTask = task
-        let ok = await task.value
-        if bootTask == task {
-            bootTask = nil
-            isBooting = false
+        return task
+    }
+
+    private func finishBootTask(id: UInt64) {
+        guard bootTaskID == id else { return }
+        bootTask = nil
+        isBooting = false
+    }
+
+    private nonisolated func awaitBootTask(
+        _ task: Task<Bool, Never>,
+        maxWaitNanoseconds: UInt64?
+    ) async -> SessionReadyOutcome {
+        guard let maxWaitNanoseconds else {
+            let ok = await task.value
+            return ok ? .ready : .unavailable
         }
-        return ok
+        if Task.isCancelled { return .cancelled }
+        if maxWaitNanoseconds == 0 { return .timeout }
+
+        final class WaiterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<SessionReadyOutcome, Never>?
+            private var pendingResult: SessionReadyOutcome?
+            private var finished = false
+
+            func install(_ cont: CheckedContinuation<SessionReadyOutcome, Never>) {
+                let immediate: SessionReadyOutcome? = lock.withLock {
+                    if finished { return nil }
+                    if let pending = pendingResult {
+                        finished = true
+                        pendingResult = nil
+                        return pending
+                    }
+                    continuation = cont
+                    return nil
+                }
+                if let immediate {
+                    cont.resume(returning: immediate)
+                }
+            }
+
+            func resolve(_ outcome: SessionReadyOutcome) {
+                let cont: CheckedContinuation<SessionReadyOutcome, Never>? = lock.withLock {
+                    guard !finished else { return nil }
+                    if let c = continuation {
+                        finished = true
+                        continuation = nil
+                        return c
+                    }
+                    if pendingResult == nil {
+                        pendingResult = outcome
+                    }
+                    return nil
+                }
+                cont?.resume(returning: outcome)
+            }
+        }
+
+        let box = WaiterBox()
+        let bootWatcher = Task {
+            let ok = await task.value
+            box.resolve(ok ? .ready : .unavailable)
+        }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: maxWaitNanoseconds)
+            guard !Task.isCancelled else { return }
+            box.resolve(.timeout)
+        }
+        defer {
+            bootWatcher.cancel()
+            timer.cancel()
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    box.resolve(.cancelled)
+                }
+                box.install(continuation)
+            }
+        } onCancel: {
+            box.resolve(.cancelled)
+        }
     }
 
     private func performBoot() async -> Bool {
@@ -1165,8 +1351,13 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         let activeSessionID = sessionID
         session = launched
         initialized = false
+        threadsStartedOnSession = 0
+        consecutiveThreadStartTimeouts = 0
+        pendingThreadStart = nil
         abortedPendingTurnStarts.removeAll()
         abortedPendingTurnStartOrder.removeAll()
+        abortedPendingThreadStarts.removeAll()
+        abortedPendingThreadStartOrder.removeAll()
 
         readerTask = Task { [weak self] in
             for await line in launched.incomingLines {
@@ -1220,7 +1411,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         }
     }
 
-    private func startFreshThread(timeoutNanoseconds: UInt64) async throws -> String {
+    private func startFreshThread(generation: UInt64, timeoutNanoseconds: UInt64) async throws -> String {
         let response = try await sendRPCRequest(
             method: "thread/start",
             params: [
@@ -1232,7 +1423,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 "ephemeral": true,
                 "baseInstructions": Self.defaultBaseInstructions,
             ],
-            timeoutNanoseconds: timeoutNanoseconds
+            timeoutNanoseconds: timeoutNanoseconds,
+            threadStartGeneration: generation
         )
         guard !response.hasError else {
             throw ClientError.rpcError
@@ -1243,6 +1435,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
               !threadId.isEmpty else {
             throw ClientError.invalidResponse
         }
+        consecutiveThreadStartTimeouts = 0
+        threadsStartedOnSession += 1
         return threadId
     }
 
@@ -1255,16 +1449,21 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         deadlineNanos: UInt64
     ) async -> TurnOutcome {
         if Task.isCancelled || abortedGenerations.contains(generation) {
+            await sendBestEffortThreadUnsubscribe(threadId: threadId)
             return .cancelled
         }
         if generation != latestGeneration {
+            await sendBestEffortThreadUnsubscribe(threadId: threadId)
             return .superseded
         }
         guard let activeSession = session, activeSession.isRunning, initialized else {
             return .sessionClosed
         }
         let remaining = remainingNanoseconds(until: deadlineNanos)
-        guard remaining > 0 else { return .timeout }
+        guard remaining > 0 else {
+            await sendBestEffortThreadUnsubscribe(threadId: threadId)
+            return .timeout
+        }
 
         let requestId = allocateRequestId()
 
@@ -1288,6 +1487,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         ]
 
         guard let encoded = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            await sendBestEffortThreadUnsubscribe(threadId: threadId)
             return .rpcError
         }
 
@@ -1302,6 +1502,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             try await activeSession.sendLine(encoded)
         } catch {
             if let early = earlyTurnOutcomes.removeValue(forKey: generation) {
+                await finalizeTurnUnsubscribeIfNeeded(outcome: early, threadId: threadId)
                 return early
             }
             let finished = clearActiveTurn(ifMatching: generation)
@@ -1309,35 +1510,43 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             return .sessionClosed
         }
 
-        return await withCheckedContinuation { (continuation: CheckedContinuation<TurnOutcome, Never>) in
-            if let early = earlyTurnOutcomes.removeValue(forKey: generation) {
-                continuation.resume(returning: early)
-                return
-            }
-            if Task.isCancelled || abortedGenerations.contains(generation) {
-                let stale = clearActiveTurn(ifMatching: generation)
-                stale?.timeoutTask?.cancel()
-                if let stale {
-                    markTurnAborted(stale)
+        let outcome: TurnOutcome
+        if let early = earlyTurnOutcomes.removeValue(forKey: generation) {
+            outcome = early
+        } else if Task.isCancelled || abortedGenerations.contains(generation) {
+            await abortTurnIfMatching(generation: generation, reason: .cancelled)
+            outcome = earlyTurnOutcomes.removeValue(forKey: generation) ?? .cancelled
+        } else if generation != latestGeneration {
+            await abortTurnIfMatching(generation: generation, reason: .superseded)
+            outcome = earlyTurnOutcomes.removeValue(forKey: generation) ?? .superseded
+        } else {
+            outcome = await withCheckedContinuation { (continuation: CheckedContinuation<TurnOutcome, Never>) in
+                if let early = earlyTurnOutcomes.removeValue(forKey: generation) {
+                    continuation.resume(returning: early)
+                    return
                 }
-                continuation.resume(returning: .cancelled)
-                return
-            }
-            if generation != latestGeneration {
-                let stale = clearActiveTurn(ifMatching: generation)
-                stale?.timeoutTask?.cancel()
-                if let stale {
-                    markTurnAborted(stale)
+                guard var current = activeTurn, current.generation == generation else {
+                    continuation.resume(returning: .sessionClosed)
+                    return
                 }
-                continuation.resume(returning: .superseded)
-                return
+                current.continuation = continuation
+                activeTurn = current
             }
-            guard var current = activeTurn, current.generation == generation else {
-                continuation.resume(returning: .sessionClosed)
-                return
-            }
-            current.continuation = continuation
-            activeTurn = current
+        }
+
+        await finalizeTurnUnsubscribeIfNeeded(outcome: outcome, threadId: threadId)
+        return outcome
+    }
+
+    private func finalizeTurnUnsubscribeIfNeeded(outcome: TurnOutcome, threadId: String) async {
+        switch outcome {
+        case .completed, .failed, .interrupted, .rpcError:
+            await sendBestEffortThreadUnsubscribe(threadId: threadId)
+        case .timeout, .cancelled, .superseded, .sessionClosed:
+            // Client-initiated aborts send `turn/interrupt` -> `thread/unsubscribe`
+            // directly in `abortActiveTurn` (or in `handleRPCResponse` once a late
+            // `turn/start` response reveals `turnId`). Closed sessions cannot send.
+            break
         }
     }
 
@@ -1349,6 +1558,12 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         } else {
             earlyTurnOutcomes[turn.generation] = outcome
         }
+    }
+
+    private func abortPendingThreadStart(reason: TurnAbortReason) {
+        guard let pending = pendingThreadStart else { return }
+        let error: ClientError = (reason == .superseded) ? .superseded : .cancelled
+        failPendingRPC(id: pending.requestId, error: error)
     }
 
     private func abortTurnIfMatching(generation: UInt64, reason: TurnAbortReason) async {
@@ -1365,8 +1580,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         turn.timeoutTask?.cancel()
         markTurnAborted(turn)
 
-        if reason != .stopped {
-            await sendBestEffortTurnInterrupt(threadId: turn.threadId, turnId: turn.turnId)
+        if reason != .stopped, let turnId = turn.turnId, !turnId.isEmpty {
+            await sendBestEffortTurnInterrupt(threadId: turn.threadId, turnId: turnId)
+            await sendBestEffortThreadUnsubscribe(threadId: turn.threadId)
         }
 
         let outcome: TurnOutcome
@@ -1410,6 +1626,33 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         try? await activeSession.sendLine(data)
     }
 
+    private func sendBestEffortThreadUnsubscribe(threadId: String) async {
+        guard !threadId.isEmpty, let activeSession = session, activeSession.isRunning else {
+            return
+        }
+        let payload: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": allocateRequestId(),
+            "method": "thread/unsubscribe",
+            "params": [
+                "threadId": threadId,
+            ],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return
+        }
+        try? await activeSession.sendLine(data)
+    }
+
+    private func recycleSessionIfThreadLimitReached() async {
+        guard threadsStartedOnSession >= maxThreadsPerSession,
+              activeTurn == nil,
+              pendingThreadStart == nil else {
+            return
+        }
+        await tearDownSession(clearBackoff: false)
+    }
+
     private func sendServerRequestRejection(id: Any) async {
         guard let activeSession = session, activeSession.isRunning else { return }
         let payload: [String: Any] = [
@@ -1431,7 +1674,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private func sendRPCRequest(
         method: String,
         params: [String: Any],
-        timeoutNanoseconds: UInt64
+        timeoutNanoseconds: UInt64,
+        threadStartGeneration: UInt64? = nil
     ) async throws -> RPCResponse {
         guard let activeSession = session, activeSession.isRunning else {
             throw ClientError.sessionClosed
@@ -1459,6 +1703,12 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 if Task.isCancelled {
                     continuation.resume(throwing: ClientError.cancelled)
                     return
+                }
+                if let threadStartGeneration {
+                    pendingThreadStart = PendingThreadStart(
+                        generation: threadStartGeneration,
+                        requestId: requestId
+                    )
                 }
                 pendingRPCs[requestId] = continuation
                 Task { [weak self] in
@@ -1495,6 +1745,13 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     }
 
     private func failPendingRPC(id: Int64, error: Error) {
+        if pendingThreadStart?.requestId == id {
+            pendingThreadStart = nil
+            if let clientError = error as? ClientError,
+               clientError == .timeout || clientError == .cancelled || clientError == .superseded {
+                recordAbortedPendingThreadStart(requestId: id)
+            }
+        }
         guard let continuation = pendingRPCs.removeValue(forKey: id) else { return }
         continuation.resume(throwing: error)
     }
@@ -1530,13 +1787,31 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         let result = json["result"] as? [String: Any]
 
         if let continuation = pendingRPCs.removeValue(forKey: id) {
+            if pendingThreadStart?.requestId == id {
+                pendingThreadStart = nil
+            }
             continuation.resume(returning: RPCResponse(result: result, hasError: hasError))
+            return
+        }
+
+        // Late `thread/start` response for a request that already timed out,
+        // was cancelled, or was superseded: immediately unsubscribe the thread.
+        if abortedPendingThreadStarts.remove(id) != nil {
+            if !hasError,
+               let thread = result?["thread"] as? [String: Any],
+               let threadId = thread["id"] as? String,
+               !threadId.isEmpty {
+                threadsStartedOnSession += 1
+                await sendBestEffortThreadUnsubscribe(threadId: threadId)
+                await recycleSessionIfThreadLimitReached()
+            }
             return
         }
 
         // Late `turn/start` response for a turn that was already superseded,
         // cancelled, or timed out before its `turnId` was known: discard the
-        // returned turnId and immediately interrupt it on the server.
+        // returned turnId, immediately interrupt it on the server, and then
+        // unsubscribe the thread.
         if let abortedThreadId = abortedPendingTurnStarts.removeValue(forKey: id) {
             if !hasError,
                let turnObj = result?["turn"] as? [String: Any],
@@ -1545,6 +1820,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 recordDiscardedTurnId(turnId)
                 await sendBestEffortTurnInterrupt(threadId: abortedThreadId, turnId: turnId)
             }
+            await sendBestEffortThreadUnsubscribe(threadId: abortedThreadId)
             return
         }
 
@@ -1653,8 +1929,13 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         let endedSession = session
         readerTask = nil
         initialized = false
+        threadsStartedOnSession = 0
+        consecutiveThreadStartTimeouts = 0
+        pendingThreadStart = nil
         abortedPendingTurnStarts.removeAll()
         abortedPendingTurnStartOrder.removeAll()
+        abortedPendingThreadStarts.removeAll()
+        abortedPendingThreadStartOrder.removeAll()
 
         let rpcs = pendingRPCs
         pendingRPCs = [:]
@@ -1683,10 +1964,15 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         session = nil
         readerTask = nil
         initialized = false
+        threadsStartedOnSession = 0
+        consecutiveThreadStartTimeouts = 0
+        pendingThreadStart = nil
         discardedTurnIds.removeAll()
         discardedTurnIdOrder.removeAll()
         abortedPendingTurnStarts.removeAll()
         abortedPendingTurnStartOrder.removeAll()
+        abortedPendingThreadStarts.removeAll()
+        abortedPendingThreadStartOrder.removeAll()
 
         if clearBackoff {
             consecutiveCrashFailures = 0
@@ -1740,6 +2026,15 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         if abortedPendingTurnStartOrder.count > 64 {
             let evicted = abortedPendingTurnStartOrder.removeFirst()
             abortedPendingTurnStarts.removeValue(forKey: evicted)
+        }
+    }
+
+    private func recordAbortedPendingThreadStart(requestId: Int64) {
+        guard abortedPendingThreadStarts.insert(requestId).inserted else { return }
+        abortedPendingThreadStartOrder.append(requestId)
+        if abortedPendingThreadStartOrder.count > 64 {
+            let evicted = abortedPendingThreadStartOrder.removeFirst()
+            abortedPendingThreadStarts.remove(evicted)
         }
     }
 

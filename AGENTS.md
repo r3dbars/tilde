@@ -11,20 +11,34 @@ safer, or simpler.
 - Privacy is a hard requirement. Tilde may retain writing locally when it
   provides direct user benefit. Personal writing data remains on the user's
   device, is controlled by the user, and is never transmitted for inference,
-  analytics, or training (except under the owner-approved opt-in Cloud Pause
-  Thinker exception below when explicitly enabled by the user). Setup-time
-  network requests are limited to the user-selected fixed, immutable Gemma 4
-  E2B or Qwen 3.5 9B model asset; they carry no user-derived request data.
-  Never print personal writing data in logs or scripts.
+  analytics, or training — except under the strictly opt-in owner-approved
+  Cloud Pause Thinker exception below when explicitly enabled by the user
+  (`CloudPauseThinkerEnabled == true`). **Personal History is NEVER sent
+  off-device**, even when Cloud Pause Thinker is enabled. While Cloud Pause
+  Thinker is OFF (the default, and the mode exercised by the loopback-only
+  release egress proof), zero cloud subprocesses launch and zero user-derived
+  network egress occurs; setup-time network requests are limited to the
+  user-selected fixed, immutable Gemma 4 E2B or Qwen 3.5 9B model asset and
+  carry no user-derived request data. Never print personal writing data in logs
+  or scripts.
 - Opt-in Cloud Pause Thinker exception (owner-approved): strictly OFF by
-  default, with zero cloud subprocesses and zero network egress when OFF
-  (preserving 100% local operation and loopback-only release proof). When
-  explicitly enabled by the user, scrubbed context may be sent through the
-  user's local authenticated `codex` subscription on empty-cursor/500ms-pause
-  fallbacks only, inside an isolated owner-only `CODEX_HOME` and private `cwd`
-  with all MCP servers, tools, and server requests disabled, fresh ephemeral
-  threads per turn, and strictly honoring local `SecretRules` scrubbing,
-  macOS Secure Event Input, and excluded-app fail-closed gates.
+  default, with zero cloud subprocesses and zero user-derived network egress
+  when OFF (preserving 100% local operation and the loopback-only release
+  egress proof). When explicitly enabled by the user
+  (`CloudPauseThinkerEnabled == true`), only these three locally scrubbed
+  context sources may be sent through the user's local authenticated `codex`
+  subscription on empty-cursor/500ms-pause fallbacks:
+  1. locally scrubbed text before cursor in the focused field,
+  2. locally scrubbed active screen scene/conversation context (only when
+     Screen Memory is ON and neither sensitive nor excluded), and
+  3. top-K locally scrubbed relevant on-device Transcripted memory snippets.
+  **Personal History is NEVER sent off-device** (even when Cloud Pause Thinker
+  is enabled). Raw unscrubbed text, secrets, and local paths are never sent;
+  local `SecretRules` scrubbing, macOS Secure Event Input, and excluded-app
+  gates always fail closed. `codex app-server` runs inside an isolated
+  owner-only `CODEX_HOME` and private `cwd` with history persistence disabled,
+  MCP servers and interactive/agentic tools and features disabled, server
+  requests rejected, and fresh ephemeral unsubscribed threads per turn.
 - The product is the input method. Render with IMKit marked text in the focused
   app; do not add an Accessibility/overlay insertion path. Reading screen
   text through the Accessibility API is permitted under the same Screen
@@ -37,12 +51,22 @@ safer, or simpler.
 - Screen Memory covenant (supersedes the old blanket OCR/Screen Recording
   ban; 2026-08-16 owner directive made Screen Memory required, not opt-in):
   Tilde may capture on-device screen text under these non-negotiables —
-  on-device only, no cloud, and no user-derived network egress; the only
-  permitted network phase is the selected fixed model-asset download. The release
-  egress proof runs a packaged capture/redaction stimulus inside the
-  observed release-proof process — a synthetic conversation is classified,
-  carried into the scene-bearing prompt, completed over loopback, and
-  redaction must redact or fail closed — so the gate actually exercises
+  on-device capture and storage, zero cloud sync, and zero user-derived network
+  egress in the default local mode (where the only permitted network phase is
+  the selected fixed model-asset download). The sole owner-approved exception
+  is the opt-in Cloud Pause Thinker (`CloudPauseThinkerEnabled == true`,
+  strictly OFF by default) defined above: when explicitly enabled by the user,
+  only locally scrubbed active screen scene/conversation context (when Screen
+  Memory is ON and neither sensitive nor excluded — never raw screen captures
+  and never Personal History) may be included alongside locally scrubbed text
+  before cursor and top-K locally scrubbed on-device Transcripted memory
+  snippets on empty-cursor/500ms-pause fallbacks; while Cloud Pause Thinker is
+  OFF (the default, and the mode exercised by the loopback-only release egress
+  proof), zero cloud subprocesses launch and zero user-derived network egress
+  occurs. The release egress proof runs a packaged capture/redaction stimulus
+  inside the observed release-proof process — a synthetic conversation is
+  classified, carried into the scene-bearing prompt, completed over loopback,
+  and redaction must redact or fail closed — so the gate actually exercises
   Screen Memory's code paths;
   redaction runs before persistence and fails closed, so a redactor error
   drops the capture rather than storing it raw; capture is excluded whenever

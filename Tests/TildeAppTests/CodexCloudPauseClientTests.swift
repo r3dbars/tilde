@@ -105,9 +105,16 @@ struct CodexCloudPauseClientTests {
             "initialized",
             "thread/start",
             "turn/start",
+            "thread/unsubscribe",
             "thread/start",
             "turn/start",
+            "thread/unsubscribe",
         ])
+
+        let unsubscribes = session.sentMessages(forMethod: "thread/unsubscribe")
+        #expect(unsubscribes.count == 2)
+        #expect((unsubscribes[0]["params"] as? [String: Any])?["threadId"] as? String == "thr-fresh-1")
+        #expect((unsubscribes[1]["params"] as? [String: Any])?["threadId"] as? String == "thr-fresh-2")
 
         let initMsg = try #require(session.sentMessages(forMethod: "initialize").first)
         let clientInfo = (initMsg["params"] as? [String: Any])?["clientInfo"] as? [String: Any]
@@ -203,6 +210,8 @@ struct CodexCloudPauseClientTests {
         #expect(configText.contains(#"model_reasoning_effort = "low""#))
         #expect(configText.contains("project_doc_max_bytes = 0"))
         #expect(configText.contains(#"web_search = "disabled""#))
+        #expect(configText.contains("[history]"))
+        #expect(configText.contains(#"persistence = "none""#))
         #expect(configText.contains("[tools]"))
         #expect(configText.contains("[features]"))
         #expect(configText.contains("shell_tool = false"))
@@ -213,6 +222,12 @@ struct CodexCloudPauseClientTests {
         #expect(configText.contains("memories = false"))
         #expect(configText.contains("hooks = false"))
         #expect(configText.contains("shell_snapshot = false"))
+        #expect(configText.contains("multi_agent = false"))
+        #expect(configText.contains("plugins = false"))
+        #expect(configText.contains("remote_plugin = false"))
+        #expect(configText.contains("goals = false"))
+        #expect(configText.contains("skill_mcp_dependency_install = false"))
+        #expect(configText.contains("daemon_auto_start = false"))
 
         await client.stop()
     }
@@ -307,11 +322,12 @@ struct CodexCloudPauseClientTests {
         await client.stop()
     }
 
-    @Test("Late turn/start response after abort immediately sends turn/interrupt and discards the turnId")
+    @Test("Late turn/start response after abort immediately sends turn/interrupt then thread/unsubscribe")
     func lateTurnStartResponseAfterAbortSendsInterrupt() async throws {
         let env = try IsolatedTestEnv()
         let heldTurnStartId = ValueBox<Int64?>(nil)
         let lateInterruptReceived = Signal()
+        let lateUnsubscribeReceived = Signal()
         let threadCounter = Counter()
 
         let transport = MockCodexTransport { session, _ in
@@ -353,6 +369,11 @@ struct CodexCloudPauseClientTests {
                     if params?["turnId"] as? String == "turn-late-1" {
                         lateInterruptReceived.fire()
                     }
+                case "thread/unsubscribe":
+                    let params = msg["params"] as? [String: Any]
+                    if params?["threadId"] as? String == "thr-1" {
+                        lateUnsubscribeReceived.fire()
+                    }
                 default:
                     break
                 }
@@ -373,8 +394,9 @@ struct CodexCloudPauseClientTests {
         #expect(timedOut.outcome == .timeout)
 
         let session = try #require(transport.sessions.first)
-        // Before the late response arrives, no turn/interrupt could be sent yet because turnId was unknown.
+        // Before the late response arrives, no turn/interrupt or thread/unsubscribe could be sent yet because turnId was unknown.
         #expect(session.sentMessages(forMethod: "turn/interrupt").isEmpty)
+        #expect(session.sentMessages(forMethod: "thread/unsubscribe").isEmpty)
 
         // Now deliver the late turn/start response for Turn 1!
         let reqId = try #require(heldTurnStartId.value)
@@ -385,16 +407,37 @@ struct CodexCloudPauseClientTests {
         ])
 
         await lateInterruptReceived.wait()
+        await lateUnsubscribeReceived.wait()
         let interrupts = session.sentMessages(forMethod: "turn/interrupt")
         #expect(interrupts.count == 1)
         let interruptParams = interrupts.first?["params"] as? [String: Any]
         #expect(interruptParams?["threadId"] as? String == "thr-1")
         #expect(interruptParams?["turnId"] as? String == "turn-late-1")
 
-        // Subsequent turn still succeeds cleanly.
+        #expect(session.sentMethods() == [
+            "initialize",
+            "initialized",
+            "thread/start",
+            "turn/start",
+            "turn/interrupt",
+            "thread/unsubscribe",
+        ])
+
+        // Subsequent turn still succeeds cleanly and unsubscribes thr-2.
         let next = await client.complete(prompt: "fast", timeoutNanoseconds: 2_000_000_000)
         #expect(next.outcome == .completed)
         #expect(next.text == "clean")
+        #expect(session.sentMethods() == [
+            "initialize",
+            "initialized",
+            "thread/start",
+            "turn/start",
+            "turn/interrupt",
+            "thread/unsubscribe",
+            "thread/start",
+            "turn/start",
+            "thread/unsubscribe",
+        ])
 
         await client.stop()
     }
@@ -492,6 +535,21 @@ struct CodexCloudPauseClientTests {
         #expect(next.outcome == .completed)
         #expect(next.text == "fresh reply")
 
+        #expect(session.sentMethods() == [
+            "initialize",
+            "initialized",
+            "thread/start",
+            "turn/start",
+            "turn/interrupt",
+            "thread/unsubscribe",
+            "thread/start",
+            "turn/start",
+            "thread/unsubscribe",
+        ])
+        let unsubscribedThreadIds = session.sentMessages(forMethod: "thread/unsubscribe")
+            .compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
+        #expect(unsubscribedThreadIds == ["thr-1", "thr-2"])
+
         await client.stop()
     }
 
@@ -582,8 +640,26 @@ struct CodexCloudPauseClientTests {
         let session = try #require(transport.sessions.first)
         let interruptedTurnIds = session.sentMessages(forMethod: "turn/interrupt")
             .compactMap { ($0["params"] as? [String: Any])?["turnId"] as? String }
-        #expect(interruptedTurnIds.contains("turn-1"))
-        #expect(interruptedTurnIds.contains("turn-2"))
+        #expect(interruptedTurnIds == ["turn-1", "turn-2"])
+
+        #expect(session.sentMethods() == [
+            "initialize",
+            "initialized",
+            "thread/start",
+            "turn/start",
+            "turn/interrupt",
+            "thread/unsubscribe",
+            "thread/start",
+            "turn/start",
+            "turn/interrupt",
+            "thread/unsubscribe",
+            "thread/start",
+            "turn/start",
+            "thread/unsubscribe",
+        ])
+        let unsubscribedThreadIds = session.sentMessages(forMethod: "thread/unsubscribe")
+            .compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
+        #expect(unsubscribedThreadIds == ["thr-1", "thr-2", "thr-3"])
 
         await client.stop()
     }
@@ -704,11 +780,35 @@ struct CodexCloudPauseClientTests {
                     await releaseLaunch.wait()
                 }
             },
-            configure: { session, _ in
+            configure: { session, launchIndex in
                 session.onMessage = { session, msg in
                     guard let method = msg["method"] as? String else { return }
-                    if method == "initialize" {
-                        session.emit(["jsonrpc": "2.0", "id": msg["id"] as Any, "result": [:]])
+                    let id = msg["id"]
+                    switch method {
+                    case "initialize":
+                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                    case "thread/start":
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "id": id as Any,
+                            "result": ["thread": ["id": "thr-after-stop-\(launchIndex)"]],
+                        ])
+                    case "turn/start":
+                        let params = msg["params"] as? [String: Any] ?? [:]
+                        let threadId = params["threadId"] as? String ?? ""
+                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": "turn-ok"]]])
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "method": "item/agentMessage/delta",
+                            "params": ["threadId": threadId, "turnId": "turn-ok", "itemId": "i1", "delta": "recovered"],
+                        ])
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": ["threadId": threadId, "turn": ["id": "turn-ok", "status": "completed"]],
+                        ])
+                    default:
+                        break
                     }
                 }
             }
@@ -738,11 +838,22 @@ struct CodexCloudPauseClientTests {
         releaseLaunch.fire()
         await prewarmTask.value
 
+        #expect(transport.launches.count == 1)
         #expect(transport.sessions.count == 1)
         #expect(transport.sessions[0].terminated)
 
-        // Intentional stop must NOT have triggered crash backoff!
+        // Intentional stop must NOT have triggered crash backoff: without advancing
+        // the clock (despite a 10s base backoff), the next completion must launch
+        // and complete immediately.
         #expect(await client.availabilityStatus() == .ready)
+        let next = await client.complete(prompt: "after stop")
+        #expect(next.outcome == .completed)
+        #expect(next.text == "recovered")
+        #expect(transport.launches.count == 2)
+        #expect(transport.sessions.count == 2)
+        #expect(!transport.sessions[1].terminated)
+
+        await client.stop()
     }
 
     @Test("Toggling isEnabledProvider() off immediately stops warm child on complete() and prewarm()")
@@ -960,6 +1071,327 @@ struct CodexCloudPauseClientTests {
         #expect(!logged.contains("SECRET_PROMPT_CANARY_777"))
         #expect(!logged.contains("SECRET_REPLY_CANARY_999"))
         #expect(!logged.contains("thr-1"))
+
+        await client.stop()
+    }
+
+    @Test("Late thread/start response after abort and threads cancelled/disabled before turn/start both send thread/unsubscribe")
+    func lateThreadStartAfterAbortAndPreTurnDisabledUnsubscribe() async throws {
+        let env = try IsolatedTestEnv()
+        let enabled = ToggleFlag(true)
+        let heldThreadStartId = ValueBox<Int64?>(nil)
+        let lateUnsubscribeReceived = Signal()
+        let threadStartCalls = Counter()
+
+        let transport = MockCodexTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "thread/start":
+                    let callIndex = threadStartCalls.next()
+                    if callIndex == 1 {
+                        // Hold back the first thread/start response so it times out.
+                        if let intId = id as? Int {
+                            heldThreadStartId.value = Int64(intId)
+                        } else if let int64Id = id as? Int64 {
+                            heldThreadStartId.value = int64Id
+                        }
+                    } else if callIndex == 2 {
+                        // Disable the client right as thread/start responds, before turn/start can be sent!
+                        enabled.value = false
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "id": id as Any,
+                            "result": ["thread": ["id": "thr-disabled-before-turn"]],
+                        ])
+                    }
+                case "thread/unsubscribe":
+                    let params = msg["params"] as? [String: Any]
+                    if params?["threadId"] as? String == "thr-late-after-abort" {
+                        lateUnsubscribeReceived.fire()
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { enabled.value },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            diagnostics: .disabled
+        )
+
+        // 1. First thread/start times out before responding.
+        let timedOut = await client.complete(prompt: "slow thread start", timeoutNanoseconds: 60_000_000)
+        #expect(timedOut.outcome == .timeout)
+
+        let session = try #require(transport.sessions.first)
+        #expect(session.sentMessages(forMethod: "thread/unsubscribe").isEmpty)
+
+        // Deliver late thread/start response -> client must immediately send thread/unsubscribe.
+        let lateReqId = try #require(heldThreadStartId.value)
+        session.emit([
+            "jsonrpc": "2.0",
+            "id": lateReqId,
+            "result": ["thread": ["id": "thr-late-after-abort"]],
+        ])
+        await lateUnsubscribeReceived.wait()
+
+        // 2. Second thread/start succeeds, but client is disabled before turn/start -> must unsubscribe and never send turn/start.
+        let disabledResult = await client.complete(prompt: "disabled mid-flight", timeoutNanoseconds: 2_000_000_000)
+        #expect(disabledResult.outcome == .off)
+        #expect(session.sentMessages(forMethod: "turn/start").isEmpty)
+        let unsubscribedIds = session.sentMessages(forMethod: "thread/unsubscribe")
+            .compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
+        #expect(unsubscribedIds == ["thr-late-after-abort", "thr-disabled-before-turn"])
+        #expect(session.terminated)
+    }
+
+    @Test("Reaching maxThreadsPerSession cleanly recycles the child process on the next turn without backoff")
+    func maxThreadsPerSessionRecyclesChildProcess() async throws {
+        let env = try IsolatedTestEnv()
+        let clock = ControlledClock(initialNanos: 1_000_000_000)
+        let threadCounter = Counter()
+
+        let transport = MockCodexTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "thread/start":
+                    let tid = "thr-\(threadCounter.next())"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": tid]]])
+                case "turn/start":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let threadId = params["threadId"] as? String ?? ""
+                    let turnId = "turn-\(session.turnStartCount)"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": ["threadId": threadId, "turnId": turnId, "itemId": "i1", "delta": "ok-\(threadId)"],
+                    ])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
+                    ])
+                default:
+                    break
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            baseCrashBackoffNanoseconds: 10_000_000_000,
+            maxThreadsPerSession: 3,
+            nowNanoseconds: { clock.now },
+            diagnostics: .disabled
+        )
+
+        let r1 = await client.complete(prompt: "p1")
+        let r2 = await client.complete(prompt: "p2")
+        #expect(r1.outcome == .completed)
+        #expect(r2.outcome == .completed)
+        #expect(transport.launches.count == 1)
+        let session1 = try #require(transport.sessions.first)
+        #expect(!session1.terminated)
+
+        // Turn 3 reaches maxThreadsPerSession (3): unsubscribes thr-3 and cleanly tears down session 1.
+        let r3 = await client.complete(prompt: "p3")
+        #expect(r3.outcome == .completed)
+        #expect(r3.text == "ok-thr-3")
+        #expect(transport.launches.count == 1)
+        #expect(session1.terminated)
+        let session1Unsubscribed = session1.sentMessages(forMethod: "thread/unsubscribe")
+            .compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
+        #expect(session1Unsubscribed == ["thr-1", "thr-2", "thr-3"])
+
+        // Turn 4 immediately boots a fresh child process at the same clock timestamp (no crash backoff).
+        let r4 = await client.complete(prompt: "p4")
+        #expect(r4.outcome == .completed)
+        #expect(r4.text == "ok-thr-4")
+        #expect(transport.launches.count == 2)
+        #expect(transport.sessions.count == 2)
+        let session2 = transport.sessions[1]
+        #expect(!session2.terminated)
+        #expect(session2.sentMethods() == [
+            "initialize",
+            "initialized",
+            "thread/start",
+            "turn/start",
+            "thread/unsubscribe",
+        ])
+
+        await client.stop()
+    }
+
+    @Test("Three consecutive thread/start timeouts tear down wedged child and apply crash backoff before recovery")
+    func consecutiveThreadStartTimeoutsRestartWedgedChild() async throws {
+        let env = try IsolatedTestEnv()
+        let clock = ControlledClock(initialNanos: 1_000_000_000)
+
+        let transport = MockCodexTransport { session, launchIndex in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "thread/start":
+                    if launchIndex == 1 {
+                        // Wedged child: never replies to thread/start.
+                        return
+                    }
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": "thr-healthy"]]])
+                case "turn/start":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let threadId = params["threadId"] as? String ?? ""
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": "turn-ok"]]])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": ["threadId": threadId, "turnId": "turn-ok", "itemId": "i1", "delta": "recovered"],
+                    ])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": ["threadId": threadId, "turn": ["id": "turn-ok", "status": "completed"]],
+                    ])
+                default:
+                    break
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            baseCrashBackoffNanoseconds: 2_000_000_000,
+            nowNanoseconds: { clock.now },
+            diagnostics: .disabled
+        )
+
+        // Timeouts 1 & 2 keep the warm session alive.
+        #expect((await client.complete(prompt: "t1", timeoutNanoseconds: 40_000_000)).outcome == .timeout)
+        let session1 = try #require(transport.sessions.first)
+        #expect(!session1.terminated)
+
+        #expect((await client.complete(prompt: "t2", timeoutNanoseconds: 40_000_000)).outcome == .timeout)
+        #expect(!session1.terminated)
+
+        // Timeout 3 tears down the wedged session and triggers crash backoff.
+        #expect((await client.complete(prompt: "t3", timeoutNanoseconds: 40_000_000)).outcome == .timeout)
+        #expect(session1.terminated)
+        #expect(transport.launches.count == 1)
+
+        // During backoff, complete returns .unavailable without relaunching.
+        #expect((await client.complete(prompt: "backed off")).outcome == .unavailable)
+        #expect(transport.launches.count == 1)
+
+        // Once backoff expires, next complete boots fresh session 2 and succeeds.
+        clock.advance(milliseconds: 2_100)
+        let ok = await client.complete(prompt: "recovered")
+        #expect(ok.outcome == .completed)
+        #expect(ok.text == "recovered")
+        #expect(transport.launches.count == 2)
+
+        await client.stop()
+    }
+
+    @Test("ensureSessionReady respects completion deadline while letting in-flight boot finish in the background")
+    func ensureSessionReadyRespectsDeadlineWhileBootCompletesInBackground() async throws {
+        let env = try IsolatedTestEnv()
+        let launchEntered = Signal()
+        let releaseLaunch = Signal()
+
+        let transport = MockCodexTransport(
+            onLaunchSuspend: { launchIndex in
+                if launchIndex == 1 {
+                    launchEntered.fire()
+                    await releaseLaunch.wait()
+                }
+            },
+            configure: { session, _ in
+                session.onMessage = { session, msg in
+                    guard let method = msg["method"] as? String else { return }
+                    let id = msg["id"]
+                    switch method {
+                    case "initialize":
+                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                    case "thread/start":
+                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": "thr-warm"]]])
+                    case "turn/start":
+                        let params = msg["params"] as? [String: Any] ?? [:]
+                        let threadId = params["threadId"] as? String ?? ""
+                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": "turn-1"]]])
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "method": "item/agentMessage/delta",
+                            "params": ["threadId": threadId, "turnId": "turn-1", "itemId": "i1", "delta": "warm hit"],
+                        ])
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": ["threadId": threadId, "turn": ["id": "turn-1", "status": "completed"]],
+                        ])
+                    default:
+                        break
+                    }
+                }
+            }
+        )
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            diagnostics: .disabled
+        )
+
+        let prewarmTask = Task {
+            await client.prewarm()
+        }
+        await launchEntered.wait()
+
+        // Completion with a tight 50ms budget must time out promptly while boot stays in flight.
+        let timedOut = await client.complete(prompt: "impatient", timeoutNanoseconds: 50_000_000)
+        #expect(timedOut.outcome == .timeout)
+        #expect(transport.launches.count == 1)
+        #expect(!transport.sessions[0].terminated)
+
+        // Let the background boot finish cleanly, then verify the next completion reuses that warm session.
+        releaseLaunch.fire()
+        await prewarmTask.value
+        #expect(await client.availabilityStatus() == .ready)
+
+        let ok = await client.complete(prompt: "reuses warm boot", timeoutNanoseconds: 2_000_000_000)
+        #expect(ok.outcome == .completed)
+        #expect(ok.text == "warm hit")
+        #expect(transport.launches.count == 1)
 
         await client.stop()
     }
