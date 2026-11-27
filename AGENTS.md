@@ -84,7 +84,8 @@ safer, or simpler.
   line with a one-click path to grant access or open System Settings, plus a
   first-launch explanation dialog offering the same two actions. Do not add
   cloud sync, accept sounds, or hidden telemetry. Personal History and
-  Screen Memory must both remain explicit, local, and user-controlled.
+  Screen Memory must both remain explicit, local, and user-controlled
+  (subject to the opt-in Cloud Pause Thinker exception above).
 - Show app, helper, and model status in the menu, and record input-method and
   runtime failures in privacy-safe diagnostics.
 

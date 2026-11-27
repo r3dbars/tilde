@@ -121,6 +121,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowIdentityPollTimer: Timer?
     private var lastFrontWindowIdentity: FrontWindowIdentity?
 
+    private var hasInitializedCloudPauseCoordinator = false
+    /// Strictly lazy Tier-2 Cloud Pause coordinator. Never instantiated while
+    /// `CloudPauseThinkerEnabled == false` (the default) or in release-proof mode.
+    /// Uses `manageSubprocess: false` so Tilde.app never spawns an unsigned
+    /// embedding binary outside the signed bundle (opportunistically uses an
+    /// existing loopback embedding server if present, otherwise <5 ms BM25).
+    private lazy var cloudPauseCoordinator: CloudPauseCoordinator = {
+        hasInitializedCloudPauseCoordinator = true
+        return CloudPauseCoordinator(
+            isEnabled: Self.cloudPauseGate,
+            memoryStore: LocalTranscriptedMemoryStore(
+                embeddingClient: LocalLlamaEmbeddingClient(
+                    configuration: LocalLlamaEmbeddingConfiguration(
+                        enabled: true,
+                        manageSubprocess: false
+                    )
+                )
+            ),
+            codexClient: CodexCloudPauseClient(isEnabledProvider: Self.cloudPauseGate)
+        )
+    }()
+
     // Phrase continuations go to the llama/Gemma engine. Mid-word completion
     // belongs only to the keyboard's system spell-checker path.
     private lazy var ghostBrainServerHost = GhostBrainServerHost(
@@ -145,9 +167,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         personalBiasTermsProvider: Self.personalBiasTermsProvider(for: personalHistoryController),
         personalVoiceScaffoldProvider: Self.personalVoiceScaffoldProvider(for: personalHistoryController),
         personalPhraseMatchProvider: Self.personalPhraseMatchProvider(for: personalHistoryController),
+        cloudPauseProvider: launchMode == .production
+            ? Self.cloudPauseProvider(for: self)
+            : nil,
+        cloudPauseGate: launchMode == .production
+            ? Self.cloudPauseGate
+            : nil,
+        excludedAppsProvider: { TildeSettings().personalHistoryExcludedApps },
         configuration: effectiveConfiguration,
         productProfile: completionProductProfile
     )
+
+    private nonisolated static func cloudPauseGate() -> Bool {
+        TildeSettings().cloudPauseThinkerEnabled
+    }
+
+    private nonisolated static func cloudPauseProvider(
+        for appDelegate: AppDelegate
+    ) -> @Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse? {
+        { [weak appDelegate] request in
+            guard Self.cloudPauseGate() else { return nil }
+            guard let coordinator = await MainActor.run(body: { [weak appDelegate] in
+                appDelegate?.cloudPauseCoordinator
+            }) else { return nil }
+            return await coordinator.complete(request)
+        }
+    }
 
     /// Personalization has one product-level choice. When local Personal
     /// History is enabled, safe personal suggestions may be served; when it
@@ -453,6 +498,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                !TildeSettings().accessibilityRequested {
                 requestAccessibilityAccess()
             }
+            if TildeSettings().cloudPauseThinkerEnabled {
+                let coordinator = self.cloudPauseCoordinator
+                Task { await coordinator.startIfEnabled() }
+            }
         } else if launchMode == .releaseProof
             && ProcessInfo.processInfo.environment["TILDE_SCREEN_MEMORY_DEV"] == "1"
         {
@@ -571,6 +620,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DiagnosticsLog.shared.flush()
         LocalOCREvaluationStore.shared.flush()
         if launchMode == .production { ghostBrainServerHost.stop() }
+        if hasInitializedCloudPauseCoordinator {
+            cloudPauseCoordinator.stopSynchronously()
+        }
         llamaServerHost.stop()
         if let frontmostAppObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(frontmostAppObserver)
@@ -689,6 +741,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func clearPersonalRuntimeCaches() {
         scaffoldPrewarmer.clearAllTargets()
         ghostBrainServerHost.clearTokenBiasCache()
+    }
+
+    func setCloudPauseThinkerEnabled(_ enabled: Bool) {
+        if enabled {
+            let coordinator = self.cloudPauseCoordinator
+            Task { await coordinator.handleEnabledChanged(true) }
+        } else if hasInitializedCloudPauseCoordinator {
+            let coordinator = self.cloudPauseCoordinator
+            Task { await coordinator.handleEnabledChanged(false) }
+        }
+    }
+
+    func deleteCloudPauseMemoryIndex() async {
+        if hasInitializedCloudPauseCoordinator {
+            await cloudPauseCoordinator.deleteAllMemoryIndex()
+        } else {
+            let store = LocalTranscriptedMemoryStore(embeddingClient: nil)
+            await store.deleteIndex()
+        }
     }
 
     func setScreenMemoryEnabled(_ enabled: Bool) {

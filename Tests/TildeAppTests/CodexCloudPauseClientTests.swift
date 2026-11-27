@@ -390,6 +390,7 @@ struct CodexCloudPauseClientTests {
             diagnostics: .disabled
         )
 
+        await client.prewarm()
         let timedOut = await client.complete(prompt: "slow", timeoutNanoseconds: 60_000_000)
         #expect(timedOut.outcome == .timeout)
 
@@ -1130,6 +1131,7 @@ struct CodexCloudPauseClientTests {
         )
 
         // 1. First thread/start times out before responding.
+        await client.prewarm()
         let timedOut = await client.complete(prompt: "slow thread start", timeoutNanoseconds: 60_000_000)
         #expect(timedOut.outcome == .timeout)
 

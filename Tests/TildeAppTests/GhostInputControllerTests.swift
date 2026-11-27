@@ -1,4 +1,5 @@
 import AppKit
+import InputMethodKit
 import Testing
 @testable import InlineGhostIME
 @testable import TildeCore
@@ -143,6 +144,67 @@ struct GhostInputControllerTests {
         #expect(!GhostInputController.startsCadenceBoundary(typedGrapheme: "a"))
         #expect(!GhostInputController.startsCadenceBoundary(typedGrapheme: nil))
     }
+
+    @MainActor
+    @Test("Seeding focus owner on activateServer preserves first-keystroke continuity for empty-cursor prefetch")
+    func focusOwnerContinuityOnFirstKeystroke() {
+        let controller = GhostInputController()
+        let emptyClient = FakeIMKTextInputClient(
+            bundleIdentifier: "com.apple.MobileSMS",
+            selection: NSRange(location: 0, length: 0)
+        )
+
+        // Simulating activateServer's owner seed on a freshly focused empty field.
+        controller.seedFallbackOwnerOnFocus(client: emptyClient)
+
+        // First printable keystroke arrives at caret 0 in the same app -> must NOT look like an owner change
+        // so an in-flight `.emptyCursor` prefetch stays alive for speculative prefix slicing.
+        let firstKey = controller.synchronizeFallbackDetectingOwnerChange(with: emptyClient)
+        #expect(!firstKey.ownerChanged)
+        #expect(firstKey.observation.owner == GhostInputController.FallbackOwner(bundle: "com.apple.MobileSMS", caret: 0))
+
+        // Jumping to a different caret or different app bundle MUST still detect an owner change.
+        let jumpedCaretClient = FakeIMKTextInputClient(
+            bundleIdentifier: "com.apple.MobileSMS",
+            selection: NSRange(location: 12, length: 0)
+        )
+        #expect(controller.synchronizeFallbackDetectingOwnerChange(with: jumpedCaretClient).ownerChanged)
+
+        let switchedAppClient = FakeIMKTextInputClient(
+            bundleIdentifier: "com.apple.Notes",
+            selection: NSRange(location: 12, length: 0)
+        )
+        #expect(controller.synchronizeFallbackDetectingOwnerChange(with: switchedAppClient).ownerChanged)
+    }
+}
+
+private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
+    let clientBundleIdentifier: String
+    var selection: NSRange
+
+    init(bundleIdentifier: String, selection: NSRange) {
+        self.clientBundleIdentifier = bundleIdentifier
+        self.selection = selection
+    }
+
+    func insertText(_ string: Any!, replacementRange: NSRange) {}
+    func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {}
+    func selectedRange() -> NSRange { selection }
+    func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+    func attributedSubstring(from range: NSRange) -> NSAttributedString! { nil }
+    func length() -> Int { 0 }
+    func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
+    func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! { nil }
+    func validAttributesForMarkedText() -> [Any]! { [] }
+    func overrideKeyboard(withKeyboardNamed keyboardUniqueName: String!) {}
+    func selectMode(_ modeIdentifier: String!) {}
+    func supportsUnicode() -> Bool { true }
+    func bundleIdentifier() -> String! { clientBundleIdentifier }
+    func windowLevel() -> CGWindowLevel { 0 }
+    func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
+    func uniqueClientIdentifierString() -> String! { "fake-client" }
+    func string(from range: NSRange, actualRange: NSRangePointer!) -> String! { "" }
+    func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect { .zero }
 }
 
 /// Where a request may start, and what the flight recorder files it under.

@@ -159,12 +159,12 @@ final class GhostInputController: IMKInputController {
         )
     }
 
-    private struct FallbackOwner: Equatable {
+    struct FallbackOwner: Equatable {
         let bundle: String
         let caret: Int
     }
 
-    private struct InsertionObservation {
+    struct InsertionObservation {
         let bundle: String
         let selection: NSRange
 
@@ -327,9 +327,7 @@ final class GhostInputController: IMKInputController {
             }
             return false
         }
-        let previousOwner = fallbackOwner
-        let insertionObservation = synchronizeFallback(with: client)
-        let ownerChanged = previousOwner != insertionObservation.owner
+        let (insertionObservation, ownerChanged) = synchronizeFallbackDetectingOwnerChange(with: client)
         emptyCursorFocusUntouchedSince = nil
         if ownerChanged {
             cancelCloudPauseWork(cancelInFlight: true)
@@ -468,12 +466,14 @@ final class GhostInputController: IMKInputController {
         Self.cadence.breakRun()
         emptyCursorFocusUntouchedSince = nil
         cancelCloudPauseWork(cancelInFlight: true)
+        resetFallback()
         GhostOutcomeLedger.configure { [weak self] in
             guard let self, let liveClient = self.client() else { return nil }
             if IsSecureEventInputEnabled() { return nil }
             return self.contextBeforeCaret(liveClient)
         }
         guard !IsSecureEventInputEnabled() else { return }
+        seedFallbackOwnerOnFocus(client: (sender as? IMKTextInput) ?? self.client())
         let focusedAt = Date()
         emptyCursorFocusUntouchedSince = focusedAt
         notifyScreenMemory(.textFieldFocused)
@@ -722,6 +722,20 @@ final class GhostInputController: IMKInputController {
             fallbackOwner = current
         }
         return observation
+    }
+
+    func seedFallbackOwnerOnFocus(client: IMKTextInput?) {
+        resetFallback()
+        guard let client else { return }
+        fallbackOwner = fallbackOwner(for: client)
+    }
+
+    func synchronizeFallbackDetectingOwnerChange(
+        with client: IMKTextInput
+    ) -> (observation: InsertionObservation, ownerChanged: Bool) {
+        let previousOwner = fallbackOwner
+        let observation = synchronizeFallback(with: client)
+        return (observation, previousOwner != observation.owner)
     }
 
     private func resetFallback() {

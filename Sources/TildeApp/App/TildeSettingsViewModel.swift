@@ -94,6 +94,7 @@ final class TildeSettingsViewModel: ObservableObject {
     private let personalHistory: PersonalHistoryController
     private let settings: TildeSettings
     private let onCloudPauseThinkerEnabledChanged: ((Bool) -> Void)?
+    private let onDeleteCloudPauseMemoryIndex: (@Sendable () async -> Void)?
     private var localOCREvaluationSummaryGeneration: UInt64 = 0
 
     /// `appDelegate` is optional and `settings` is injectable so this model
@@ -104,12 +105,14 @@ final class TildeSettingsViewModel: ObservableObject {
         appDelegate: AppDelegate?,
         personalHistory: PersonalHistoryController,
         settings: TildeSettings = TildeSettings(),
-        onCloudPauseThinkerEnabledChanged: ((Bool) -> Void)? = nil
+        onCloudPauseThinkerEnabledChanged: ((Bool) -> Void)? = nil,
+        onDeleteCloudPauseMemoryIndex: (@Sendable () async -> Void)? = nil
     ) {
         self.appDelegate = appDelegate
         self.personalHistory = personalHistory
         self.settings = settings
         self.onCloudPauseThinkerEnabledChanged = onCloudPauseThinkerEnabledChanged
+        self.onDeleteCloudPauseMemoryIndex = onDeleteCloudPauseMemoryIndex
         refresh()
     }
 
@@ -411,6 +414,11 @@ final class TildeSettingsViewModel: ObservableObject {
             do {
                 try await personalHistory.deleteAll()
                 TildeLocalOutcomeStores.deleteAll()
+                if let onDeleteCloudPauseMemoryIndex = self.onDeleteCloudPauseMemoryIndex {
+                    await onDeleteCloudPauseMemoryIndex()
+                } else {
+                    await self.appDelegate?.deleteCloudPauseMemoryIndex()
+                }
                 self.appDelegate?.clearPersonalRuntimeCaches()
                 self.learningDataSize = "No learning data"
                 self.personalizationEnabled = false

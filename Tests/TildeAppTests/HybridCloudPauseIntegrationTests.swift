@@ -1,0 +1,847 @@
+import Darwin
+import Foundation
+import Testing
+@testable import TildeApp
+@testable import TildeCore
+
+private struct StubPersonalHistoryIngester: PersonalHistoryIngesting {
+    func ingest(_ events: [PersonalHistoryEvent]) async -> Bool { true }
+}
+
+private actor StubPersonalHistoryStore: PersonalHistoryStore {
+    nonisolated let location = URL(fileURLWithPath: "/dev/null")
+    private(set) var deleteAllCalls = 0
+
+    @discardableResult
+    func append(
+        _ events: [PersonalHistoryEvent],
+        checkpoint: PersonalNextWordStoredCheckpoint?
+    ) async throws -> Int64 { 0 }
+
+    func loadReplay(maximumBytes: Int64) async throws -> PersonalHistoryReplay {
+        PersonalHistoryReplay(records: [], checkpoint: nil)
+    }
+
+    func saveTrainedModel(_ model: PersonalNextWordStoredModel) async throws {}
+
+    func deleteAll() async throws {
+        deleteAllCalls += 1
+    }
+
+    func summary() async throws -> PersonalHistorySummary {
+        PersonalHistorySummary(location: location, approximateBytes: 0)
+    }
+}
+
+private final class AtomicBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ initial: Bool) { self.value = initial }
+
+    var current: Bool {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
+
+private final class PromptRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var prompts: [String] = []
+
+    func append(_ prompt: String) {
+        lock.withLock { prompts.append(prompt) }
+    }
+
+    var all: [String] {
+        lock.withLock { prompts }
+    }
+}
+
+/// Deterministic topic-bucket embedder for end-to-end integration tests.
+private actor IntegrationMockEmbedder: LocalEmbeddingProviding {
+    nonisolated let embeddingModelIdentifier = "embeddinggemma-2-Q8_0.gguf"
+    private(set) var singleCallCount = 0
+    private(set) var batchCallCount = 0
+    private(set) var stopCallCount = 0
+    private(set) var resumeCallCount = 0
+    private var isStopped = false
+
+    func embed(_ text: String, timeout: Duration) async -> [Float]? {
+        singleCallCount += 1
+        guard !isStopped else { return nil }
+        return Self.vector(for: text)
+    }
+
+    func embedBatch(_ texts: [String], timeout: Duration) async -> [[Float]?] {
+        batchCallCount += 1
+        guard !isStopped else {
+            return Array(repeating: nil, count: texts.count)
+        }
+        return texts.map(Self.vector(for:))
+    }
+
+    func stop() async {
+        stopCallCount += 1
+        isStopped = true
+    }
+
+    func resume() async {
+        resumeCallCount += 1
+        isStopped = false
+    }
+
+    private static func vector(for text: String) -> [Float] {
+        let lower = text.lowercased()
+        var v: [Float] = [0.05, 0.05, 0.05, 0.05]
+        if lower.contains("port") || lower.contains("staging") || lower.contains("proxy") || lower.contains("dana") || lower.contains("8443") {
+            v[0] += 1.0
+        }
+        if lower.contains("deploy") || lower.contains("thursday") || lower.contains("release") || lower.contains("ship") {
+            v[1] += 1.0
+        }
+        if lower.contains("email") || lower.contains("alice") || lower.contains("contact") || lower.contains("redacted") {
+            v[2] += 1.0
+        }
+        if lower.contains("coffee") || lower.contains("grocery") {
+            v[3] += 1.0
+        }
+        return SemanticMemoryRanker.l2Normalize(v) ?? [1, 0, 0, 0]
+    }
+}
+
+private final class IntegrationMockCodexSession: CodexProcessSession, @unchecked Sendable {
+    let incomingLines: AsyncStream<Data>
+    private let continuation: AsyncStream<Data>.Continuation
+    private let lock = NSLock()
+    private var _isRunning = true
+    private var _terminateCount = 0
+    private var _turnCounter = 0
+    private var _threadCounter = 0
+
+    var onTurnPrompt: (@Sendable (String) -> String)?
+
+    var isRunning: Bool { lock.withLock { _isRunning } }
+    var terminateCount: Int { lock.withLock { _terminateCount } }
+
+    init(onTurnPrompt: (@Sendable (String) -> String)? = nil) {
+        let (stream, cont) = AsyncStream.makeStream(of: Data.self)
+        self.incomingLines = stream
+        self.continuation = cont
+        self.onTurnPrompt = onTurnPrompt
+    }
+
+    func sendLine(_ line: Data) async throws {
+        guard isRunning else { throw CodexProcessTransportError.sessionClosed }
+        guard let msg = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let method = msg["method"] as? String else {
+            return
+        }
+        let id = msg["id"]
+        switch method {
+        case "initialize":
+            emit(["jsonrpc": "2.0", "id": id as Any, "result": ["serverInfo": ["name": "codex"]]])
+        case "thread/start":
+            let threadNum = lock.withLock { () -> Int in
+                _threadCounter += 1
+                return _threadCounter
+            }
+            emit([
+                "jsonrpc": "2.0",
+                "id": id as Any,
+                "result": ["thread": ["id": "thr-int-\(threadNum)"]],
+            ])
+        case "turn/start":
+            let params = msg["params"] as? [String: Any] ?? [:]
+            let threadId = params["threadId"] as? String ?? ""
+            let prompt = (params["input"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+            let turnNum = lock.withLock { () -> Int in
+                _turnCounter += 1
+                return _turnCounter
+            }
+            let turnId = "turn-int-\(turnNum)"
+            let reply = onTurnPrompt?(prompt) ?? ""
+            emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
+            if !reply.isEmpty {
+                emit([
+                    "jsonrpc": "2.0",
+                    "method": "item/agentMessage/delta",
+                    "params": ["threadId": threadId, "turnId": turnId, "itemId": "item-1", "delta": reply],
+                ])
+                emit([
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": [
+                        "threadId": threadId,
+                        "turnId": turnId,
+                        "item": ["type": "agentMessage", "text": reply],
+                    ],
+                ])
+            }
+            emit([
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
+            ])
+        default:
+            break
+        }
+    }
+
+    func terminate() async {
+        lock.withLock {
+            _isRunning = false
+            _terminateCount += 1
+        }
+        continuation.finish()
+    }
+
+    private func emit(_ object: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        continuation.yield(data)
+    }
+}
+
+private final class IntegrationMockCodexTransport: CodexProcessTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _sessions: [IntegrationMockCodexSession] = []
+    private var _launchCount = 0
+    private var replyHandler: @Sendable (String) -> String
+
+    init(replyHandler: @escaping @Sendable (String) -> String) {
+        self.replyHandler = replyHandler
+    }
+
+    var launchCount: Int { lock.withLock { _launchCount } }
+    var sessions: [IntegrationMockCodexSession] { lock.withLock { _sessions } }
+
+    func setReplyHandler(_ handler: @escaping @Sendable (String) -> String) {
+        lock.withLock {
+            replyHandler = handler
+            for session in _sessions {
+                session.onTurnPrompt = handler
+            }
+        }
+    }
+
+    func launch(
+        executablePath: String,
+        arguments: [String],
+        currentDirectoryURL: URL,
+        environment: [String: String]
+    ) async throws -> any CodexProcessSession {
+        let handler = lock.withLock { replyHandler }
+        let session = IntegrationMockCodexSession(onTurnPrompt: handler)
+        lock.withLock {
+            _launchCount += 1
+            _sessions.append(session)
+        }
+        return session
+    }
+}
+
+/// Real temporary filesystem fixture resolved via POSIX `realpath` so
+/// `SecureLocalStorage`'s `O_NOFOLLOW` path checks pass cleanly on macOS.
+private struct IntegrationTempFixture {
+    let rootURL: URL
+    let capturesURL: URL
+    let indexURL: URL
+    let codexHomeURL: URL
+    let codexCwdURL: URL
+    let authSourceURL: URL
+
+    init() throws {
+        let rawTempPath = FileManager.default.temporaryDirectory.path
+        let resolvedTempPath: String
+        if let cPath = realpath(rawTempPath, nil) {
+            resolvedTempPath = String(cString: cPath)
+            free(cPath)
+        } else {
+            resolvedTempPath = rawTempPath
+        }
+        let base = URL(fileURLWithPath: resolvedTempPath, isDirectory: true)
+        rootURL = base.appendingPathComponent("tilde-hybrid-int-\(UUID().uuidString)", isDirectory: true)
+        capturesURL = rootURL.appendingPathComponent("captures", isDirectory: true)
+        indexURL = rootURL.appendingPathComponent("TranscriptedMemory", isDirectory: true)
+        codexHomeURL = rootURL.appendingPathComponent("codex-home", isDirectory: true)
+        codexCwdURL = rootURL.appendingPathComponent("codex-cwd", isDirectory: true)
+        let authDir = rootURL.appendingPathComponent("source-codex", isDirectory: true)
+        authSourceURL = authDir.appendingPathComponent("auth.json")
+
+        let fm = FileManager.default
+        for lane in ["meetings", "dictations", "writing"] {
+            try fm.createDirectory(
+                at: capturesURL.appendingPathComponent(lane, isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
+        try fm.createDirectory(at: authDir, withIntermediateDirectories: true)
+        try Data(#"{"tokens":{"access_token":"dummy-test-token"}}"#.utf8).write(to: authSourceURL)
+    }
+
+    func writeCapture(lane: String, name: String, content: String) throws {
+        let url = capturesURL
+            .appendingPathComponent(lane, isDirectory: true)
+            .appendingPathComponent(name)
+        try Data(content.utf8).write(to: url, options: .atomic)
+    }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: rootURL)
+    }
+}
+
+@Suite("Hybrid Cloud Pause end-to-end integration")
+struct HybridCloudPauseIntegrationTests {
+    private let sessionID = UUID().uuidString
+
+    private func makeStack(
+        fixture: IntegrationTempFixture,
+        enabled: AtomicBoolBox,
+        scene: ScreenScene.Scene?,
+        personalVoiceScaffold: String? = "UNIQUE_PERSONAL_HISTORY_SENTINEL_NEVER_CLOUD",
+        replyHandler: @escaping @Sendable (String) -> String
+    ) -> (
+        host: GhostBrainServerHost,
+        coordinator: CloudPauseCoordinator,
+        store: LocalTranscriptedMemoryStore,
+        embedder: IntegrationMockEmbedder,
+        transport: IntegrationMockCodexTransport
+    ) {
+        let embedder = IntegrationMockEmbedder()
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: embedder,
+            nowProvider: { Date(timeIntervalSince1970: 1_795_737_600) } // 2026-11-27
+        )
+        let transport = IntegrationMockCodexTransport(replyHandler: replyHandler)
+        let codexClient = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { enabled.current },
+            codexHomeURL: fixture.codexHomeURL,
+            codexCwdURL: fixture.codexCwdURL,
+            authSourceURL: fixture.authSourceURL,
+            diagnostics: .disabled
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { enabled.current },
+            memoryStore: store,
+            codexClient: codexClient,
+            turnTimeoutNanoseconds: 2_000_000_000
+        )
+        let runtime = LlamaServerProcessHost(port: 19_921, assetResolver: { nil })
+        let host = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: StubPersonalHistoryIngester(),
+            sceneProvider: { _, _, _, _ in scene },
+            suggestionsGate: { true },
+            screenMemoryToggleGate: { true },
+            personalVoiceScaffoldProvider: { _, _ in personalVoiceScaffold },
+            cloudPauseProvider: { request in
+                await coordinator.complete(request)
+            },
+            cloudPauseGate: { enabled.current },
+            excludedAppsProvider: { [] },
+            secureEventInputChecker: { false },
+            productProfile: .production
+        )
+        return (host, coordinator, store, embedder, transport)
+    }
+
+    @Test("1. OFF by default returns silence with cloudPauseEnabled=false, zero embed calls, and zero Codex launches")
+    func offByDefaultMakesZeroCalls() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-27-standup.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: meeting
+            ---
+            Dana confirmed the staging proxy listens on port 8443 after rollout.
+            """
+        )
+
+        let enabled = AtomicBoolBox(false)
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(
+                    speaker: .other,
+                    text: "Which port should we use for the staging proxy deployment?"
+                ),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack"
+        )
+
+        let stack = makeStack(fixture: fixture, enabled: enabled, scene: scene) { _ in
+            "I'll confirm port 8443 with Dana."
+        }
+
+        #expect(!stack.host.isCloudPauseEnabled)
+
+        let emptyResp = await stack.host.handleCloudPause(
+            GhostBrainRequest(
+                context: "",
+                app: "com.tinyspeck.slackmacgap",
+                fieldSessionIdentifier: sessionID,
+                requestKind: .emptyCursor
+            )
+        ).stamped(cloudPauseEnabled: stack.host.isCloudPauseEnabled)
+        let pauseResp = await stack.host.handleCloudPause(
+            GhostBrainRequest(
+                context: "We should deploy on ",
+                app: "com.tinyspeck.slackmacgap",
+                fieldSessionIdentifier: sessionID,
+                requestKind: .pauseEscalation
+            )
+        ).stamped(cloudPauseEnabled: stack.host.isCloudPauseEnabled)
+
+        #expect(emptyResp.outcome == .silence)
+        #expect(emptyResp.cloudPauseEnabled == false)
+        #expect(pauseResp.outcome == .silence)
+        #expect(pauseResp.cloudPauseEnabled == false)
+        #expect(await stack.embedder.singleCallCount == 0)
+        #expect(await stack.embedder.batchCallCount == 0)
+        #expect(stack.transport.launchCount == 0)
+    }
+
+    @Test("2. Actionable empty-cursor reply grounds Transcripted RAG fact and scrubs secrets, local paths, and Personal History")
+    func emptyCursorReplyWithTranscriptedRAGFact() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-27-infra.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: meeting
+            ---
+            ## Summary
+            Dana confirmed the staging proxy deployment runs on port 8443.
+            Never leak token sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 or path /Users/alice/private/deploy.env.
+            """
+        )
+
+        let enabled = AtomicBoolBox(true)
+        let prompts = PromptRecorder()
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(
+                    speaker: .other,
+                    text: "Which port should we use for the staging proxy deployment?"
+                ),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack"
+        )
+
+        let stack = makeStack(fixture: fixture, enabled: enabled, scene: scene) { prompt in
+            prompts.append(prompt)
+            return "I'll confirm port 8443 with Dana."
+        }
+        defer { Task { await stack.coordinator.stop() } }
+
+        await stack.store.refreshNow()
+        #expect(stack.host.isCloudPauseEnabled)
+
+        let response = await stack.host.handleCloudPause(
+            GhostBrainRequest(
+                context: "",
+                app: "com.tinyspeck.slackmacgap",
+                fieldSessionIdentifier: sessionID,
+                requestKind: .emptyCursor
+            )
+        ).stamped(cloudPauseEnabled: stack.host.isCloudPauseEnabled)
+
+        #expect(response.outcome == .suggestion)
+        #expect(response.suggestion == "I'll confirm port 8443 with Dana.")
+        #expect(response.source == TextFreeCandidateSource.cloudPause.rawValue)
+        #expect(response.cloudPauseEnabled == true)
+
+        let sentPrompt = try #require(prompts.all.first)
+        #expect(sentPrompt.contains("Dana"))
+        #expect(sentPrompt.contains("8443"))
+        #expect(sentPrompt.contains("staging proxy deployment"))
+        #expect(!sentPrompt.contains("sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"))
+        #expect(!sentPrompt.contains("/Users/alice/private/deploy.env"))
+        #expect(!sentPrompt.contains("UNIQUE_PERSONAL_HISTORY_SENTINEL_NEVER_CLOUD"))
+        #expect(!sentPrompt.contains("VoiceExamples (style only"))
+    }
+
+    @Test("3. 500 ms pause escalation grounds Transcripted RAG fact and serves clean continuation")
+    func pauseEscalationWithTranscriptedRAGFact() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "writing",
+            name: "2026-11-27-release-notes.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: writing
+            ---
+            Deployment checklist: ship after Thursday release once staging passes smoke tests.
+            """
+        )
+
+        let enabled = AtomicBoolBox(true)
+        let prompts = PromptRecorder()
+        let stack = makeStack(fixture: fixture, enabled: enabled, scene: nil) { prompt in
+            prompts.append(prompt)
+            return "Thursday after the release"
+        }
+        defer { Task { await stack.coordinator.stop() } }
+
+        await stack.store.refreshNow()
+
+        let response = await stack.host.handleCloudPause(
+            GhostBrainRequest(
+                context: "We should deploy on ",
+                app: "com.apple.Notes",
+                fieldSessionIdentifier: sessionID,
+                requestKind: .pauseEscalation
+            )
+        ).stamped(cloudPauseEnabled: stack.host.isCloudPauseEnabled)
+
+        #expect(response.outcome == .suggestion)
+        #expect(response.suggestion == "Thursday after the release")
+        #expect(response.source == TextFreeCandidateSource.cloudPause.rawValue)
+        #expect(response.cloudPauseEnabled == true)
+
+        let sentPrompt = try #require(prompts.all.first)
+        #expect(sentPrompt.contains("We should deploy on "))
+        #expect(sentPrompt.contains("Thursday release"))
+    }
+
+    @Test("4. Hallucinated name/number absent from scene, context, and Transcripted snippets is rejected as unsupportedFact")
+    func hallucinationRejectedEndToEnd() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-27-infra.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: meeting
+            ---
+            Dana confirmed the staging proxy deployment runs on port 8443.
+            """
+        )
+
+        let enabled = AtomicBoolBox(true)
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(
+                    speaker: .other,
+                    text: "Which port should we use for the staging proxy deployment?"
+                ),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack"
+        )
+
+        let stack = makeStack(fixture: fixture, enabled: enabled, scene: scene) { _ in
+            "Check with Marcus on port 9999"
+        }
+        defer { Task { await stack.coordinator.stop() } }
+
+        await stack.store.refreshNow()
+
+        let response = await stack.host.handleCloudPause(
+            GhostBrainRequest(
+                context: "",
+                app: "com.tinyspeck.slackmacgap",
+                fieldSessionIdentifier: sessionID,
+                requestKind: .emptyCursor
+            )
+        )
+
+        #expect(response.outcome == .silence)
+        #expect(response.reason == SuggestionDecisionReason.unsupportedFact.rawValue)
+    }
+
+    @Test("5. Email in Transcripted note is scrubbed before Codex and echoed redaction token is rejected end-to-end")
+    func echoedRedactionTokenRejectedEndToEnd() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-27-contacts.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: meeting
+            ---
+            For billing contact questions reach out to alice@example.com right away.
+            """
+        )
+
+        let enabled = AtomicBoolBox(true)
+        let prompts = PromptRecorder()
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(
+                    speaker: .other,
+                    text: "Who should I email for billing contact questions?"
+                ),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Mail"
+        )
+
+        let stack = makeStack(fixture: fixture, enabled: enabled, scene: scene) { prompt in
+            prompts.append(prompt)
+            return "You can reach her at ⟨redacted:email⟩ today."
+        }
+        defer { Task { await stack.coordinator.stop() } }
+
+        await stack.store.refreshNow()
+
+        let response = await stack.host.handleCloudPause(
+            GhostBrainRequest(
+                context: "",
+                app: "com.apple.mail",
+                fieldSessionIdentifier: sessionID,
+                requestKind: .emptyCursor
+            )
+        )
+
+        #expect(response.outcome == .silence)
+        let sentPrompt = try #require(prompts.all.first)
+        #expect(!sentPrompt.contains("alice@example.com"))
+        #expect(sentPrompt.contains("\u{27E8}redacted:email\u{27E9}"))
+    }
+
+    @Test("6. Toggle ON -> OFF terminates mock Codex session, clears memory cache, and blocks subsequent calls")
+    func toggleOnToOffTeardownAndZeroSubsequentWork() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-27-infra.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: meeting
+            ---
+            Dana confirmed the staging proxy deployment runs on port 8443.
+            """
+        )
+
+        let enabled = AtomicBoolBox(true)
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(
+                    speaker: .other,
+                    text: "Which port should we use for the staging proxy deployment?"
+                ),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack"
+        )
+
+        let stack = makeStack(fixture: fixture, enabled: enabled, scene: scene) { _ in
+            "I'll confirm port 8443 with Dana."
+        }
+
+        await stack.coordinator.handleEnabledChanged(true)
+        await stack.store.refreshNow()
+
+        let first = await stack.host.handleCloudPause(
+            GhostBrainRequest(
+                context: "",
+                app: "com.tinyspeck.slackmacgap",
+                fieldSessionIdentifier: sessionID,
+                requestKind: .emptyCursor
+            )
+        )
+        #expect(first.outcome == .suggestion)
+        #expect(await stack.store.indexedChunkCount > 0)
+        let session = try #require(stack.transport.sessions.first)
+        #expect(session.isRunning)
+
+        // Toggle OFF
+        enabled.current = false
+        await stack.coordinator.handleEnabledChanged(false)
+
+        #expect(session.terminateCount >= 1)
+        #expect(!session.isRunning)
+        #expect(await stack.store.indexedChunkCount == 0)
+        #expect(await !stack.store.isEnabled)
+
+        let singleCallsAfterOff = await stack.embedder.singleCallCount
+        let batchCallsAfterOff = await stack.embedder.batchCallCount
+        let launchesAfterOff = stack.transport.launchCount
+
+        let afterOffHost = await stack.host.handleCloudPause(
+            GhostBrainRequest(
+                context: "",
+                app: "com.tinyspeck.slackmacgap",
+                fieldSessionIdentifier: sessionID,
+                requestKind: .emptyCursor
+            )
+        )
+        let afterOffDirect = await stack.coordinator.complete(
+            CloudPauseRequest(
+                kind: .emptyCursor,
+                scrubbedContext: "",
+                register: .chat,
+                scrubbedScene: scene,
+                appBundleIdentifier: "com.tinyspeck.slackmacgap"
+            )
+        )
+
+        #expect(afterOffHost.outcome == .silence)
+        #expect(afterOffDirect == nil)
+        #expect(await stack.embedder.singleCallCount == singleCallsAfterOff)
+        #expect(await stack.embedder.batchCallCount == batchCallsAfterOff)
+        #expect(stack.transport.launchCount == launchesAfterOff)
+    }
+
+    @Test("7. deleteAllMemoryIndex wipes index.bin on disk and tears down Codex session")
+    func deleteAllMemoryIndexWipesIndexBinOnDisk() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-27-infra.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: meeting
+            ---
+            Dana confirmed the staging proxy deployment runs on port 8443.
+            """
+        )
+
+        let enabled = AtomicBoolBox(true)
+        let stack = makeStack(fixture: fixture, enabled: enabled, scene: nil) { _ in
+            "port 8443"
+        }
+
+        await stack.coordinator.startIfEnabled()
+        await stack.store.refreshNow()
+
+        let indexPath = await stack.store.indexFileURL.path
+        #expect(FileManager.default.fileExists(atPath: indexPath))
+        let session = try #require(stack.transport.sessions.first)
+        #expect(session.isRunning)
+
+        await stack.coordinator.deleteAllMemoryIndex()
+
+        #expect(!FileManager.default.fileExists(atPath: indexPath))
+        #expect(await stack.store.indexedChunkCount == 0)
+        #expect(session.terminateCount >= 1)
+    }
+
+    @MainActor
+    @Test("8. Settings ViewModel wires onCloudPauseThinkerEnabledChanged and deleteLearningData memory-index wipe")
+    func settingsViewModelToggleAndDeleteLearningDataWiring() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "writing",
+            name: "2026-11-27-note.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: writing
+            ---
+            Ship the staging release after Thursday verification passes.
+            """
+        )
+
+        let kbSuite = "tilde.tests.hybrid-vm-kb.\(UUID().uuidString)"
+        let appSuite = "tilde.tests.hybrid-vm-app.\(UUID().uuidString)"
+        let kbDefaults = UserDefaults(suiteName: kbSuite)!
+        let appDefaults = UserDefaults(suiteName: appSuite)!
+        kbDefaults.removePersistentDomain(forName: kbSuite)
+        appDefaults.removePersistentDomain(forName: appSuite)
+        defer {
+            kbDefaults.removePersistentDomain(forName: kbSuite)
+            appDefaults.removePersistentDomain(forName: appSuite)
+        }
+        let settings = TildeSettings(keyboard: kbDefaults, app: appDefaults)
+
+        let embedder = IntegrationMockEmbedder()
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: embedder
+        )
+        let transport = IntegrationMockCodexTransport { _ in "Thursday verification" }
+        let isEnabledFromDefaults: @Sendable () -> Bool = {
+            UserDefaults(suiteName: appSuite)?.object(forKey: "CloudPauseThinkerEnabled") as? Bool ?? false
+        }
+        let codexClient = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: isEnabledFromDefaults,
+            codexHomeURL: fixture.codexHomeURL,
+            codexCwdURL: fixture.codexCwdURL,
+            authSourceURL: fixture.authSourceURL,
+            diagnostics: .disabled
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: isEnabledFromDefaults,
+            memoryStore: store,
+            codexClient: codexClient
+        )
+
+        let historyStore = StubPersonalHistoryStore()
+        var observedToggleEvents: [Bool] = []
+        let deletedIndex = AtomicBoolBox(false)
+
+        let model = TildeSettingsViewModel(
+            appDelegate: nil,
+            personalHistory: PersonalHistoryController(
+                store: historyStore,
+                settings: settings
+            ),
+            settings: settings,
+            onCloudPauseThinkerEnabledChanged: { enabled in
+                observedToggleEvents.append(enabled)
+                Task { await coordinator.handleEnabledChanged(enabled) }
+            },
+            onDeleteCloudPauseMemoryIndex: {
+                await coordinator.deleteAllMemoryIndex()
+                deletedIndex.current = true
+            }
+        )
+
+        #expect(!model.cloudPauseThinkerEnabled)
+        model.setCloudPauseThinkerEnabled(true)
+        #expect(observedToggleEvents == [true])
+        #expect(settings.cloudPauseThinkerEnabled)
+
+        await store.refreshNow()
+        let indexPath = await store.indexFileURL.path
+        #expect(FileManager.default.fileExists(atPath: indexPath))
+
+        model.deleteLearningData()
+        for _ in 0..<100 where model.isDeletingLearningData || !deletedIndex.current {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(deletedIndex.current)
+        #expect(await historyStore.deleteAllCalls == 1)
+        #expect(!FileManager.default.fileExists(atPath: indexPath))
+
+        model.setCloudPauseThinkerEnabled(false)
+        #expect(observedToggleEvents == [true, false])
+        #expect(!settings.cloudPauseThinkerEnabled)
+        await coordinator.stop()
+    }
+}
