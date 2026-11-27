@@ -111,6 +111,71 @@ struct TildeSettingsViewModelTests {
         #expect(TildeAcceptKeys.wholeSuggestionKeyDescription.contains("above Tab"))
         #expect(TildeAcceptKeys.readySummary.contains(TildeAcceptKeys.summary))
     }
+
+    @Test("Cloud Pause Thinker starts off, persists, notifies hooks, and uses honest copy")
+    func cloudPauseThinkerToggleLifecycle() {
+        let keyboardName = "tilde.tests.settings-vm-kb.\(UUID().uuidString)"
+        let appName = "tilde.tests.settings-vm-app.\(UUID().uuidString)"
+        let keyboard = UserDefaults(suiteName: keyboardName)!
+        let app = UserDefaults(suiteName: appName)!
+        keyboard.removePersistentDomain(forName: keyboardName)
+        app.removePersistentDomain(forName: appName)
+        let settings = TildeSettings(keyboard: keyboard, app: app)
+
+        var observedCallbacks: [Bool] = []
+        var observedNotifications: [Bool] = []
+        let observer = NotificationCenter.default.addObserver(
+            forName: .tildeCloudPauseThinkerEnabledDidChange,
+            object: nil,
+            queue: nil
+        ) { notification in
+            if let enabled = notification.userInfo?["enabled"] as? Bool {
+                observedNotifications.append(enabled)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let model = TildeSettingsViewModel(
+            appDelegate: nil,
+            personalHistory: PersonalHistoryController(
+                store: EmptyPersonalHistoryStore(),
+                settings: settings
+            ),
+            settings: settings,
+            onCloudPauseThinkerEnabledChanged: { observedCallbacks.append($0) }
+        )
+
+        #expect(!model.cloudPauseThinkerEnabled)
+        #expect(model.privacySummaryText.contains("stay on this Mac"))
+        #expect(model.cloudPauseThinkerExplanation.contains("100% local"))
+        #expect(model.cloudPauseThinkerExplanation.contains("gpt-6.2-sol"))
+        #expect(model.cloudPauseThinkerExplanation.contains("Transcripted"))
+        #expect(model.cloudPauseThinkerExplanation.contains("500 ms"))
+        #expect(model.cloudPauseThinkerExplanation.contains("Secure Input"))
+
+        model.setCloudPauseThinkerEnabled(true)
+        #expect(model.cloudPauseThinkerEnabled)
+        #expect(settings.cloudPauseThinkerEnabled)
+        #expect(model.privacySummaryText.contains("Cloud Pause Thinker"))
+        #expect(observedCallbacks == [true])
+        #expect(observedNotifications == [true])
+
+        let reopened = TildeSettingsViewModel(
+            appDelegate: nil,
+            personalHistory: PersonalHistoryController(
+                store: EmptyPersonalHistoryStore(),
+                settings: settings
+            ),
+            settings: settings
+        )
+        #expect(reopened.cloudPauseThinkerEnabled)
+
+        model.setCloudPauseThinkerEnabled(false)
+        #expect(!model.cloudPauseThinkerEnabled)
+        #expect(!settings.cloudPauseThinkerEnabled)
+        #expect(observedCallbacks == [true, false])
+        #expect(observedNotifications == [true, false])
+    }
 }
 
 /// The smallest store that satisfies the protocol: the view model only ever

@@ -162,6 +162,8 @@ private struct TildeSettingsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+
+                CloudPauseThinkerToggleRow(model: model)
             }
 
             Section {

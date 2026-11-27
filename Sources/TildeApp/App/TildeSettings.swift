@@ -12,6 +12,7 @@ struct TildeSettings {
         case screenRecordingRequested = "ScreenRecordingRequested"
         case accessibilityRequested = "AccessibilityRequested"
         case localOCREvaluation = "LocalOCREvaluationEnabled"
+        case cloudPauseThinkerEnabled = "CloudPauseThinkerEnabled"
     }
 
     static let currentSetupVersion = 2
@@ -70,6 +71,15 @@ struct TildeSettings {
     var localOCREvaluationEnabled: Bool {
         get { app.bool(forKey: AppKey.localOCREvaluation.rawValue) }
         nonmutating set { app.set(newValue, forKey: AppKey.localOCREvaluation.rawValue) }
+    }
+
+    /// Opt-in Cloud Pause Thinker (`codex app-server` using the user's local
+    /// Codex / OpenAI subscription + local Transcripted embeddings on empty
+    /// actionable replies and 500 ms silent pauses). Strictly OFF by default so
+    /// fresh installs remain 100% local with zero external network egress.
+    var cloudPauseThinkerEnabled: Bool {
+        get { app.object(forKey: AppKey.cloudPauseThinkerEnabled.rawValue) as? Bool ?? false }
+        nonmutating set { app.set(newValue, forKey: AppKey.cloudPauseThinkerEnabled.rawValue) }
     }
 
     var suggestionsEnabled: Bool {

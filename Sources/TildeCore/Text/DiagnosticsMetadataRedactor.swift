@@ -65,6 +65,9 @@ public enum DiagnosticsMetadataRedactor {
         // `personal-model-unreadable`'s reason (`PersonalHistoryStore`): why a
         // persisted trained model was discarded and rebuilt. Never its contents.
         "permissions", "size", "header", "authentication", "schema", "read",
+        // `cloud-pause-timing`'s outcome vocabulary (`CodexCloudPauseClient`):
+        // fixed status tokens only, never prompt or completion text.
+        "completed", "empty", "cancelled", "superseded", "cli-missing", "unavailable", "off",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {
@@ -101,7 +104,9 @@ public enum DiagnosticsMetadataRedactor {
         case "willRestart", "firstInstall", "lora",
              // `llama-completion-timing`: whether the stream was cut once the
              // display cap had settled the visible text. A bare flag, no text.
-             "stoppedAtCap":
+             "stoppedAtCap",
+             // `cloud-pause-timing`: whether the warm Codex thread rotated.
+             "rotatedThread":
             safe = value == "true" || value == "false"
         case "reason", "status", "mode", "source", "kind", "outcome", "ocrScope":
             safe = enumValues.contains(value)

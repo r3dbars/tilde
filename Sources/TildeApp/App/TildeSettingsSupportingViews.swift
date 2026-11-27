@@ -1,5 +1,39 @@
 import SwiftUI
 
+struct CloudPauseThinkerToggleRow: View {
+    @ObservedObject var model: TildeSettingsViewModel
+    @State private var confirmEnableCloudPause = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("Cloud Pause Thinker (Codex)", isOn: Binding(
+                get: { model.cloudPauseThinkerEnabled },
+                set: { enabled in
+                    if enabled {
+                        confirmEnableCloudPause = true
+                    } else {
+                        model.setCloudPauseThinkerEnabled(false)
+                    }
+                }
+            ))
+
+            Text(model.cloudPauseThinkerExplanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .confirmationDialog(
+            "Turn on Cloud Pause Thinker?",
+            isPresented: $confirmEnableCloudPause
+        ) {
+            Button("Turn On") { model.setCloudPauseThinkerEnabled(true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("When on, Tilde uses your local Codex / OpenAI subscription (gpt-6.2-sol ultrafast) with local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Secrets are scrubbed locally, and Secure Input and ignored apps are always honored.")
+        }
+    }
+}
+
 struct PrivacyAndDataView: View {
     @ObservedObject var model: TildeSettingsViewModel
     @Environment(\.dismiss) private var dismiss
@@ -9,7 +43,8 @@ struct PrivacyAndDataView: View {
     var body: some View {
         Form {
             Section("Privacy & Data") {
-                Text("Your screen, writing, and learning stay on this Mac.")
+                Text(model.privacySummaryText)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 // The Screen Memory covenant's mandatory master toggle. It
                 // is bound exactly like the suggestions and personalization
@@ -26,6 +61,11 @@ struct PrivacyAndDataView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+
+                LabeledContent(
+                    "Cloud Pause Thinker",
+                    value: model.cloudPauseThinkerEnabled ? "On (Codex)" : "Off (100% local)"
+                )
 
                 LabeledContent("Exact Screen Text", value: model.exactScreenTextGranted ? "On" : "Off")
                 if !model.exactScreenTextGranted {

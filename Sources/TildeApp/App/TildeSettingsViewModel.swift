@@ -63,6 +63,12 @@ struct TildeModelDownloadProgress: Equatable {
     }
 }
 
+extension Notification.Name {
+    static let tildeCloudPauseThinkerEnabledDidChange = Notification.Name(
+        "bar.r3d.tilde.cloudPauseThinkerEnabledDidChange"
+    )
+}
+
 @MainActor
 final class TildeSettingsViewModel: ObservableObject {
     @Published private(set) var statusText = "Model is Loading"
@@ -72,6 +78,7 @@ final class TildeSettingsViewModel: ObservableObject {
     @Published private(set) var screenMemoryEnabled = true
     @Published private(set) var screenRecordingGranted = false
     @Published private(set) var personalizationEnabled = false
+    @Published private(set) var cloudPauseThinkerEnabled = false
     @Published private(set) var selectedProductionModel: TildeModelChoice?
     @Published private(set) var selectedPreviewModel: PreviewModelChoice?
     @Published private(set) var hasLocalOCREvaluationSamples = false
@@ -86,6 +93,7 @@ final class TildeSettingsViewModel: ObservableObject {
     private weak var appDelegate: AppDelegate?
     private let personalHistory: PersonalHistoryController
     private let settings: TildeSettings
+    private let onCloudPauseThinkerEnabledChanged: ((Bool) -> Void)?
     private var localOCREvaluationSummaryGeneration: UInt64 = 0
 
     /// `appDelegate` is optional and `settings` is injectable so this model
@@ -95,11 +103,13 @@ final class TildeSettingsViewModel: ObservableObject {
     init(
         appDelegate: AppDelegate?,
         personalHistory: PersonalHistoryController,
-        settings: TildeSettings = TildeSettings()
+        settings: TildeSettings = TildeSettings(),
+        onCloudPauseThinkerEnabledChanged: ((Bool) -> Void)? = nil
     ) {
         self.appDelegate = appDelegate
         self.personalHistory = personalHistory
         self.settings = settings
+        self.onCloudPauseThinkerEnabledChanged = onCloudPauseThinkerEnabledChanged
         refresh()
     }
 
@@ -163,6 +173,7 @@ final class TildeSettingsViewModel: ObservableObject {
         screenRecordingGranted = ScreenRecordingPermission.isGranted()
         exactScreenTextGranted = AccessibilityPermission.isGranted()
         personalizationEnabled = personalHistory.isEnabled
+        cloudPauseThinkerEnabled = settings.cloudPauseThinkerEnabled
         selectedProductionModel = appDelegate?.selectedProductionModel()
         selectedPreviewModel = appDelegate?.selectedPreviewModel()
         Task { [weak self] in
@@ -318,6 +329,27 @@ final class TildeSettingsViewModel: ObservableObject {
         if !enabled {
             appDelegate?.clearPersonalRuntimeCaches()
         }
+    }
+
+    func setCloudPauseThinkerEnabled(_ enabled: Bool) {
+        settings.cloudPauseThinkerEnabled = enabled
+        cloudPauseThinkerEnabled = enabled
+        onCloudPauseThinkerEnabledChanged?(enabled)
+        NotificationCenter.default.post(
+            name: .tildeCloudPauseThinkerEnabledDidChange,
+            object: self,
+            userInfo: ["enabled": enabled]
+        )
+    }
+
+    var cloudPauseThinkerExplanation: String {
+        "Off by default (100% local). When on, uses your local Codex / OpenAI subscription (gpt-6.2-sol ultrafast) + local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Scrubs secrets locally and always honors Secure Input and ignored apps."
+    }
+
+    var privacySummaryText: String {
+        cloudPauseThinkerEnabled
+            ? "Fast typing stays 100% on this Mac. Optional Cloud Pause Thinker is on: redacted context is sent through your local Codex subscription only on empty actionable replies and 500 ms silent pauses."
+            : "Your screen, writing, and learning stay on this Mac."
     }
 
     func revealLocalOCREvaluationData() {

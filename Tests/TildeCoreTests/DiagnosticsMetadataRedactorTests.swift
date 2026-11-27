@@ -137,6 +137,19 @@ struct DiagnosticsMetadataRedactorTests {
         #expect(field("outcome", "maybe") == "outcome=String(5 chars)")
     }
 
+    @Test("Cloud pause timing fields survive as fixed vocabulary, booleans, and milliseconds")
+    func keepsCloudPauseTimingFields() {
+        #expect(field("firstTokenMilliseconds", "1180") == "firstTokenMilliseconds=1180")
+        #expect(field("firstTokenMilliseconds", "none") == "firstTokenMilliseconds=none")
+        #expect(field("totalMilliseconds", "1420") == "totalMilliseconds=1420")
+        #expect(field("rotatedThread", "true") == "rotatedThread=true")
+        #expect(field("rotatedThread", "false") == "rotatedThread=false")
+        #expect(field("rotatedThread", "secret") == "rotatedThread=String(6 chars)")
+        for outcome in ["completed", "empty", "timeout", "cancelled", "superseded", "cli-missing", "unavailable", "off"] {
+            #expect(field("outcome", outcome) == "outcome=\(outcome)")
+        }
+    }
+
     @Test("Unknown and text-like fields expose shape only")
     func redactsUnknownFields() {
         #expect(field("selectedText", "private draft") == "metadata=String(13 chars)")

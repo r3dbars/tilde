@@ -200,9 +200,10 @@ public enum SuggestionQuietGate {
             hasReplyCue: Double = 0.0,
             // Chat replies have much narrower branching (higher baseline p1)
             // and higher interruption risk than open-ended prose, so `.chat`
-            // is strictly more conservative than `.prose` (also making wrong
-            // `.replying` scenes strictly harder to leak).
-            chatRegister: Double = -1.85,
+            // remains strictly more conservative than `.prose` and `.email`,
+            // while calibrated so confident real chat replies are not silenced
+            // (`-1.85` silenced 30/30 live chat opportunities).
+            chatRegister: Double = -0.65,
             emailRegister: Double = -0.30,
             midWordBoundary: Double = 0.20,
             punctuationBoundary: Double = -0.10,

@@ -82,6 +82,29 @@ struct TildeSettingsTests {
         #expect(keyboard.object(forKey: "LocalOCREvaluationEnabled") == nil)
     }
 
+    @Test("Cloud Pause Thinker strictly defaults off and persists in the app domain")
+    func cloudPauseThinkerPreference() {
+        let keyboardName = "tilde.tests.keyboard.\(UUID().uuidString)"
+        let appName = "tilde.tests.app.\(UUID().uuidString)"
+        let keyboard = UserDefaults(suiteName: keyboardName)!
+        let app = UserDefaults(suiteName: appName)!
+        keyboard.removePersistentDomain(forName: keyboardName)
+        app.removePersistentDomain(forName: appName)
+        let settings = TildeSettings(keyboard: keyboard, app: app)
+
+        #expect(!settings.cloudPauseThinkerEnabled)
+        #expect(app.object(forKey: "CloudPauseThinkerEnabled") == nil)
+
+        settings.cloudPauseThinkerEnabled = true
+        #expect(settings.cloudPauseThinkerEnabled)
+        #expect(app.object(forKey: "CloudPauseThinkerEnabled") as? Bool == true)
+        #expect(keyboard.object(forKey: "CloudPauseThinkerEnabled") == nil)
+
+        settings.cloudPauseThinkerEnabled = false
+        #expect(!settings.cloudPauseThinkerEnabled)
+        #expect(app.object(forKey: "CloudPauseThinkerEnabled") as? Bool == false)
+    }
+
     @Test("Incremental OCR's toggle lands in the keyboard domain, off by default, explicitly settable either way")
     func incrementalOCRToggle() {
         let (settings, keyboard) = makeSettings()

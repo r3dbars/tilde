@@ -401,4 +401,60 @@ struct SuggestionQuietGateTests {
         #expect(decodedWeights.personalPhraseAgreement == SuggestionQuietGate.Weights.default.personalPhraseAgreement)
         #expect(decodedWeights.personalPhraseLogSupport == SuggestionQuietGate.Weights.default.personalPhraseLogSupport)
     }
+
+    @Test("Chat register penalty stays conservative without silencing confident chat replies")
+    func chatRegisterCalibration() {
+        let weights = SuggestionQuietGate.Weights.default
+        #expect(abs(weights.chatRegister - (-0.65)) < 1e-12)
+        #expect(weights.chatRegister < weights.emailRegister)
+        #expect(weights.emailRegister < 0.0)
+        #expect(weights.sceneGrounded == 0.0)
+        #expect(weights.hasReplyCue == 0.0)
+
+        let confidentChat = SuggestionQuietGate.Features(
+            firstWordProbability: 0.45,
+            firstWordMargin: 0.30,
+            firstWordEntropy: 0.80,
+            firstWordRunnerUpRatio: 0.33,
+            secondWordProbability: 0.75,
+            meanWordProbability: 0.60,
+            minimumWordProbability: 0.45,
+            meanWordMargin: 0.40,
+            meanWordEntropy: 0.65,
+            wordCount: 2,
+            characterCount: 12,
+            sceneGrounded: false,
+            hasReplyCue: false,
+            register: .chat,
+            cursorBoundary: .wordBoundary
+        )
+        let confidentDecision = SuggestionQuietGate.evaluate(
+            features: confidentChat,
+            configuration: .production
+        )
+        #expect(confidentDecision.allow)
+
+        let noisyChat = SuggestionQuietGate.Features(
+            firstWordProbability: 0.22,
+            firstWordMargin: 0.06,
+            firstWordEntropy: 1.55,
+            firstWordRunnerUpRatio: 0.72,
+            secondWordProbability: 0.28,
+            meanWordProbability: 0.25,
+            minimumWordProbability: 0.22,
+            meanWordMargin: 0.08,
+            meanWordEntropy: 1.50,
+            wordCount: 2,
+            characterCount: 12,
+            sceneGrounded: true,
+            hasReplyCue: true,
+            register: .chat,
+            cursorBoundary: .wordBoundary
+        )
+        let noisyDecision = SuggestionQuietGate.evaluate(
+            features: noisyChat,
+            configuration: .production
+        )
+        #expect(!noisyDecision.allow)
+    }
 }
