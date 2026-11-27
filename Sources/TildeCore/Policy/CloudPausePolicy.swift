@@ -15,8 +15,64 @@ public enum CloudPausePolicy {
     /// Minimum age since focus before revealing an empty-cursor reply starter
     /// while the field is still empty, keeping presentation calm and intentional.
     public static let emptyCursorMinimumRevealAgeNanoseconds: UInt64 = 400_000_000
-    /// Delay after a silent Tier-1 completion before escalating to Tier-2.
-    public static let pauseEscalationDelayNanoseconds: UInt64 = 500_000_000
+    /// Delay after a silent Tier-1 completion before launching a speculative
+    /// Tier-2 pause-escalation prefetch (250 ms). Presentation still waits
+    /// until `pauseEscalationMinimumRevealAgeNanoseconds` (500 ms) has elapsed.
+    public static let pauseEscalationPrefetchDelayNanoseconds: UInt64 = 250_000_000
+    /// Minimum pause duration since Tier-1 silence before revealing a Tier-2
+    /// pause-escalation suggestion (500 ms).
+    public static let pauseEscalationMinimumRevealAgeNanoseconds: UInt64 = 500_000_000
+    /// Backward-compatible alias for the 500 ms pause-escalation reveal floor.
+    public static let pauseEscalationDelayNanoseconds: UInt64 = pauseEscalationMinimumRevealAgeNanoseconds
+
+    /// Evaluates scene-level suppression for Tier-2 `.emptyCursor` starters.
+    ///
+    /// Unlike Tier-1's inline gate (which suppresses declarative incoming
+    /// messages until the writer types a reply cue), `.emptyCursor` intentionally
+    /// allows unanswered declarative `.other` turns (e.g. "Just pushed the build",
+    /// "Running 5 mins late") while still strictly rejecting prompt injections,
+    /// resolved conversations (including standalone closures when an earlier
+    /// self turn scrolled out of view), ambiguous choices/references, multiple
+    /// questions, and missing incoming turns.
+    public static func emptyCursorSuppressionReason(
+        scene: ScreenScene.Scene?,
+        options: SceneSuggestionPolicy.Options = .production
+    ) -> SceneSuggestionPolicy.SuppressionReason? {
+        guard let scene else { return nil }
+        if let reason = SceneSuggestionPolicy.suppressionReason(
+            scene: scene,
+            textBeforeCursor: "",
+            options: options
+        ), reason != .nonActionableScene {
+            return reason
+        }
+        guard scene.mode == .replying,
+              let newestTurn = scene.conversationTurns.last(where: {
+                  !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              }),
+              newestTurn.speaker == .other else {
+            return nil
+        }
+        if isShortConversationClosure(newestTurn.text) {
+            return .resolvedConversation
+        }
+        return nil
+    }
+
+    private static let emptyCursorClosurePrefixes = [
+        "great thank you", "great thanks", "thank you", "thanks",
+        "perfect", "got it", "sounds good", "okay great", "ok great",
+        "see you then", "see you soon", "talk soon", "all set",
+        "no problem", "no worries",
+    ]
+
+    private static func isShortConversationClosure(_ text: String) -> Bool {
+        guard !text.contains("?") else { return false }
+        let words = text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        guard !words.isEmpty, words.count <= 6 else { return false }
+        let phrase = words.joined(separator: " ")
+        return emptyCursorClosurePrefixes.contains { phrase == $0 || phrase.hasPrefix($0 + " ") }
+    }
 
     /// True iff `scene` is a `.replying` scene whose newest non-empty turn is
     /// from `.other` (i.e. an unanswered incoming message, not a thread where

@@ -474,6 +474,27 @@ struct HybridCloudPauseIntegrationTests {
         #expect(!sentPrompt.contains("/Users/alice/private/deploy.env"))
         #expect(!sentPrompt.contains("UNIQUE_PERSONAL_HISTORY_SENTINEL_NEVER_CLOUD"))
         #expect(!sentPrompt.contains("VoiceExamples (style only"))
+
+        // Privacy-safe SHA-256 scope keys isolate (app, window) without leaking raw window titles.
+        let keyA = CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: ScreenScene.Scene(mode: .replying, conversationTurns: [], referenceSnippets: [], windowTitle: "DM - Secret Project")
+        )
+        let keyB = CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: ScreenScene.Scene(mode: .replying, conversationTurns: [], referenceSnippets: [], windowTitle: "#general")
+        )
+        let keyOtherApp = CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.apple.MobileSMS",
+            scene: ScreenScene.Scene(mode: .replying, conversationTurns: [], referenceSnippets: [], windowTitle: "DM - Secret Project")
+        )
+        let unwrappedKeyA = try #require(keyA)
+        #expect(unwrappedKeyA.count == 64)
+        #expect(!unwrappedKeyA.contains("Secret Project"))
+        #expect(!unwrappedKeyA.contains("slackmacgap"))
+        #expect(keyA != keyB)
+        #expect(keyA != keyOtherApp)
+        #expect(CloudPauseCoordinator.makeScopeKey(appBundleIdentifier: nil, scene: scene) == nil)
     }
 
     @Test("3. 500 ms pause escalation grounds Transcripted RAG fact and serves clean continuation")

@@ -59,6 +59,7 @@ struct HybridPauseEscalationTests {
         cloudPauseGate: (@Sendable () -> Bool)? = { true },
         cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse?)? = nil,
         secureEventInputChecker: (@Sendable () -> Bool)? = { false },
+        diagnostics: DiagnosticsLog = .disabled,
         productProfile: TildeProductProfile = .production
     ) -> GhostBrainServerHost {
         let runtime = LlamaServerProcessHost(port: 19_913, assetResolver: { nil })
@@ -74,6 +75,7 @@ struct HybridPauseEscalationTests {
             cloudPauseGate: cloudPauseGate,
             excludedAppsProvider: { excludedApps },
             secureEventInputChecker: secureEventInputChecker,
+            diagnostics: diagnostics,
             productProfile: productProfile
         )
     }
@@ -334,15 +336,19 @@ struct HybridPauseEscalationTests {
                 replyingScene(otherText: "Thanks!", selfText: "Sent over the file."),
                 .resolvedConversation
             ),
+            // Standalone closure without visible earlier self turn
+            (
+                replyingScene(otherText: "Thanks, see you then!"),
+                .resolvedConversation
+            ),
+            (
+                replyingScene(otherText: "See you then!"),
+                .resolvedConversation
+            ),
             // Ambiguous choice
             (
                 replyingScene(otherText: "Do you prefer Tuesday or Wednesday?"),
                 .ambiguousChoice
-            ),
-            // Non-actionable declarative statement asking nothing
-            (
-                replyingScene(otherText: "Just got back from lunch."),
-                .nonActionableScene
             ),
             // Sensitive scene
             (
@@ -996,5 +1002,177 @@ struct HybridPauseEscalationTests {
             cloudPauseEnabled: true,
             bundleIdentifier: "com.apple.MobileSMS"
         ) == "Yeah Thursday works")
+    }
+
+    @Test("Empty-cursor allows unanswered declarative incoming messages while still rejecting resolved closures and already-replied threads")
+    func emptyCursorAllowsDeclarativeIncomingAndRejectsResolved() async {
+        let recorder = CallRecorder()
+        let declarativeMessages = [
+            "Running 5 mins late, grabbing coffee first",
+            "Just pushed the build",
+        ]
+
+        for message in declarativeMessages {
+            let host = makeHost(
+                scene: replyingScene(otherText: message),
+                cloudPauseGate: { true },
+                cloudPauseProvider: { request in
+                    recorder.record(request)
+                    return CloudPauseProviderResponse(text: "No worries, see you soon!")
+                }
+            )
+            let response = await host.handleCloudPause(
+                GhostBrainRequest(
+                    context: "",
+                    app: "com.apple.MobileSMS",
+                    fieldSessionIdentifier: validSessionID,
+                    requestKind: .emptyCursor
+                )
+            )
+            #expect(response.outcome == .suggestion)
+            #expect(response.suggestion == "No worries, see you soon!")
+            #expect(response.source == TextFreeCandidateSource.cloudPause.rawValue)
+        }
+        #expect(recorder.requests.count == declarativeMessages.count)
+
+        // Resolved conversations and [other, self] remain strictly rejected with zero cloud calls.
+        let rejectedScenes: [ScreenScene.Scene] = [
+            replyingScene(otherText: "Thanks, see you then!"),
+            replyingScene(otherText: "Thanks, see you then!", selfText: "On my way!"),
+            replyingScene(otherText: "Sounds good", selfText: "Let's meet at 3"),
+            replyingScene(otherText: "Got it"),
+            ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Just pushed the build"),
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Awesome, checking now!"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack"
+            ),
+        ]
+        let rejectedRecorder = CallRecorder()
+        for rejectedScene in rejectedScenes {
+            let host = makeHost(
+                scene: rejectedScene,
+                cloudPauseGate: { true },
+                cloudPauseProvider: { request in
+                    rejectedRecorder.record(request)
+                    return CloudPauseProviderResponse(text: "Should never fire")
+                }
+            )
+            let resp = await host.handleCloudPause(
+                GhostBrainRequest(
+                    context: "",
+                    app: "com.apple.MobileSMS",
+                    fieldSessionIdentifier: validSessionID,
+                    requestKind: .emptyCursor
+                )
+            )
+            #expect(resp.outcome == .silence)
+        }
+        #expect(rejectedRecorder.requests.isEmpty)
+    }
+
+    @Test("Tier-2 skips emit privacy-safe cloud-pause-skipped diagnostics with allowlisted reasons and zero text leakage")
+    func cloudPauseSkippedDiagnosticsArePrivacySafe() async throws {
+        let logDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("tilde-skip-diag-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: logDir) }
+        let logURL = logDir.appendingPathComponent("diagnostics.log")
+        let diagnostics = DiagnosticsLog(logURL: logURL, enabled: true)
+
+        // 1. off
+        let offHost = makeHost(scene: replyingScene(), cloudPauseGate: { false }, cloudPauseProvider: nil, diagnostics: diagnostics)
+        _ = await offHost.handleCloudPause(GhostBrainRequest(context: "", app: "com.apple.MobileSMS", requestKind: .emptyCursor))
+
+        // 2. secure-input
+        let secureHost = makeHost(
+            scene: replyingScene(),
+            cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "ok") },
+            secureEventInputChecker: { true },
+            diagnostics: diagnostics
+        )
+        _ = await secureHost.handleCloudPause(GhostBrainRequest(context: "", app: "com.apple.MobileSMS", requestKind: .emptyCursor))
+
+        // 3. paused
+        let pausedHost = makeHost(
+            scene: replyingScene(),
+            suggestionsGate: { false },
+            cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "ok") },
+            diagnostics: diagnostics
+        )
+        _ = await pausedHost.handleCloudPause(GhostBrainRequest(context: "PRIVATE_CONTEXT_CANARY ", app: "com.apple.MobileSMS", requestKind: .pauseEscalation))
+
+        // 4. excluded-app
+        let excludedHost = makeHost(
+            scene: replyingScene(),
+            excludedApps: ["com.example.secret"],
+            cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "ok") },
+            diagnostics: diagnostics
+        )
+        _ = await excludedHost.handleCloudPause(GhostBrainRequest(context: "", app: "com.example.secret", requestKind: .emptyCursor))
+
+        // 5. scene-missing
+        let missingSceneHost = makeHost(
+            scene: nil,
+            cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "ok") },
+            diagnostics: diagnostics
+        )
+        _ = await missingSceneHost.handleCloudPause(GhostBrainRequest(context: "", app: "com.apple.MobileSMS", requestKind: .emptyCursor))
+
+        // 6. scene-sensitive
+        let sensitiveHost = makeHost(
+            scene: replyingScene(otherText: "My dad passed away SECRET_SCENE_CANARY"),
+            cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "ok") },
+            diagnostics: diagnostics
+        )
+        _ = await sensitiveHost.handleCloudPause(GhostBrainRequest(context: "", app: "com.apple.MobileSMS", requestKind: .emptyCursor))
+
+        // 7. provider-empty & redaction-leak & unsupported-fact
+        let emptyProviderHost = makeHost(
+            scene: replyingScene(otherText: "Can we meet Thursday?"),
+            cloudPauseProvider: { _ in nil },
+            diagnostics: diagnostics
+        )
+        _ = await emptyProviderHost.handleCloudPause(GhostBrainRequest(context: "", app: "com.apple.MobileSMS", requestKind: .emptyCursor))
+
+        let leakHost = makeHost(
+            scene: replyingScene(otherText: "Can we meet Thursday?"),
+            cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "SECRET_OUTPUT_CANARY [REDACTED:email]") },
+            diagnostics: diagnostics
+        )
+        _ = await leakHost.handleCloudPause(GhostBrainRequest(context: "", app: "com.apple.MobileSMS", requestKind: .emptyCursor))
+
+        let unsupportedHost = makeHost(
+            scene: replyingScene(otherText: "Can we meet Thursday?"),
+            cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "Meet Marcus at 9pm in Tokyo") },
+            diagnostics: diagnostics
+        )
+        _ = await unsupportedHost.handleCloudPause(GhostBrainRequest(context: "", app: "com.apple.MobileSMS", requestKind: .emptyCursor))
+
+        diagnostics.flush()
+        let logged = try String(contentsOf: logURL, encoding: .utf8)
+
+        #expect(logged.contains("cloud-pause-skipped"))
+        for expected in [
+            "reason=off",
+            "reason=secure-input",
+            "reason=paused",
+            "reason=excluded-app",
+            "reason=scene-missing",
+            "reason=scene-sensitive",
+            "reason=provider-empty",
+            "reason=redaction-leak",
+            "reason=unsupported-fact",
+        ] {
+            #expect(logged.contains(expected), "Missing \(expected) in diagnostics log")
+        }
+        #expect(logged.contains("kind=empty-cursor"))
+        #expect(logged.contains("kind=pause-escalation"))
+        #expect(!logged.contains("PRIVATE_CONTEXT_CANARY"))
+        #expect(!logged.contains("SECRET_SCENE_CANARY"))
+        #expect(!logged.contains("SECRET_OUTPUT_CANARY"))
     }
 }

@@ -30,15 +30,23 @@ struct CloudPauseResult: Equatable, Sendable {
 }
 
 protocol CloudPauseCompletionServing: Sendable {
-    func complete(prompt: String, timeoutNanoseconds: UInt64) async -> CloudPauseResult
+    func complete(prompt: String, timeoutNanoseconds: UInt64, scopeKey: String?) async -> CloudPauseResult
     func prewarm() async
     func stop() async
     func availabilityStatus() async -> CloudPauseClientStatus
 }
 
 extension CloudPauseCompletionServing {
-    func complete(prompt: String) async -> CloudPauseResult {
-        await complete(prompt: prompt, timeoutNanoseconds: CodexCloudPauseClient.defaultTimeoutNanoseconds)
+    func complete(prompt: String, timeoutNanoseconds: UInt64) async -> CloudPauseResult {
+        await complete(prompt: prompt, timeoutNanoseconds: timeoutNanoseconds, scopeKey: nil)
+    }
+
+    func complete(prompt: String, scopeKey: String? = nil) async -> CloudPauseResult {
+        await complete(
+            prompt: prompt,
+            timeoutNanoseconds: CodexCloudPauseClient.defaultTimeoutNanoseconds,
+            scopeKey: scopeKey
+        )
     }
 }
 
@@ -380,12 +388,15 @@ private final class ProcessCodexSession: CodexProcessSession, @unchecked Sendabl
 ///   (never reading or logging auth contents).
 /// - Rejects every JSON-RPC server request (`id` + `method`) immediately with
 ///   `-32601` so approvals, elicitations, and tool callbacks can never run.
-/// - Starts a fresh ephemeral `thread/start` for every completion turn on the
-///   warm `codex app-server` process to prevent cross-app bleed and turn steering,
-///   sends best-effort `thread/unsubscribe` after every turn (and after late
-///   aborted `thread/start` responses or turns aborted before `turn/start`), and
-///   recycles the child process after `maxThreadsPerSession` threads as a memory
-///   backstop.
+/// - Maintains one same-scope warm thread (`activeWarmThread`, capped at
+///   `warmThreadMaxTurns` = 8 turns and `warmThreadIdleTimeoutNanoseconds` = 300 s)
+///   plus one clean, zero-user-data pre-primed standby thread
+///   (`standbyPrimedThreadId`, primed with static `"Reply only with OK."`).
+///   Any scope change, `scopeKey == nil`, turn/idle expiry, or abort immediately
+///   unsubscribes the old thread and promotes the clean standby thread (or
+///   starts a fresh ephemeral thread) to prevent cross-app bleed and turn
+///   steering. Recycles the child process after `maxThreadsPerSession` threads
+///   as a memory backstop.
 /// - Single-flight: at most one cloud turn in flight; superseding, timeout, or
 ///   task cancellation sends best-effort `turn/interrupt` followed by
 ///   `thread/unsubscribe` (even if `turn/start` responds late after abort) and
@@ -405,6 +416,11 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     static let defaultMaxCrashBackoffNanoseconds: UInt64 = 60_000_000_000
     static let defaultMaxThreadsPerSession = 256
     static let defaultMaxConsecutiveThreadStartTimeouts = 3
+    static let defaultWarmThreadMaxTurns = 8
+    static let defaultWarmThreadIdleTimeoutNanoseconds: UInt64 = 300_000_000_000
+    static let defaultStandbyPrimeTimeoutNanoseconds: UInt64 = 10_000_000_000
+    /// Static zero-user-data prompt used to pre-prime a clean standby thread.
+    static let standbyPrimePrompt = "Reply only with OK."
 
     static let defaultBaseInstructions =
         "You are an inline text autocomplete engine. Output ONLY the exact raw continuation text with no commentary, markdown, or tool calls. Never execute commands, read files, browse, or call tools."
@@ -525,6 +541,14 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private struct PendingThreadStart {
         let generation: UInt64
         let requestId: Int64
+        let isStandbyPrime: Bool
+    }
+
+    private struct ActiveWarmThread {
+        let threadId: String
+        let scopeKey: String
+        var turnsUsed: Int
+        var lastUsedNanos: UInt64
     }
 
     private enum TurnAbortReason {
@@ -572,6 +596,10 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private let baseCrashBackoffNanoseconds: UInt64
     private let maxCrashBackoffNanoseconds: UInt64
     private let maxThreadsPerSession: Int
+    private let warmThreadMaxTurns: Int
+    private let warmThreadIdleTimeoutNanoseconds: UInt64
+    private let enableStandbyPriming: Bool
+    private let standbyPrimeTimeoutNanoseconds: UInt64
     private let nowNanoseconds: @Sendable () -> UInt64
     private let diagnostics: DiagnosticsLog
 
@@ -584,6 +612,12 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private var initialized = false
     private var threadsStartedOnSession = 0
     private var consecutiveThreadStartTimeouts = 0
+
+    private var activeWarmThread: ActiveWarmThread?
+    private var standbyPrimedThreadId: String?
+    private var standbyPrimeTask: Task<Void, Never>?
+    private var standbyPrimeID: UInt64 = 0
+    private var activeUserCompletions = 0
 
     private var nextRequestId: Int64 = 1
     private var nextGeneration: UInt64 = 1
@@ -615,6 +649,10 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         baseCrashBackoffNanoseconds: UInt64 = CodexCloudPauseClient.defaultBaseCrashBackoffNanoseconds,
         maxCrashBackoffNanoseconds: UInt64 = CodexCloudPauseClient.defaultMaxCrashBackoffNanoseconds,
         maxThreadsPerSession: Int = CodexCloudPauseClient.defaultMaxThreadsPerSession,
+        warmThreadMaxTurns: Int = CodexCloudPauseClient.defaultWarmThreadMaxTurns,
+        warmThreadIdleTimeoutNanoseconds: UInt64 = CodexCloudPauseClient.defaultWarmThreadIdleTimeoutNanoseconds,
+        enableStandbyPriming: Bool = true,
+        standbyPrimeTimeoutNanoseconds: UInt64 = CodexCloudPauseClient.defaultStandbyPrimeTimeoutNanoseconds,
         nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
         diagnostics: DiagnosticsLog = .shared
     ) {
@@ -628,6 +666,10 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         self.baseCrashBackoffNanoseconds = max(1_000_000, baseCrashBackoffNanoseconds)
         self.maxCrashBackoffNanoseconds = max(baseCrashBackoffNanoseconds, maxCrashBackoffNanoseconds)
         self.maxThreadsPerSession = max(1, maxThreadsPerSession)
+        self.warmThreadMaxTurns = max(1, warmThreadMaxTurns)
+        self.warmThreadIdleTimeoutNanoseconds = max(1_000_000, warmThreadIdleTimeoutNanoseconds)
+        self.enableStandbyPriming = enableStandbyPriming
+        self.standbyPrimeTimeoutNanoseconds = max(10_000_000, standbyPrimeTimeoutNanoseconds)
         self.nowNanoseconds = nowNanoseconds
         self.diagnostics = diagnostics
     }
@@ -652,7 +694,17 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         guard executablePathProvider() != nil else { return }
         guard authSourceExists() else { return }
         guard nowNanoseconds() >= backoffUntilNanos else { return }
-        _ = await ensureSessionReady(maxWaitNanoseconds: nil)
+        let outcome = await ensureSessionReady(maxWaitNanoseconds: nil)
+        if outcome == .ready {
+            scheduleStandbyPrimeIfNeeded()
+        }
+    }
+
+    /// Awaits any currently scheduled background standby prime task (used by
+    /// unit tests for deterministic synchronization without wall-clock sleeps).
+    func waitForStandbyPrime() async {
+        let task = standbyPrimeTask
+        await task?.value
     }
 
     func stop() async {
@@ -662,11 +714,14 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         bootTask?.cancel()
         bootTask = nil
         isBooting = false
+        cancelStandbyPrime()
+        abortPendingThreadStart(reason: .stopped)
         await abortActiveTurn(reason: .stopped)
+        await unsubscribeWarmAndStandbyThreads()
         await tearDownSession(clearBackoff: true)
     }
 
-    func complete(prompt: String, timeoutNanoseconds: UInt64) async -> CloudPauseResult {
+    func complete(prompt: String, timeoutNanoseconds: UInt64, scopeKey: String?) async -> CloudPauseResult {
         let startedAtNanos = nowNanoseconds()
         guard isEnabledProvider() else {
             await stop()
@@ -715,11 +770,23 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             )
         }
 
+        activeUserCompletions += 1
+        var shouldPrimeStandbyOnExit = false
+        defer {
+            activeUserCompletions = max(0, activeUserCompletions - 1)
+            if shouldPrimeStandbyOnExit {
+                scheduleStandbyPrimeIfNeeded()
+            }
+        }
+
         let generation = nextGeneration
         nextGeneration &+= 1
         latestGeneration = generation
         trimAbortedGenerations()
 
+        // User completions always take immediate priority over any in-flight
+        // background standby prime or earlier user turn.
+        cancelStandbyPrime()
         abortPendingThreadStart(reason: .superseded)
         await abortActiveTurn(reason: .superseded)
 
@@ -827,110 +894,165 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
             }
 
-            let remainingForThread = remainingNanoseconds(until: deadlineNanos)
-            guard remainingForThread > 0 else {
-                return recordAndReturn(
-                    text: nil,
-                    outcome: .timeout,
-                    startedAtNanos: startedAtNanos,
-                    firstTokenAtNanos: nil,
-                    rotatedThread: rotatedThread
-                )
-            }
-
-            // Always start a fresh ephemeral thread per completion turn to prevent
-            // cross-app bleed and eliminate turn-steering hazards.
             let threadId: String
-            do {
-                threadId = try await startFreshThread(
-                    generation: generation,
-                    timeoutNanoseconds: remainingForThread
-                )
-                rotatedThread = true
-            } catch ClientError.timeout {
-                consecutiveThreadStartTimeouts += 1
-                if consecutiveThreadStartTimeouts >= Self.defaultMaxConsecutiveThreadStartTimeouts {
-                    consecutiveThreadStartTimeouts = 0
-                    await tearDownSession(clearBackoff: false)
-                    recordCrashFailure()
+            let priorTurnsOnThread: Int
+            if let reusable = takeReusableWarmThread(for: scopeKey) {
+                threadId = reusable.threadId
+                priorTurnsOnThread = reusable.turnsUsed
+                rotatedThread = false
+            } else {
+                if let oldWarm = activeWarmThread {
+                    activeWarmThread = nil
+                    await sendBestEffortThreadUnsubscribe(threadId: oldWarm.threadId)
+                    if Task.isCancelled || abortedGenerations.contains(generation) {
+                        return recordAndReturn(
+                            text: nil,
+                            outcome: .cancelled,
+                            startedAtNanos: startedAtNanos,
+                            firstTokenAtNanos: nil,
+                            rotatedThread: rotatedThread
+                        )
+                    }
+                    if generation != latestGeneration {
+                        return recordAndReturn(
+                            text: nil,
+                            outcome: .superseded,
+                            startedAtNanos: startedAtNanos,
+                            firstTokenAtNanos: nil,
+                            rotatedThread: rotatedThread
+                        )
+                    }
+                    guard isEnabledProvider() else {
+                        await stop()
+                        return recordAndReturn(
+                            text: nil,
+                            outcome: .off,
+                            startedAtNanos: startedAtNanos,
+                            firstTokenAtNanos: nil,
+                            rotatedThread: rotatedThread
+                        )
+                    }
+                    guard session?.isRunning == true, initialized else {
+                        continue
+                    }
                 }
-                return recordAndReturn(
-                    text: nil,
-                    outcome: .timeout,
-                    startedAtNanos: startedAtNanos,
-                    firstTokenAtNanos: nil,
-                    rotatedThread: rotatedThread
-                )
-            } catch ClientError.cancelled {
-                return recordAndReturn(
-                    text: nil,
-                    outcome: .cancelled,
-                    startedAtNanos: startedAtNanos,
-                    firstTokenAtNanos: nil,
-                    rotatedThread: rotatedThread
-                )
-            } catch ClientError.superseded {
-                return recordAndReturn(
-                    text: nil,
-                    outcome: .superseded,
-                    startedAtNanos: startedAtNanos,
-                    firstTokenAtNanos: nil,
-                    rotatedThread: rotatedThread
-                )
-            } catch ClientError.rpcError, ClientError.invalidResponse {
-                if generation != latestGeneration {
-                    return recordAndReturn(
-                        text: nil,
-                        outcome: .superseded,
-                        startedAtNanos: startedAtNanos,
-                        firstTokenAtNanos: nil,
-                        rotatedThread: rotatedThread
-                    )
+
+                if let promotedStandby = standbyPrimedThreadId {
+                    standbyPrimedThreadId = nil
+                    threadId = promotedStandby
+                    priorTurnsOnThread = 0
+                    rotatedThread = true
+                } else {
+                    if threadsStartedOnSession >= maxThreadsPerSession {
+                        await unsubscribeWarmAndStandbyThreads()
+                        await tearDownSession(clearBackoff: false)
+                        continue
+                    }
+                    let remainingForThread = remainingNanoseconds(until: deadlineNanos)
+                    guard remainingForThread > 0 else {
+                        return recordAndReturn(
+                            text: nil,
+                            outcome: .timeout,
+                            startedAtNanos: startedAtNanos,
+                            firstTokenAtNanos: nil,
+                            rotatedThread: rotatedThread
+                        )
+                    }
+                    do {
+                        threadId = try await startFreshThread(
+                            generation: generation,
+                            timeoutNanoseconds: remainingForThread,
+                            isStandbyPrime: false
+                        )
+                        priorTurnsOnThread = 0
+                        rotatedThread = true
+                    } catch ClientError.timeout {
+                        consecutiveThreadStartTimeouts += 1
+                        if consecutiveThreadStartTimeouts >= Self.defaultMaxConsecutiveThreadStartTimeouts {
+                            consecutiveThreadStartTimeouts = 0
+                            await unsubscribeWarmAndStandbyThreads()
+                            await tearDownSession(clearBackoff: false)
+                            recordCrashFailure()
+                        }
+                        return recordAndReturn(
+                            text: nil,
+                            outcome: .timeout,
+                            startedAtNanos: startedAtNanos,
+                            firstTokenAtNanos: nil,
+                            rotatedThread: rotatedThread
+                        )
+                    } catch ClientError.cancelled {
+                        return recordAndReturn(
+                            text: nil,
+                            outcome: .cancelled,
+                            startedAtNanos: startedAtNanos,
+                            firstTokenAtNanos: nil,
+                            rotatedThread: rotatedThread
+                        )
+                    } catch ClientError.superseded {
+                        return recordAndReturn(
+                            text: nil,
+                            outcome: .superseded,
+                            startedAtNanos: startedAtNanos,
+                            firstTokenAtNanos: nil,
+                            rotatedThread: rotatedThread
+                        )
+                    } catch ClientError.rpcError, ClientError.invalidResponse {
+                        if generation != latestGeneration {
+                            return recordAndReturn(
+                                text: nil,
+                                outcome: .superseded,
+                                startedAtNanos: startedAtNanos,
+                                firstTokenAtNanos: nil,
+                                rotatedThread: rotatedThread
+                            )
+                        }
+                        if !didRetryThreadError, remainingNanoseconds(until: deadlineNanos) > 0 {
+                            didRetryThreadError = true
+                            continue
+                        }
+                        return recordAndReturn(
+                            text: nil,
+                            outcome: .unavailable,
+                            startedAtNanos: startedAtNanos,
+                            firstTokenAtNanos: nil,
+                            rotatedThread: rotatedThread
+                        )
+                    } catch {
+                        if !isEnabledProvider() {
+                            await stop()
+                            return recordAndReturn(
+                                text: nil,
+                                outcome: .off,
+                                startedAtNanos: startedAtNanos,
+                                firstTokenAtNanos: nil,
+                                rotatedThread: rotatedThread
+                            )
+                        }
+                        if generation != latestGeneration {
+                            return recordAndReturn(
+                                text: nil,
+                                outcome: .superseded,
+                                startedAtNanos: startedAtNanos,
+                                firstTokenAtNanos: nil,
+                                rotatedThread: rotatedThread
+                            )
+                        }
+                        await tearDownSession(clearBackoff: false)
+                        if !didRetryCrash, remainingNanoseconds(until: deadlineNanos) > 0 {
+                            didRetryCrash = true
+                            continue
+                        }
+                        recordCrashFailure()
+                        return recordAndReturn(
+                            text: nil,
+                            outcome: .unavailable,
+                            startedAtNanos: startedAtNanos,
+                            firstTokenAtNanos: nil,
+                            rotatedThread: rotatedThread
+                        )
+                    }
                 }
-                if !didRetryThreadError, remainingNanoseconds(until: deadlineNanos) > 0 {
-                    didRetryThreadError = true
-                    continue
-                }
-                return recordAndReturn(
-                    text: nil,
-                    outcome: .unavailable,
-                    startedAtNanos: startedAtNanos,
-                    firstTokenAtNanos: nil,
-                    rotatedThread: rotatedThread
-                )
-            } catch {
-                if !isEnabledProvider() {
-                    await stop()
-                    return recordAndReturn(
-                        text: nil,
-                        outcome: .off,
-                        startedAtNanos: startedAtNanos,
-                        firstTokenAtNanos: nil,
-                        rotatedThread: rotatedThread
-                    )
-                }
-                if generation != latestGeneration {
-                    return recordAndReturn(
-                        text: nil,
-                        outcome: .superseded,
-                        startedAtNanos: startedAtNanos,
-                        firstTokenAtNanos: nil,
-                        rotatedThread: rotatedThread
-                    )
-                }
-                await tearDownSession(clearBackoff: false)
-                if !didRetryCrash, remainingNanoseconds(until: deadlineNanos) > 0 {
-                    didRetryCrash = true
-                    continue
-                }
-                recordCrashFailure()
-                return recordAndReturn(
-                    text: nil,
-                    outcome: .unavailable,
-                    startedAtNanos: startedAtNanos,
-                    firstTokenAtNanos: nil,
-                    rotatedThread: rotatedThread
-                )
             }
 
             if Task.isCancelled || abortedGenerations.contains(generation) {
@@ -972,7 +1094,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                     generation: generation,
                     threadId: threadId,
                     prompt: prompt,
-                    deadlineNanos: deadlineNanos
+                    deadlineNanos: deadlineNanos,
+                    expectedStandbyPrimeID: nil
                 )
             } onCancel: {
                 Task {
@@ -986,7 +1109,34 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 // finishes without crashing.
                 consecutiveCrashFailures = 0
                 backoffUntilNanos = 0
+                if !isEnabledProvider() {
+                    await sendBestEffortThreadUnsubscribe(threadId: threadId)
+                    await stop()
+                    return recordAndReturn(
+                        text: nil,
+                        outcome: .off,
+                        startedAtNanos: startedAtNanos,
+                        firstTokenAtNanos: firstTokenNanos,
+                        rotatedThread: rotatedThread
+                    )
+                }
+                if let scopeKey,
+                   generation == latestGeneration,
+                   session?.isRunning == true,
+                   initialized {
+                    activeWarmThread = ActiveWarmThread(
+                        threadId: threadId,
+                        scopeKey: scopeKey,
+                        turnsUsed: priorTurnsOnThread + 1,
+                        lastUsedNanos: nowNanoseconds()
+                    )
+                } else {
+                    await sendBestEffortThreadUnsubscribe(threadId: threadId)
+                }
                 await recycleSessionIfThreadLimitReached()
+                if session?.isRunning == true, initialized, isEnabledProvider() {
+                    shouldPrimeStandbyOnExit = true
+                }
                 let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     return recordAndReturn(
@@ -1007,6 +1157,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
 
             case .timeout:
                 await recycleSessionIfThreadLimitReached()
+                if session?.isRunning == true, initialized, isEnabledProvider() {
+                    shouldPrimeStandbyOnExit = true
+                }
                 return recordAndReturn(
                     text: nil,
                     outcome: .timeout,
@@ -1017,6 +1170,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
 
             case .cancelled:
                 await recycleSessionIfThreadLimitReached()
+                if session?.isRunning == true, initialized, isEnabledProvider() {
+                    shouldPrimeStandbyOnExit = true
+                }
                 return recordAndReturn(
                     text: nil,
                     outcome: .cancelled,
@@ -1038,6 +1194,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             case .interrupted:
                 await recycleSessionIfThreadLimitReached()
                 let mapped: CloudPauseOutcome = (generation != latestGeneration) ? .superseded : .cancelled
+                if mapped == .cancelled, session?.isRunning == true, initialized, isEnabledProvider() {
+                    shouldPrimeStandbyOnExit = true
+                }
                 return recordAndReturn(
                     text: nil,
                     outcome: mapped,
@@ -1051,6 +1210,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 if !didRetryThreadError, remainingNanoseconds(until: deadlineNanos) > 0 {
                     didRetryThreadError = true
                     continue
+                }
+                if session?.isRunning == true, initialized, isEnabledProvider() {
+                    shouldPrimeStandbyOnExit = true
                 }
                 return recordAndReturn(
                     text: nil,
@@ -1186,6 +1348,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         guard isEnabledProvider() else { return .unavailable }
         if session != nil, session?.isRunning == true, initialized {
             if threadsStartedOnSession >= maxThreadsPerSession,
+               activeWarmThread == nil,
+               standbyPrimedThreadId == nil,
                activeTurn == nil,
                pendingThreadStart == nil {
                 await tearDownSession(clearBackoff: false)
@@ -1411,7 +1575,11 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         }
     }
 
-    private func startFreshThread(generation: UInt64, timeoutNanoseconds: UInt64) async throws -> String {
+    private func startFreshThread(
+        generation: UInt64,
+        timeoutNanoseconds: UInt64,
+        isStandbyPrime: Bool = false
+    ) async throws -> String {
         let response = try await sendRPCRequest(
             method: "thread/start",
             params: [
@@ -1424,7 +1592,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 "baseInstructions": Self.defaultBaseInstructions,
             ],
             timeoutNanoseconds: timeoutNanoseconds,
-            threadStartGeneration: generation
+            threadStartGeneration: generation,
+            isStandbyPrimeThreadStart: isStandbyPrime
         )
         guard !response.hasError else {
             throw ClientError.rpcError
@@ -1440,19 +1609,173 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         return threadId
     }
 
+    // MARK: - Warm Thread Reuse & Background Standby Priming
+
+    private func takeReusableWarmThread(for scopeKey: String?) -> ActiveWarmThread? {
+        guard let scopeKey,
+              let warm = activeWarmThread,
+              warm.scopeKey == scopeKey,
+              warm.turnsUsed < warmThreadMaxTurns else {
+            return nil
+        }
+        let now = nowNanoseconds()
+        let idleNanos = now >= warm.lastUsedNanos ? (now - warm.lastUsedNanos) : 0
+        guard idleNanos < warmThreadIdleTimeoutNanoseconds else {
+            return nil
+        }
+        // Remove immediately before starting the turn so any abort, timeout,
+        // cancellation, supersede, or RPC error can NEVER leave a tainted
+        // warm thread behind for reuse.
+        activeWarmThread = nil
+        return warm
+    }
+
+    private func cancelStandbyPrime() {
+        standbyPrimeID &+= 1
+        standbyPrimeTask?.cancel()
+        standbyPrimeTask = nil
+    }
+
+    private func unsubscribeWarmAndStandbyThreads() async {
+        let warmId = activeWarmThread?.threadId
+        let standbyId = standbyPrimedThreadId
+        activeWarmThread = nil
+        standbyPrimedThreadId = nil
+        if let warmId {
+            await sendBestEffortThreadUnsubscribe(threadId: warmId)
+        }
+        if let standbyId, standbyId != warmId {
+            await sendBestEffortThreadUnsubscribe(threadId: standbyId)
+        }
+    }
+
+    private func scheduleStandbyPrimeIfNeeded() {
+        guard enableStandbyPriming,
+              isEnabledProvider(),
+              standbyPrimedThreadId == nil,
+              standbyPrimeTask == nil,
+              activeUserCompletions == 0,
+              activeTurn == nil,
+              pendingThreadStart == nil,
+              let activeSession = session,
+              activeSession.isRunning,
+              initialized,
+              threadsStartedOnSession < maxThreadsPerSession else {
+            return
+        }
+        standbyPrimeID &+= 1
+        let primeID = standbyPrimeID
+        let expectedSessionID = sessionID
+        let expectedEpoch = lifecycleEpoch
+        standbyPrimeTask = Task { [weak self] in
+            await self?.performStandbyPrime(
+                primeID: primeID,
+                expectedSessionID: expectedSessionID,
+                expectedEpoch: expectedEpoch
+            )
+        }
+    }
+
+    private func performStandbyPrime(
+        primeID: UInt64,
+        expectedSessionID: UInt64,
+        expectedEpoch: UInt64
+    ) async {
+        defer {
+            if standbyPrimeID == primeID {
+                standbyPrimeTask = nil
+            }
+        }
+        guard standbyPrimeID == primeID,
+              sessionID == expectedSessionID,
+              lifecycleEpoch == expectedEpoch,
+              !Task.isCancelled,
+              isEnabledProvider(),
+              standbyPrimedThreadId == nil,
+              activeUserCompletions == 0,
+              activeTurn == nil,
+              pendingThreadStart == nil,
+              let activeSession = session,
+              activeSession.isRunning,
+              initialized,
+              threadsStartedOnSession < maxThreadsPerSession else {
+            return
+        }
+
+        let primeGeneration = nextGeneration
+        nextGeneration &+= 1
+        let deadlineNanos = nowNanoseconds() &+ max(1_000_000, standbyPrimeTimeoutNanoseconds)
+
+        let threadId: String
+        do {
+            threadId = try await startFreshThread(
+                generation: primeGeneration,
+                timeoutNanoseconds: standbyPrimeTimeoutNanoseconds,
+                isStandbyPrime: true
+            )
+        } catch {
+            return
+        }
+
+        guard standbyPrimeID == primeID,
+              sessionID == expectedSessionID,
+              lifecycleEpoch == expectedEpoch,
+              !Task.isCancelled,
+              isEnabledProvider(),
+              standbyPrimedThreadId == nil,
+              activeUserCompletions == 0 else {
+            if sessionID == expectedSessionID {
+                await sendBestEffortThreadUnsubscribe(threadId: threadId)
+            }
+            return
+        }
+
+        let outcome = await runSingleTurn(
+            generation: primeGeneration,
+            threadId: threadId,
+            prompt: Self.standbyPrimePrompt,
+            deadlineNanos: deadlineNanos,
+            expectedStandbyPrimeID: primeID
+        )
+
+        switch outcome {
+        case .completed:
+            if standbyPrimeID == primeID,
+               sessionID == expectedSessionID,
+               lifecycleEpoch == expectedEpoch,
+               !Task.isCancelled,
+               isEnabledProvider(),
+               standbyPrimedThreadId == nil,
+               activeUserCompletions == 0 {
+                standbyPrimedThreadId = threadId
+            } else if sessionID == expectedSessionID {
+                await sendBestEffortThreadUnsubscribe(threadId: threadId)
+            }
+        case .failed, .interrupted, .rpcError, .timeout, .cancelled, .superseded, .sessionClosed:
+            break
+        }
+    }
+
     // MARK: - Single-Flight Turn Execution
 
     private func runSingleTurn(
         generation: UInt64,
         threadId: String,
         prompt: String,
-        deadlineNanos: UInt64
+        deadlineNanos: UInt64,
+        expectedStandbyPrimeID: UInt64?
     ) async -> TurnOutcome {
+        let isSuperseded: () -> Bool = {
+            if let expectedStandbyPrimeID {
+                return self.standbyPrimeID != expectedStandbyPrimeID || self.activeUserCompletions > 0
+            }
+            return generation != self.latestGeneration
+        }
         if Task.isCancelled || abortedGenerations.contains(generation) {
             await sendBestEffortThreadUnsubscribe(threadId: threadId)
             return .cancelled
         }
-        if generation != latestGeneration {
+        if isSuperseded() {
             await sendBestEffortThreadUnsubscribe(threadId: threadId)
             return .superseded
         }
@@ -1516,7 +1839,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         } else if Task.isCancelled || abortedGenerations.contains(generation) {
             await abortTurnIfMatching(generation: generation, reason: .cancelled)
             outcome = earlyTurnOutcomes.removeValue(forKey: generation) ?? .cancelled
-        } else if generation != latestGeneration {
+        } else if isSuperseded() {
             await abortTurnIfMatching(generation: generation, reason: .superseded)
             outcome = earlyTurnOutcomes.removeValue(forKey: generation) ?? .superseded
         } else {
@@ -1540,7 +1863,11 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
 
     private func finalizeTurnUnsubscribeIfNeeded(outcome: TurnOutcome, threadId: String) async {
         switch outcome {
-        case .completed, .failed, .interrupted, .rpcError:
+        case .completed:
+            // Caller retains the clean thread (`activeWarmThread` / `standbyPrimedThreadId`)
+            // or unsubscribes it immediately when `scopeKey == nil`.
+            break
+        case .failed, .interrupted, .rpcError:
             await sendBestEffortThreadUnsubscribe(threadId: threadId)
         case .timeout, .cancelled, .superseded, .sessionClosed:
             // Client-initiated aborts send `turn/interrupt` -> `thread/unsubscribe`
@@ -1650,6 +1977,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
               pendingThreadStart == nil else {
             return
         }
+        cancelStandbyPrime()
+        await unsubscribeWarmAndStandbyThreads()
         await tearDownSession(clearBackoff: false)
     }
 
@@ -1675,7 +2004,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         method: String,
         params: [String: Any],
         timeoutNanoseconds: UInt64,
-        threadStartGeneration: UInt64? = nil
+        threadStartGeneration: UInt64? = nil,
+        isStandbyPrimeThreadStart: Bool = false
     ) async throws -> RPCResponse {
         guard let activeSession = session, activeSession.isRunning else {
             throw ClientError.sessionClosed
@@ -1707,7 +2037,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 if let threadStartGeneration {
                     pendingThreadStart = PendingThreadStart(
                         generation: threadStartGeneration,
-                        requestId: requestId
+                        requestId: requestId,
+                        isStandbyPrime: isStandbyPrimeThreadStart
                     )
                 }
                 pendingRPCs[requestId] = continuation
@@ -1932,6 +2263,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         threadsStartedOnSession = 0
         consecutiveThreadStartTimeouts = 0
         pendingThreadStart = nil
+        cancelStandbyPrime()
+        activeWarmThread = nil
+        standbyPrimedThreadId = nil
         abortedPendingTurnStarts.removeAll()
         abortedPendingTurnStartOrder.removeAll()
         abortedPendingThreadStarts.removeAll()
@@ -1967,6 +2301,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         threadsStartedOnSession = 0
         consecutiveThreadStartTimeouts = 0
         pendingThreadStart = nil
+        cancelStandbyPrime()
+        activeWarmThread = nil
+        standbyPrimedThreadId = nil
         discardedTurnIds.removeAll()
         discardedTurnIdOrder.removeAll()
         abortedPendingTurnStarts.removeAll()

@@ -2209,13 +2209,15 @@ final class GhostInputController: IMKInputController {
             bundleIdentifier: field.bundleIdentifier,
             separator: "",
             revealNotBeforeIfEmpty: revealNotBefore,
+            pauseRevealNotBefore: nil,
             revision: revision
         )
     }
 
     /// After a standard Tier-1 request ends in silence at a word/punctuation
-    /// boundary with `>= 3` typed characters, waits 500 ms before escalating
-    /// to Tier-2. Cancelled immediately by any keystroke, blur, or ghost display.
+    /// boundary with `>= 3` typed characters, starts a speculative Tier-2
+    /// prefetch after 250 ms while enforcing a 500 ms minimum pause reveal
+    /// floor. Cancelled immediately by any keystroke, blur, or ghost display.
     @MainActor
     private func schedulePauseEscalationIfEligible(
         expectedRevision: Int,
@@ -2249,9 +2251,13 @@ final class GhostInputController: IMKInputController {
                   allowsPunctuation: Self.requestsAfterPunctuation
               ) else { return }
 
+        let pauseStartedAt = ContinuousClock.now
+        let pauseRevealNotBefore = pauseStartedAt + .nanoseconds(
+            Int64(CloudPausePolicy.pauseEscalationMinimumRevealAgeNanoseconds)
+        )
         cloudPauseTimerTask?.cancel()
         cloudPauseTimerTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: CloudPausePolicy.pauseEscalationDelayNanoseconds)
+            try? await Task.sleep(nanoseconds: CloudPausePolicy.pauseEscalationPrefetchDelayNanoseconds)
             guard !Task.isCancelled,
                   let self,
                   self.scheduleRevision == expectedRevision,
@@ -2287,6 +2293,7 @@ final class GhostInputController: IMKInputController {
                 bundleIdentifier: liveField.bundleIdentifier,
                 separator: separator,
                 revealNotBeforeIfEmpty: nil,
+                pauseRevealNotBefore: pauseRevealNotBefore,
                 revision: escalationRevision
             )
         }
@@ -2299,6 +2306,7 @@ final class GhostInputController: IMKInputController {
         bundleIdentifier: String,
         separator: String,
         revealNotBeforeIfEmpty: Date?,
+        pauseRevealNotBefore: ContinuousClock.Instant?,
         revision: Int
     ) {
         inFlightCloudPauseTask?.cancel()
@@ -2319,6 +2327,7 @@ final class GhostInputController: IMKInputController {
                 expectedBundle: bundleIdentifier,
                 separator: separator,
                 revealNotBeforeIfEmpty: revealNotBeforeIfEmpty,
+                pauseRevealNotBefore: pauseRevealNotBefore,
                 revision: revision
             )
         }
@@ -2332,6 +2341,7 @@ final class GhostInputController: IMKInputController {
         expectedBundle: String,
         separator: String,
         revealNotBeforeIfEmpty: Date?,
+        pauseRevealNotBefore: ContinuousClock.Instant?,
         revision: Int
     ) async {
         guard !Task.isCancelled, cloudPauseRevision == revision else { return }
@@ -2354,6 +2364,13 @@ final class GhostInputController: IMKInputController {
                isConfirmedEmptyComposer(client: liveClient, field: preField),
                remaining > 0 {
                 try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                guard !Task.isCancelled, cloudPauseRevision == revision else { return }
+            }
+        } else if kind == .pauseEscalation,
+                  let pauseRevealNotBefore {
+            let remaining = ContinuousClock.now.duration(to: pauseRevealNotBefore)
+            if remaining > .zero {
+                try? await Task.sleep(for: remaining, clock: ContinuousClock())
                 guard !Task.isCancelled, cloudPauseRevision == revision else { return }
             }
         }

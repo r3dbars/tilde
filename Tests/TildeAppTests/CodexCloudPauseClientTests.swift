@@ -69,6 +69,7 @@ struct CodexCloudPauseClientTests {
             codexHomeURL: env.codexHomeURL,
             codexCwdURL: env.codexCwdURL,
             authSourceURL: env.authSourceURL,
+            enableStandbyPriming: false,
             nowNanoseconds: { clock.now },
             diagnostics: .disabled
         )
@@ -295,6 +296,7 @@ struct CodexCloudPauseClientTests {
             codexHomeURL: env.codexHomeURL,
             codexCwdURL: env.codexCwdURL,
             authSourceURL: env.authSourceURL,
+            enableStandbyPriming: false,
             diagnostics: .disabled
         )
 
@@ -387,6 +389,7 @@ struct CodexCloudPauseClientTests {
             codexHomeURL: env.codexHomeURL,
             codexCwdURL: env.codexCwdURL,
             authSourceURL: env.authSourceURL,
+            enableStandbyPriming: false,
             diagnostics: .disabled
         )
 
@@ -517,6 +520,7 @@ struct CodexCloudPauseClientTests {
             codexHomeURL: env.codexHomeURL,
             codexCwdURL: env.codexCwdURL,
             authSourceURL: env.authSourceURL,
+            enableStandbyPriming: false,
             diagnostics: .disabled
         )
 
@@ -614,6 +618,7 @@ struct CodexCloudPauseClientTests {
             codexHomeURL: env.codexHomeURL,
             codexCwdURL: env.codexCwdURL,
             authSourceURL: env.authSourceURL,
+            enableStandbyPriming: false,
             diagnostics: .disabled
         )
 
@@ -1127,6 +1132,7 @@ struct CodexCloudPauseClientTests {
             codexHomeURL: env.codexHomeURL,
             codexCwdURL: env.codexCwdURL,
             authSourceURL: env.authSourceURL,
+            enableStandbyPriming: false,
             diagnostics: .disabled
         )
 
@@ -1203,6 +1209,7 @@ struct CodexCloudPauseClientTests {
             authSourceURL: env.authSourceURL,
             baseCrashBackoffNanoseconds: 10_000_000_000,
             maxThreadsPerSession: 3,
+            enableStandbyPriming: false,
             nowNanoseconds: { clock.now },
             diagnostics: .disabled
         )
@@ -1396,6 +1403,467 @@ struct CodexCloudPauseClientTests {
         #expect(transport.launches.count == 1)
 
         await client.stop()
+    }
+
+    // MARK: - Pre-Primed Standby Thread & Same-Scope Warm Reuse
+
+    @Test("Prewarm primes a zero-data standby thread, first real turn promotes it without extra thread/start, and background replenishes standby")
+    func prewarmStandbyPromotedOnFirstTurnAndReplenished() async throws {
+        let env = try IsolatedTestEnv()
+        let threadCounter = Counter()
+        let clock = ControlledClock(initialNanos: 1_000_000_000)
+
+        let transport = MockCodexTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "thread/start":
+                    let tid = "thr-\(threadCounter.next())"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": tid]]])
+                case "turn/start":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let threadId = params["threadId"] as? String ?? ""
+                    let input = (params["input"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+                    let turnId = "turn-\(session.turnStartCount)"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
+                    let reply = (input == CodexCloudPauseClient.standbyPrimePrompt) ? "OK" : "ans(\(threadId)):\(input)"
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": ["threadId": threadId, "turnId": turnId, "itemId": "i1", "delta": reply],
+                    ])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
+                    ])
+                default:
+                    break
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            nowNanoseconds: { clock.now },
+            diagnostics: .disabled
+        )
+
+        await client.prewarm()
+        await client.waitForStandbyPrime()
+
+        let session = try #require(transport.sessions.first)
+        // Standby prime used thr-1 with exact static zero-user-data prompt.
+        let threadStartsAfterPrewarm = session.sentMessages(forMethod: "thread/start")
+        #expect(threadStartsAfterPrewarm.count == 1)
+        let turnsAfterPrewarm = session.sentMessages(forMethod: "turn/start")
+        #expect(turnsAfterPrewarm.count == 1)
+        let primeInput = ((turnsAfterPrewarm[0]["params"] as? [String: Any])?["input"] as? [[String: Any]])?.first?["text"] as? String
+        #expect(primeInput == "Reply only with OK.")
+
+        // First real turn promotes thr-1 immediately (ZERO thread/start on critical path!).
+        let first = await client.complete(prompt: "user pause 1", scopeKey: "scope-slack-general")
+        #expect(first.outcome == .completed)
+        #expect(first.rotatedThread)
+        #expect(first.text == "ans(thr-1):user pause 1")
+
+        // Background replenishes a fresh standby thread (thr-2).
+        await client.waitForStandbyPrime()
+        #expect(session.sentMessages(forMethod: "thread/start").count == 2)
+        let allTurns = session.sentMessages(forMethod: "turn/start")
+        #expect(allTurns.count == 3)
+        let replenishedPrompt = ((allTurns[2]["params"] as? [String: Any])?["input"] as? [[String: Any]])?.first?["text"] as? String
+        let replenishedThread = (allTurns[2]["params"] as? [String: Any])?["threadId"] as? String
+        #expect(replenishedPrompt == "Reply only with OK.")
+        #expect(replenishedThread == "thr-2")
+
+        await client.stop()
+    }
+
+    @Test("Same scopeKey reuses warm thread up to turn limit 8 and rotates after limit or 300s idle")
+    func sameScopeReusesWarmThreadUntilTurnLimitOrIdleExpiry() async throws {
+        let env = try IsolatedTestEnv()
+        let threadCounter = Counter()
+        let clock = ControlledClock(initialNanos: 1_000_000_000)
+
+        let transport = MockCodexTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "thread/start":
+                    let tid = "thr-\(threadCounter.next())"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": tid]]])
+                case "turn/start":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let threadId = params["threadId"] as? String ?? ""
+                    let input = (params["input"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+                    let turnId = "turn-\(session.turnStartCount)"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
+                    let reply = (input == CodexCloudPauseClient.standbyPrimePrompt) ? "OK" : "\(threadId):\(input)"
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": ["threadId": threadId, "turnId": turnId, "itemId": "i1", "delta": reply],
+                    ])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
+                    ])
+                default:
+                    break
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            nowNanoseconds: { clock.now },
+            diagnostics: .disabled
+        )
+
+        await client.prewarm()
+        await client.waitForStandbyPrime()
+
+        // Turn 1 promotes thr-1 (rotatedThread == true).
+        let t1 = await client.complete(prompt: "p1", scopeKey: "scope-A")
+        #expect(t1.outcome == .completed)
+        #expect(t1.rotatedThread)
+        #expect(t1.text == "thr-1:p1")
+        await client.waitForStandbyPrime() // standby thr-2 is now ready
+
+        // Turns 2..8 reuse thr-1 (rotatedThread == false, same threadId, zero unsubscribes).
+        for turnIndex in 2...8 {
+            clock.advance(seconds: 10)
+            let res = await client.complete(prompt: "p\(turnIndex)", scopeKey: "scope-A")
+            #expect(res.outcome == .completed)
+            #expect(!res.rotatedThread, "Expected warm reuse on turn \(turnIndex)")
+            #expect(res.text == "thr-1:p\(turnIndex)")
+        }
+        let session = try #require(transport.sessions.first)
+        #expect(session.sentMessages(forMethod: "thread/unsubscribe").isEmpty)
+
+        // Turn 9 hits the 8-turn limit: unsubscribes thr-1 and rotates to standby thr-2!
+        let t9 = await client.complete(prompt: "p9", scopeKey: "scope-A")
+        #expect(t9.outcome == .completed)
+        #expect(t9.rotatedThread)
+        #expect(t9.text == "thr-2:p9")
+        await client.waitForStandbyPrime() // standby thr-3 is now ready
+        let unsubsAfterTurn9 = session.sentMessages(forMethod: "thread/unsubscribe")
+            .compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
+        #expect(unsubsAfterTurn9 == ["thr-1"])
+
+        // Idle >= 300s expires thr-2, unsubscribes it, and rotates to standby thr-3!
+        clock.advance(seconds: 300)
+        let afterIdle = await client.complete(prompt: "p10", scopeKey: "scope-A")
+        #expect(afterIdle.outcome == .completed)
+        #expect(afterIdle.rotatedThread)
+        #expect(afterIdle.text == "thr-3:p10")
+        let unsubsAfterIdle = session.sentMessages(forMethod: "thread/unsubscribe")
+            .compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
+        #expect(unsubsAfterIdle == ["thr-1", "thr-2"])
+
+        await client.stop()
+    }
+
+    @Test("Different scopeKey and nil scopeKey ALWAYS unsubscribe old thread and rotate with zero cross-app bleed")
+    func differentScopeAndNilScopeAlwaysRotate() async throws {
+        let env = try IsolatedTestEnv()
+        let threadCounter = Counter()
+
+        let transport = MockCodexTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "thread/start":
+                    let tid = "thr-\(threadCounter.next())"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": tid]]])
+                case "turn/start":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let threadId = params["threadId"] as? String ?? ""
+                    let input = (params["input"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+                    let turnId = "turn-\(session.turnStartCount)"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
+                    let reply = (input == CodexCloudPauseClient.standbyPrimePrompt) ? "OK" : "\(threadId):\(input)"
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": ["threadId": threadId, "turnId": turnId, "itemId": "i1", "delta": reply],
+                    ])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
+                    ])
+                default:
+                    break
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            diagnostics: .disabled
+        )
+
+        await client.prewarm()
+        await client.waitForStandbyPrime()
+
+        // App A (Slack #eng)
+        let appA = await client.complete(prompt: "slack msg", scopeKey: "hash-slack-eng")
+        #expect(appA.outcome == .completed)
+        #expect(appA.rotatedThread)
+        #expect(appA.text == "thr-1:slack msg")
+        await client.waitForStandbyPrime() // thr-2 primed
+
+        // Channel switch within Slack (#eng -> #random): MUST unsubscribe thr-1 and promote thr-2
+        let channelB = await client.complete(prompt: "random msg", scopeKey: "hash-slack-random")
+        #expect(channelB.outcome == .completed)
+        #expect(channelB.rotatedThread)
+        #expect(channelB.text == "thr-2:random msg")
+        await client.waitForStandbyPrime() // thr-3 primed
+
+        // App switch (Slack -> Mail): MUST unsubscribe thr-2 and promote thr-3
+        let appB = await client.complete(prompt: "mail msg", scopeKey: "hash-mail-inbox")
+        #expect(appB.outcome == .completed)
+        #expect(appB.rotatedThread)
+        #expect(appB.text == "thr-3:mail msg")
+        await client.waitForStandbyPrime() // thr-4 primed
+
+        // nil scopeKey: MUST unsubscribe thr-3, promote thr-4, and immediately unsubscribe thr-4 after turn
+        let nilScope1 = await client.complete(prompt: "unscoped 1", scopeKey: nil)
+        #expect(nilScope1.outcome == .completed)
+        #expect(nilScope1.rotatedThread)
+        #expect(nilScope1.text == "thr-4:unscoped 1")
+        await client.waitForStandbyPrime() // thr-5 primed
+
+        let nilScope2 = await client.complete(prompt: "unscoped 2", scopeKey: nil)
+        #expect(nilScope2.outcome == .completed)
+        #expect(nilScope2.rotatedThread)
+        #expect(nilScope2.text == "thr-5:unscoped 2")
+
+        let session = try #require(transport.sessions.first)
+        let unsubscribed = session.sentMessages(forMethod: "thread/unsubscribe")
+            .compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
+        #expect(unsubscribed == ["thr-1", "thr-2", "thr-3", "thr-4", "thr-5"])
+
+        await client.stop()
+    }
+
+    @Test("Abort, timeout, and supersede ALWAYS unsubscribe and clear activeWarmThread so it is never reused")
+    func abortTimeoutSupersedeNeverReusesWarmThread() async throws {
+        let env = try IsolatedTestEnv()
+        let threadCounter = Counter()
+        let stallNextUserTurn = ToggleFlag(false)
+        let stalledTurnStarted = Signal()
+
+        let transport = MockCodexTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "thread/start":
+                    let tid = "thr-\(threadCounter.next())"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": tid]]])
+                case "turn/start":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let threadId = params["threadId"] as? String ?? ""
+                    let input = (params["input"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+                    let turnId = "turn-\(session.turnStartCount)"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
+                    if input != CodexCloudPauseClient.standbyPrimePrompt && stallNextUserTurn.value {
+                        stalledTurnStarted.fire()
+                        return
+                    }
+                    let reply = (input == CodexCloudPauseClient.standbyPrimePrompt) ? "OK" : "\(threadId):\(input)"
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": ["threadId": threadId, "turnId": turnId, "itemId": "i1", "delta": reply],
+                    ])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
+                    ])
+                default:
+                    break
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            diagnostics: .disabled
+        )
+
+        await client.prewarm()
+        await client.waitForStandbyPrime()
+
+        // Turn 1 establishes activeWarmThread = thr-1 for scope-A.
+        let ok1 = await client.complete(prompt: "first", scopeKey: "scope-A")
+        #expect(ok1.outcome == .completed)
+        #expect(ok1.text == "thr-1:first")
+        await client.waitForStandbyPrime() // thr-2 primed
+
+        // Turn 2 reuses thr-1, then times out -> MUST interrupt & unsubscribe thr-1 and clear activeWarmThread!
+        stallNextUserTurn.value = true
+        let timedOut = await client.complete(prompt: "hang", timeoutNanoseconds: 60_000_000, scopeKey: "scope-A")
+        #expect(timedOut.outcome == .timeout)
+
+        // Turn 3 with the EXACT SAME scope-A MUST NOT reuse thr-1; it must rotate to thr-2!
+        stallNextUserTurn.value = false
+        let afterTimeout = await client.complete(prompt: "recover", scopeKey: "scope-A")
+        #expect(afterTimeout.outcome == .completed)
+        #expect(afterTimeout.rotatedThread)
+        #expect(afterTimeout.text == "thr-2:recover")
+        await client.waitForStandbyPrime() // thr-3 primed
+
+        // Turn 4 reuses thr-2 and gets superseded by Turn 5 (same scope-A) -> MUST interrupt & unsubscribe thr-2, Turn 5 promotes thr-3!
+        let session = try #require(transport.sessions.first)
+        stallNextUserTurn.value = true
+        let turn4Task = Task {
+            await client.complete(prompt: "slow4", timeoutNanoseconds: 5_000_000_000, scopeKey: "scope-A")
+        }
+        // Wait for thr-2 turn/start to arrive.
+        while session.sentMessages(forMethod: "turn/start").last.flatMap({
+            (($0["params"] as? [String: Any])?["input"] as? [[String: Any]])?.first?["text"] as? String
+        }) != "slow4" {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        stallNextUserTurn.value = false
+        let turn5 = await client.complete(prompt: "fast5", scopeKey: "scope-A")
+        let turn4 = await turn4Task.value
+
+        #expect(turn4.outcome == .superseded)
+        #expect(turn5.outcome == .completed)
+        #expect(turn5.rotatedThread)
+        #expect(turn5.text == "thr-3:fast5")
+
+        let unsubscribed = session.sentMessages(forMethod: "thread/unsubscribe")
+            .compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
+        #expect(unsubscribed.contains("thr-1"))
+        #expect(unsubscribed.contains("thr-2"))
+
+        await client.stop()
+    }
+
+    @Test("stop() cancels in-flight standby priming and unsubscribes both activeWarmThread and standbyPrimedThreadId")
+    func stopCancelsStandbyAndUnsubscribesActiveAndStandbyThreads() async throws {
+        let env = try IsolatedTestEnv()
+        let threadCounter = Counter()
+        let standbyInFlight = Signal()
+
+        let transport = MockCodexTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "thread/start":
+                    let tid = "thr-\(threadCounter.next())"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": tid]]])
+                case "turn/start":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let threadId = params["threadId"] as? String ?? ""
+                    let input = (params["input"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+                    let turnId = "turn-\(session.turnStartCount)"
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
+                    let reply = (input == CodexCloudPauseClient.standbyPrimePrompt) ? "OK" : "\(threadId):\(input)"
+                    if threadId == "thr-3" && input == CodexCloudPauseClient.standbyPrimePrompt {
+                        // Hold thr-3 standby prime in flight so we also test stop() cancelling an in-flight standby prime.
+                        standbyInFlight.fire()
+                        return
+                    }
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": ["threadId": threadId, "turnId": turnId, "itemId": "i1", "delta": reply],
+                    ])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
+                    ])
+                default:
+                    break
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            diagnostics: .disabled
+        )
+
+        // Part 1: Both activeWarmThread (thr-1) and standbyPrimedThreadId (thr-2) exist when stop() is called.
+        await client.prewarm()
+        await client.waitForStandbyPrime() // thr-1 standby
+        let res = await client.complete(prompt: "hello", scopeKey: "scope-A")
+        #expect(res.outcome == .completed)
+        #expect(res.text == "thr-1:hello")
+        await client.waitForStandbyPrime() // thr-2 standby ready
+
+        let session1 = try #require(transport.sessions.first)
+        await client.stop()
+        #expect(session1.terminated)
+        let unsubscribed1 = Set(
+            session1.sentMessages(forMethod: "thread/unsubscribe")
+                .compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
+        )
+        #expect(unsubscribed1 == Set(["thr-1", "thr-2"]))
+
+        // Part 2: User turn arrives while standby prime (thr-3) is in flight -> user turn takes priority cleanly!
+        await client.prewarm()
+        await standbyInFlight.wait()
+        let preemptResult = await client.complete(prompt: "priority user turn", scopeKey: "scope-B")
+        #expect(preemptResult.outcome == .completed)
+        #expect(preemptResult.text == "thr-4:priority user turn")
+
+        let session2 = transport.sessions[1]
+        let session2Unsubscribed = session2.sentMessages(forMethod: "thread/unsubscribe")
+            .compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
+        #expect(session2Unsubscribed.contains("thr-3"))
+
+        await client.stop()
+        #expect(session2.terminated)
     }
 }
 

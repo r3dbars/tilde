@@ -150,6 +150,28 @@ struct DiagnosticsMetadataRedactorTests {
         }
     }
 
+    @Test("Cloud pause skip event and fixed reason vocabulary survive while freeform text is redacted")
+    func keepsCloudPauseSkipReasonsAndRedactsFreeform() {
+        #expect(DiagnosticsMetadataRedactor.logSafeEvent("cloud-pause-skipped") == "cloud-pause-skipped")
+        #expect(field("kind", "empty-cursor") == "kind=empty-cursor")
+        #expect(field("kind", "pause-escalation") == "kind=pause-escalation")
+
+        let allowlistedReasons = [
+            "off", "paused", "excluded-app", "secure-input", "target-missing",
+            "scene-missing", "scene-sensitive", "scene-not-actionable", "scene-suppressed",
+            "empty-context", "provider-empty", "redaction-leak", "cleaned-empty",
+            "scene-echo", "unsupported-fact", "target-changed",
+        ]
+        for reason in allowlistedReasons {
+            #expect(field("reason", reason) == "reason=\(reason)")
+        }
+
+        // Freeform text MUST still be redacted even under reason/kind.
+        #expect(field("reason", "Running 5 mins late") == "reason=String(19 chars)")
+        #expect(field("reason", "user-secret-reason") == "reason=String(18 chars)")
+        #expect(field("kind", "custom-freeform") == "kind=String(15 chars)")
+    }
+
     @Test("Unknown and text-like fields expose shape only")
     func redactsUnknownFields() {
         #expect(field("selectedText", "private draft") == "metadata=String(13 chars)")

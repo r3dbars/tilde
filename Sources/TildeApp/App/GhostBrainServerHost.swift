@@ -128,6 +128,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// Server-side Secure Event Input check enforced both before and after
     /// invoking `cloudPauseProvider`. Defaults to live `IsSecureEventInputEnabled()`.
     private let secureEventInputChecker: @Sendable () -> Bool
+    private let diagnostics: DiagnosticsLog
     private let productProfile: TildeProductProfile
     /// The whole behaviour the app serves, stamped on every response line
     /// so the keyboard runs the same interaction policy and every outcome
@@ -159,6 +160,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         cloudPauseGate: (@Sendable () -> Bool)? = nil,
         excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
         secureEventInputChecker: (@Sendable () -> Bool)? = nil,
+        diagnostics: DiagnosticsLog = .shared,
         configuration: TildeEffectiveConfiguration? = nil,
         productProfile: TildeProductProfile = PreviewModelSelection.completionProfile(
             for: TildeProductProfile.current
@@ -198,6 +200,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.cloudPauseGate = cloudPauseGate
         self.excludedAppsProvider = excludedAppsProvider
         self.secureEventInputChecker = secureEventInputChecker ?? { IsSecureEventInputEnabled() }
+        self.diagnostics = diagnostics
     }
 
     var isCloudPauseEnabled: Bool {
@@ -374,6 +377,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             let opportunityID = completionRequest.opportunityID
             if completionRequest.effectiveKind != .standard {
                 guard self.isCloudPauseEnabled else {
+                    self.recordCloudPauseSkipped(kind: completionRequest.effectiveKind, reason: .off)
                     _ = self.writeStamped(
                         .silence(reason: .suggestionsPaused, opportunityID: opportunityID),
                         to: connection
@@ -743,6 +747,40 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
     }
 
+    /// Fixed allowlisted skip reasons emitted on `cloud-pause-skipped`.
+    /// Never includes prompt, scene, or completion text.
+    private enum CloudPauseSkipReason: String {
+        case off = "off"
+        case paused = "paused"
+        case excludedApp = "excluded-app"
+        case secureInput = "secure-input"
+        case targetMissing = "target-missing"
+        case sceneMissing = "scene-missing"
+        case sceneSensitive = "scene-sensitive"
+        case sceneNotActionable = "scene-not-actionable"
+        case sceneSuppressed = "scene-suppressed"
+        case emptyContext = "empty-context"
+        case providerEmpty = "provider-empty"
+        case redactionLeak = "redaction-leak"
+        case cleanedEmpty = "cleaned-empty"
+        case sceneEcho = "scene-echo"
+        case unsupportedFact = "unsupported-fact"
+        case targetChanged = "target-changed"
+    }
+
+    private func recordCloudPauseSkipped(
+        kind: GhostBrainRequestKind,
+        reason: CloudPauseSkipReason
+    ) {
+        diagnostics.record(
+            "cloud-pause-skipped",
+            metadata: [
+                "kind": kind.rawValue,
+                "reason": reason.rawValue,
+            ]
+        )
+    }
+
     /// Handles Tier-2 `.emptyCursor` and `.pauseEscalation` requests fail-closed:
     /// every privacy, permission, excluded-app, target-identity, scene-safety,
     /// secret-scrubbing, output-cleaning, echo, and grounding gate runs before a
@@ -756,21 +794,28 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
         guard cloudPauseGate?() == true,
               let cloudPauseProvider else {
+            recordCloudPauseSkipped(kind: kind, reason: .off)
             return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
         }
-        guard !secureEventInputChecker(),
-              screenMemoryToggleGate?() ?? true,
+        guard !secureEventInputChecker() else {
+            recordCloudPauseSkipped(kind: kind, reason: .secureInput)
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        guard screenMemoryToggleGate?() ?? true,
               suggestionsGate?() ?? true else {
+            recordCloudPauseSkipped(kind: kind, reason: .paused)
             return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
         }
         // Fail closed when app identity is absent/invalid or on the exclusion list
         // (shared with Personal History + DefaultExcludedApps password managers).
         guard let appBundle = completionRequest.app,
               PersonalHistoryEvent.validBundleIdentifier(appBundle) else {
+            recordCloudPauseSkipped(kind: kind, reason: .targetMissing)
             return .silence(reason: .noSuggestion, opportunityID: opportunityID)
         }
         let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
         guard !DefaultExcludedApps.isExcluded(appBundle, configuredExcludedApps: configuredExcludedApps) else {
+            recordCloudPauseSkipped(kind: kind, reason: .excludedApp)
             return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
         }
 
@@ -779,10 +824,12 @@ final class GhostBrainServerHost: @unchecked Sendable {
             completionRequest.fieldSessionIdentifier
         )
         if targetProvider != nil, expectedTarget == nil {
+            recordCloudPauseSkipped(kind: kind, reason: .targetMissing)
             return .silence(reason: .fieldTargetLost, opportunityID: opportunityID)
         }
         if let targetBundle = expectedTarget?.bundleIdentifier,
            DefaultExcludedApps.isExcluded(targetBundle, configuredExcludedApps: configuredExcludedApps) {
+            recordCloudPauseSkipped(kind: kind, reason: .excludedApp)
             return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
         }
         let targetIsCurrent: @Sendable () -> Bool = { [targetProvider = self.targetProvider] in
@@ -797,10 +844,12 @@ final class GhostBrainServerHost: @unchecked Sendable {
         switch kind {
         case .emptyCursor:
             guard trimmedContext.isEmpty else {
+                recordCloudPauseSkipped(kind: kind, reason: .emptyContext)
                 return .silence(reason: .emptyPrompt, opportunityID: opportunityID)
             }
         case .pauseEscalation:
             guard !trimmedContext.isEmpty else {
+                recordCloudPauseSkipped(kind: kind, reason: .emptyContext)
                 return .silence(reason: .emptyPrompt, opportunityID: opportunityID)
             }
         case .standard:
@@ -814,10 +863,12 @@ final class GhostBrainServerHost: @unchecked Sendable {
             expectedTarget
         )
         guard targetIsCurrent() else {
+            recordCloudPauseSkipped(kind: kind, reason: .targetChanged)
             return .silence(reason: .fieldTargetLost, opportunityID: opportunityID)
         }
         if SensitiveScenePolicy.isSensitive(scene: scene) {
-            DiagnosticsLog.shared.record("suggestion-suppressed", metadata: ["reason": "sensitive-scene"])
+            diagnostics.record("suggestion-suppressed", metadata: ["reason": "sensitive-scene"])
+            recordCloudPauseSkipped(kind: kind, reason: .sceneSensitive)
             return .silence(reason: .sensitiveScene, opportunityID: opportunityID)
         }
 
@@ -847,27 +898,33 @@ final class GhostBrainServerHost: @unchecked Sendable {
                textBeforeCursor: nil,
                options: productProfile.sceneSuggestionOptions
            ) == .promptInjection {
-            DiagnosticsLog.shared.record(
+            diagnostics.record(
                 "suggestion-suppressed",
                 metadata: ["reason": SceneSuggestionPolicy.SuppressionReason.promptInjection.rawValue]
             )
+            recordCloudPauseSkipped(kind: kind, reason: .sceneSuppressed)
             return .silence(reason: .promptInjectionScene, opportunityID: opportunityID)
         }
 
         switch kind {
         case .emptyCursor:
-            if let reason = SceneSuggestionPolicy.suppressionReason(
+            guard let scrubbedScene else {
+                recordCloudPauseSkipped(kind: kind, reason: .sceneMissing)
+                return .silence(reason: .noIncomingTurn, opportunityID: opportunityID)
+            }
+            if let reason = CloudPausePolicy.emptyCursorSuppressionReason(
                 scene: scrubbedScene,
-                textBeforeCursor: "",
                 options: productProfile.sceneSuggestionOptions
             ) {
-                DiagnosticsLog.shared.record(
+                diagnostics.record(
                     "suggestion-suppressed",
                     metadata: ["reason": reason.rawValue]
                 )
+                recordCloudPauseSkipped(kind: kind, reason: .sceneSuppressed)
                 return .silence(reason: SuggestionDecisionReason(scene: reason), opportunityID: opportunityID)
             }
             guard CloudPausePolicy.isActionableEmptyCursorScene(scrubbedScene) else {
+                recordCloudPauseSkipped(kind: kind, reason: .sceneNotActionable)
                 return .silence(reason: .noIncomingTurn, opportunityID: opportunityID)
             }
         case .pauseEscalation:
@@ -876,10 +933,11 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 textBeforeCursor: completionRequest.context,
                 options: productProfile.sceneSuggestionOptions
             ) {
-                DiagnosticsLog.shared.record(
+                diagnostics.record(
                     "suggestion-suppressed",
                     metadata: ["reason": reason.rawValue]
                 )
+                recordCloudPauseSkipped(kind: kind, reason: .sceneSuppressed)
                 return .silence(reason: SuggestionDecisionReason(scene: reason), opportunityID: opportunityID)
             }
         case .standard:
@@ -914,10 +972,29 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 generatorMilliseconds: generatorMilliseconds
             )
         }
-        guard !secureEventInputChecker(),
-              cloudPauseGate?() == true,
-              screenMemoryToggleGate?() ?? true,
+        guard !secureEventInputChecker() else {
+            recordCloudPauseSkipped(kind: kind, reason: .secureInput)
+            return .silence(
+                reason: .suggestionsPaused,
+                opportunityID: opportunityID,
+                register: register,
+                generated: rawCandidate?.isEmpty == false,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+        guard cloudPauseGate?() == true else {
+            recordCloudPauseSkipped(kind: kind, reason: .off)
+            return .silence(
+                reason: .suggestionsPaused,
+                opportunityID: opportunityID,
+                register: register,
+                generated: rawCandidate?.isEmpty == false,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+        guard screenMemoryToggleGate?() ?? true,
               suggestionsGate?() ?? true else {
+            recordCloudPauseSkipped(kind: kind, reason: .paused)
             return .silence(
                 reason: .suggestionsPaused,
                 opportunityID: opportunityID,
@@ -927,6 +1004,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             )
         }
         guard targetIsCurrent() else {
+            recordCloudPauseSkipped(kind: kind, reason: .targetChanged)
             return .silence(
                 reason: .fieldTargetLost,
                 opportunityID: opportunityID,
@@ -938,6 +1016,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
 
         guard let rawCandidate,
               !rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            recordCloudPauseSkipped(kind: kind, reason: .providerEmpty)
             return .silence(
                 reason: .emptyOutput,
                 opportunityID: opportunityID,
@@ -950,6 +1029,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         // the cloud model (angle brackets, bracketed/parenthesized redacted tags,
         // or `redacted:` prefixes).
         guard !CloudPausePolicy.containsRedactionLeak(rawCandidate) else {
+            recordCloudPauseSkipped(kind: kind, reason: .redactionLeak)
             return .silence(
                 reason: .unsafeCharacter,
                 opportunityID: opportunityID,
@@ -978,6 +1058,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         case let .accepted(suggestion):
             cleanedSuggestion = suggestion
         case let .rejected(reason):
+            recordCloudPauseSkipped(kind: kind, reason: .cleanedEmpty)
             return .silence(
                 reason: SuggestionDecisionReason(cleaner: reason),
                 opportunityID: opportunityID,
@@ -992,6 +1073,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             scene: scene,
             profile: productProfile
         ) {
+            recordCloudPauseSkipped(kind: kind, reason: .sceneEcho)
             return .silence(
                 reason: .sceneEcho,
                 opportunityID: opportunityID,
@@ -1015,6 +1097,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             additionalSources: groundingSnippets,
             mode: groundingMode
         ) {
+            recordCloudPauseSkipped(kind: kind, reason: .unsupportedFact)
             return .silence(
                 reason: .unsupportedFact,
                 opportunityID: opportunityID,
@@ -1026,6 +1109,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
 
         let served = Self.servedText(cleanedSuggestion.visibleText, midWord: false)
         guard !served.isEmpty else {
+            recordCloudPauseSkipped(kind: kind, reason: .cleanedEmpty)
             return .silence(
                 reason: .emptyOutput,
                 opportunityID: opportunityID,

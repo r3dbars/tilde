@@ -70,6 +70,12 @@ public enum DiagnosticsMetadataRedactor {
         // `cloud-pause-timing`'s outcome vocabulary (`CodexCloudPauseClient`):
         // fixed status tokens only, never prompt or completion text.
         "completed", "empty", "cancelled", "superseded", "cli-missing", "unavailable", "off",
+        // `cloud-pause-skipped`'s reason vocabulary (`GhostBrainServerHost`):
+        // fixed gate/filter tokens only, never prompt, scene, or completion text.
+        "paused", "target-missing", "scene-missing", "scene-sensitive",
+        "scene-not-actionable", "scene-suppressed", "empty-context",
+        "provider-empty", "redaction-leak", "cleaned-empty", "scene-echo",
+        "unsupported-fact", "target-changed",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {

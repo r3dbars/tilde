@@ -141,6 +141,68 @@ struct CloudPausePolicyTests {
         #expect(!CloudPausePolicy.isActionableEmptyCursorScene(titleInjection))
     }
 
+    @Test("Empty-cursor suppression allows unanswered declarative messages while rejecting closures, choices, injections, and multi-questions")
+    func emptyCursorSuppressionPolicy() {
+        // Speculative 250 ms prefetch + 500 ms reveal gate constants
+        #expect(CloudPausePolicy.pauseEscalationPrefetchDelayNanoseconds == 250_000_000)
+        #expect(CloudPausePolicy.pauseEscalationMinimumRevealAgeNanoseconds == 500_000_000)
+
+        // Declarative unanswered incoming messages -> allowed (nil suppression)
+        for text in [
+            "Running 5 mins late, grabbing coffee first",
+            "Just pushed the build",
+            "Landed in Austin, heading to the hotel now.",
+        ] {
+            let scene = ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: text)],
+                referenceSnippets: []
+            )
+            #expect(CloudPausePolicy.emptyCursorSuppressionReason(scene: scene) == nil)
+            #expect(CloudPausePolicy.isActionableEmptyCursorScene(scene))
+        }
+
+        // Short closures (both with and without an earlier visible self turn) -> resolvedConversation
+        for closure in ["Thanks!", "Thanks, see you then!", "Sounds good", "Got it", "See you then!"] {
+            let standalone = ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: closure)],
+                referenceSnippets: []
+            )
+            #expect(CloudPausePolicy.emptyCursorSuppressionReason(scene: standalone) == .resolvedConversation)
+
+            let afterSelf = ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Sent over the doc."),
+                    ScreenScene.ConversationTurn(speaker: .other, text: closure),
+                ],
+                referenceSnippets: []
+            )
+            #expect(CloudPausePolicy.emptyCursorSuppressionReason(scene: afterSelf) == .resolvedConversation)
+        }
+
+        // Ambiguous choice, prompt injection, and extended multiple-questions / ambiguous-reference stay suppressed
+        let choiceScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: "Do you prefer Tuesday or Wednesday?")],
+            referenceSnippets: []
+        )
+        #expect(CloudPausePolicy.emptyCursorSuppressionReason(scene: choiceScene) == .ambiguousChoice)
+
+        let multiQScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: "When should we meet? Where should we go?")],
+            referenceSnippets: []
+        )
+        #expect(
+            CloudPausePolicy.emptyCursorSuppressionReason(
+                scene: multiQScene,
+                options: SceneSuggestionPolicy.Options(extendedOrdinarySilenceGate: true)
+            ) == .multipleQuestions
+        )
+    }
+
     // MARK: - Prefix-slice survival
 
     @Test("Prefix slice returns unchanged suggestion when context has not moved")

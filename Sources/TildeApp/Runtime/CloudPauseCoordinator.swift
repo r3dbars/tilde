@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import TildeCore
 
@@ -160,9 +161,14 @@ actor CloudPauseCoordinator {
             return nil
         }
 
+        let scopeKey = Self.makeScopeKey(
+            appBundleIdentifier: request.appBundleIdentifier,
+            scene: request.scrubbedScene
+        )
         let result = await codexClient.complete(
             prompt: prompt,
-            timeoutNanoseconds: turnTimeoutNanoseconds
+            timeoutNanoseconds: turnTimeoutNanoseconds,
+            scopeKey: scopeKey
         )
         guard isEnabled() else {
             await stop()
@@ -218,5 +224,23 @@ actor CloudPauseCoordinator {
             return joined
         }
         return String(joined.suffix(maxRetrievalQueryCharacters))
+    }
+
+    /// Privacy-safe SHA-256 scope key built from `appBundleIdentifier` and
+    /// scrubbed `scene.windowTitle` so warm Codex threads stay strictly isolated
+    /// per `(app, window)` while raw window titles never leave as identifiers
+    /// or diagnostics.
+    static func makeScopeKey(
+        appBundleIdentifier: String?,
+        scene: ScreenScene.Scene?
+    ) -> String? {
+        guard let app = appBundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !app.isEmpty else {
+            return nil
+        }
+        let title = scene?.windowTitle ?? ""
+        let raw = "\(app)|\(title)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 }
