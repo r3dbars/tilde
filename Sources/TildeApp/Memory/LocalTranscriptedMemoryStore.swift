@@ -1,0 +1,793 @@
+import CryptoKit
+import Foundation
+import TildeCore
+
+/// Summary counts from an incremental Transcripted memory refresh (privacy-safe: counts only).
+struct TranscriptedMemoryRefreshStats: Equatable, Sendable {
+    let scannedFiles: Int
+    let reparsedFiles: Int
+    let skippedUnchangedFiles: Int
+    let removedFiles: Int
+    let totalChunks: Int
+    let embeddedChunks: Int
+}
+
+/// On-device incremental index & retrieval actor over local Transcripted Markdown captures
+/// (`~/Library/Application Support/Transcripted/captures/{meetings,dictations,writing}`).
+///
+/// Privacy & storage invariants:
+/// - All chunks are scrubbed via `SecretRules.scrub(..., config: .forPersistence)` before
+///   persisting AND re-scrubbed fail-closed by `SemanticMemoryRanker` on retrieval.
+/// - Persisted index (`index.bin`) lives strictly in owner-only storage (`0700` dir,
+///   `0600` file) managed through `SecureLocalStorage` (symlink-safe atomic rename).
+/// - Personal writing and raw file paths are never printed or logged.
+actor LocalTranscriptedMemoryStore {
+    static let defaultMaxIndexedFiles = 500
+    static let defaultMaxIndexedChunks = 4_000
+    static let defaultMaxFileBytes: Int64 = 2 * 1024 * 1024
+    static let defaultLiveQueryEmbedTimeout: Duration = .milliseconds(150)
+    static let defaultIndexingEmbedTimeout: Duration = .seconds(5)
+
+    private static let indexFileName = "index.bin"
+    private static let binaryMagic: [UInt8] = Array("TLDM".utf8)
+    private static let binaryFormatVersion: UInt32 = 1
+    private static let maxManifestJSONBytes = 32 * 1024 * 1024
+    private static let maxEmbeddingDimension = 16_384
+
+    // MARK: - Persistence Models
+
+    private struct PersistedChunkEntry: Codable, Equatable, Sendable {
+        let chunk: TranscriptedMemoryChunk
+        let vectorSlot: Int?
+    }
+
+    private struct PersistedFileEntry: Codable, Equatable, Sendable {
+        let pathHash: String
+        let sourceKind: TranscriptedSourceKind
+        let mtimeSeconds: Int64
+        let mtimeNanoseconds: Int64
+        let size: Int64
+        let chunks: [PersistedChunkEntry]
+    }
+
+    private struct PersistedManifest: Codable, Equatable, Sendable {
+        let version: Int
+        let files: [PersistedFileEntry]
+    }
+
+    private struct InMemoryFileRecord: Sendable {
+        let pathHash: String
+        let sourceKind: TranscriptedSourceKind
+        let mtimeSeconds: Int64
+        let mtimeNanoseconds: Int64
+        let size: Int64
+        var items: [IndexedMemoryChunk]
+    }
+
+    private struct ScannedFile: Sendable {
+        let url: URL
+        let relativePath: String
+        let pathHash: String
+        let sourceKind: TranscriptedSourceKind
+        let mtimeSeconds: Int64
+        let mtimeNanoseconds: Int64
+        let size: Int64
+    }
+
+    // MARK: - State
+
+    let capturesDirectory: URL
+    let indexDirectory: URL
+
+    private let embeddingClient: (any LocalEmbeddingProviding)?
+    private let maxIndexedFiles: Int
+    private let maxIndexedChunks: Int
+    private let liveQueryEmbedTimeout: Duration
+    private let indexingEmbedTimeout: Duration
+    private let nowProvider: @Sendable () -> Date
+
+    private var fileRecords: [String: InMemoryFileRecord] = [:]
+    private var flatCandidates: [IndexedMemoryChunk] = []
+    private var hasAnyEmbeddings = false
+    private var hasLoadedFromDisk = false
+    private var isCacheCleared = false
+    private var mutationEpoch: UInt64 = 0
+    private var activeRefreshTask: Task<TranscriptedMemoryRefreshStats, Never>?
+
+    init(
+        capturesDirectory: URL = LocalTranscriptedMemoryStore.defaultCapturesDirectory(),
+        indexDirectory: URL = LocalTranscriptedMemoryStore.defaultIndexDirectory(),
+        embeddingClient: (any LocalEmbeddingProviding)? = nil,
+        maxIndexedFiles: Int = defaultMaxIndexedFiles,
+        maxIndexedChunks: Int = defaultMaxIndexedChunks,
+        liveQueryEmbedTimeout: Duration = defaultLiveQueryEmbedTimeout,
+        indexingEmbedTimeout: Duration = defaultIndexingEmbedTimeout,
+        nowProvider: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.capturesDirectory = capturesDirectory
+        self.indexDirectory = indexDirectory
+        self.embeddingClient = embeddingClient
+        self.maxIndexedFiles = max(1, maxIndexedFiles)
+        self.maxIndexedChunks = max(1, maxIndexedChunks)
+        self.liveQueryEmbedTimeout = liveQueryEmbedTimeout
+        self.indexingEmbedTimeout = indexingEmbedTimeout
+        self.nowProvider = nowProvider
+    }
+
+    static func defaultCapturesDirectory() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Transcripted/captures", isDirectory: true)
+    }
+
+    static func defaultIndexDirectory(profile: TildeProductProfile = .current) -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+            .appendingPathComponent(profile.supportDirectoryName, isDirectory: true)
+            .appendingPathComponent("TranscriptedMemory", isDirectory: true)
+    }
+
+    var indexFileURL: URL {
+        indexDirectory.appendingPathComponent(Self.indexFileName)
+    }
+
+    var indexedChunkCount: Int {
+        flatCandidates.count
+    }
+
+    var indexedFileCount: Int {
+        fileRecords.count
+    }
+
+    // MARK: - Public API
+
+    /// Non-blocking incremental scan over `{meetings,dictations,writing}`.
+    /// Coalesces concurrent calls if a refresh is already running.
+    func refreshIfNeeded() {
+        isCacheCleared = false
+        guard activeRefreshTask == nil else { return }
+        let epoch = mutationEpoch
+        activeRefreshTask = Task(priority: .utility) { [weak self] in
+            guard let self else {
+                return TranscriptedMemoryRefreshStats(
+                    scannedFiles: 0,
+                    reparsedFiles: 0,
+                    skippedUnchangedFiles: 0,
+                    removedFiles: 0,
+                    totalChunks: 0,
+                    embeddedChunks: 0
+                )
+            }
+            return await self.performRefresh(expectedEpoch: epoch)
+        }
+    }
+
+    /// Runs (or awaits an in-flight) incremental refresh and returns privacy-safe counts.
+    @discardableResult
+    func refreshNow() async -> TranscriptedMemoryRefreshStats {
+        isCacheCleared = false
+        if let existing = activeRefreshTask {
+            return await existing.value
+        }
+        let epoch = mutationEpoch
+        let task = Task(priority: .utility) { [weak self] in
+            guard let self else {
+                return TranscriptedMemoryRefreshStats(
+                    scannedFiles: 0,
+                    reparsedFiles: 0,
+                    skippedUnchangedFiles: 0,
+                    removedFiles: 0,
+                    totalChunks: 0,
+                    embeddedChunks: 0
+                )
+            }
+            return await self.performRefresh(expectedEpoch: epoch)
+        }
+        activeRefreshTask = task
+        return await task.value
+    }
+
+    /// Retrieves up to `limit` scrubbed, deduplicated memory snippets matching `query`.
+    /// Embeds `query` within `liveQueryEmbedTimeout` (`<= 150 ms`) and seamlessly falls back
+    /// to `<5 ms` BM25 + recency ranking when embeddings are unavailable or time out.
+    func retrieve(
+        query: String,
+        limit: Int = 4,
+        maxTotalCharacters: Int = 1_200
+    ) async -> [RetrievedMemorySnippet] {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty, limit > 0 else { return [] }
+
+        if !hasLoadedFromDisk && !isCacheCleared {
+            loadFromDiskIfPresent()
+        }
+
+        let candidates = flatCandidates
+        guard !candidates.isEmpty else { return [] }
+
+        let scrubbedQuery = SecretRules.scrub(trimmedQuery, config: .forPersistence).clean
+        guard !scrubbedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return []
+        }
+
+        var queryEmbedding: [Float]?
+        if hasAnyEmbeddings, let client = embeddingClient {
+            queryEmbedding = await client.embed(scrubbedQuery, timeout: liveQueryEmbedTimeout)
+        }
+
+        let referenceDateISO = SemanticMemoryRanker.utcDateISO(for: nowProvider())
+        let policy = SemanticMemoryRanker.Policy(
+            topK: limit,
+            maxTotalCharacters: maxTotalCharacters
+        )
+        return SemanticMemoryRanker.rank(
+            query: scrubbedQuery,
+            queryEmbedding: queryEmbedding,
+            candidates: candidates,
+            referenceDateISO: referenceDateISO,
+            policy: policy
+        )
+    }
+
+    /// Cancels any in-flight refresh, clears all in-memory chunks/vectors, and stops any
+    /// managed embedding helper. Leaves the on-disk index untouched (for toggle-off).
+    func stopAndClearMemoryCache() async {
+        mutationEpoch &+= 1
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
+        fileRecords.removeAll()
+        flatCandidates.removeAll()
+        hasAnyEmbeddings = false
+        hasLoadedFromDisk = false
+        isCacheCleared = true
+        await embeddingClient?.stop()
+    }
+
+    /// Full privacy wipe: stops helper, clears memory, and removes all persisted index files.
+    func deleteIndex() async {
+        await stopAndClearMemoryCache()
+        removePersistedFiles()
+    }
+
+    // MARK: - Incremental Indexing Pipeline
+
+    private func performRefresh(expectedEpoch: UInt64) async -> TranscriptedMemoryRefreshStats {
+        defer {
+            if mutationEpoch == expectedEpoch {
+                activeRefreshTask = nil
+            }
+        }
+
+        if !hasLoadedFromDisk {
+            loadFromDiskIfPresent()
+        }
+
+        let capturesRoot = capturesDirectory
+        let fileCap = maxIndexedFiles
+        let scanned = await Task.detached(priority: .utility) {
+            Self.scanCaptureFiles(in: capturesRoot, limit: fileCap)
+        }.value
+
+        guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+            return emptyStats()
+        }
+
+        let scannedHashes = Set(scanned.map(\.pathHash))
+        let existingRecords = fileRecords
+        let removedKeys = existingRecords.keys.filter { !scannedHashes.contains($0) }
+        let removedCount = removedKeys.count
+
+        var nextRecords: [String: InMemoryFileRecord] = [:]
+        var reparsedCount = 0
+        var skippedCount = 0
+        var remainingChunkBudget = maxIndexedChunks
+        var didMutate = removedCount > 0 || !FileManager.default.fileExists(atPath: indexFileURL.path)
+
+        for file in scanned {
+            guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+                return emptyStats()
+            }
+            guard remainingChunkBudget > 0 else { break }
+
+            if let existing = existingRecords[file.pathHash],
+               existing.mtimeSeconds == file.mtimeSeconds,
+               existing.mtimeNanoseconds == file.mtimeNanoseconds,
+               existing.size == file.size,
+               existing.sourceKind == file.sourceKind {
+                skippedCount += 1
+                var reusedItems = Array(existing.items.prefix(remainingChunkBudget))
+
+                // If embeddings were previously unavailable, backfill them when an embedder is online
+                // without re-parsing the unchanged file.
+                if let client = embeddingClient,
+                   reusedItems.contains(where: { $0.embedding == nil }) {
+                    let missingIndices = reusedItems.indices.filter { reusedItems[$0].embedding == nil }
+                    let missingTexts = missingIndices.map { reusedItems[$0].chunk.text }
+                    let vectors = await client.embedBatch(missingTexts, timeout: indexingEmbedTimeout)
+                    guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+                        return emptyStats()
+                    }
+                    for (offset, itemIndex) in missingIndices.enumerated() where offset < vectors.count {
+                        if let vector = vectors[offset] {
+                            reusedItems[itemIndex] = IndexedMemoryChunk(
+                                chunk: reusedItems[itemIndex].chunk,
+                                embedding: vector
+                            )
+                            didMutate = true
+                        }
+                    }
+                }
+
+                nextRecords[file.pathHash] = InMemoryFileRecord(
+                    pathHash: file.pathHash,
+                    sourceKind: file.sourceKind,
+                    mtimeSeconds: file.mtimeSeconds,
+                    mtimeNanoseconds: file.mtimeNanoseconds,
+                    size: file.size,
+                    items: reusedItems
+                )
+                remainingChunkBudget -= reusedItems.count
+                continue
+            }
+
+            // New or modified file: read and chunk off-actor, then optionally embed.
+            reparsedCount += 1
+            didMutate = true
+
+            let chunks = await Task.detached(priority: .utility) {
+                Self.readAndChunkFile(file)
+            }.value
+
+            guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+                return emptyStats()
+            }
+
+            let boundedChunks = Array(chunks.prefix(remainingChunkBudget))
+            var indexedItems: [IndexedMemoryChunk] = []
+            indexedItems.reserveCapacity(boundedChunks.count)
+
+            if let client = embeddingClient, !boundedChunks.isEmpty {
+                let vectors = await client.embedBatch(
+                    boundedChunks.map(\.text),
+                    timeout: indexingEmbedTimeout
+                )
+                guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+                    return emptyStats()
+                }
+                for (index, chunk) in boundedChunks.enumerated() {
+                    let vector = index < vectors.count ? vectors[index] : nil
+                    indexedItems.append(IndexedMemoryChunk(chunk: chunk, embedding: vector))
+                }
+            } else {
+                indexedItems = boundedChunks.map { IndexedMemoryChunk(chunk: $0, embedding: nil) }
+            }
+
+            nextRecords[file.pathHash] = InMemoryFileRecord(
+                pathHash: file.pathHash,
+                sourceKind: file.sourceKind,
+                mtimeSeconds: file.mtimeSeconds,
+                mtimeNanoseconds: file.mtimeNanoseconds,
+                size: file.size,
+                items: indexedItems
+            )
+            remainingChunkBudget -= indexedItems.count
+        }
+
+        guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+            return emptyStats()
+        }
+
+        fileRecords = nextRecords
+        rebuildFlatCandidates()
+
+        if didMutate {
+            persistToDisk()
+        }
+
+        let embeddedCount = flatCandidates.reduce(into: 0) { count, item in
+            if item.embedding != nil { count += 1 }
+        }
+        return TranscriptedMemoryRefreshStats(
+            scannedFiles: scanned.count,
+            reparsedFiles: reparsedCount,
+            skippedUnchangedFiles: skippedCount,
+            removedFiles: removedCount,
+            totalChunks: flatCandidates.count,
+            embeddedChunks: embeddedCount
+        )
+    }
+
+    private func rebuildFlatCandidates() {
+        let orderedRecords = fileRecords.values.sorted { lhs, rhs in
+            if lhs.mtimeSeconds != rhs.mtimeSeconds {
+                return lhs.mtimeSeconds > rhs.mtimeSeconds
+            }
+            if lhs.mtimeNanoseconds != rhs.mtimeNanoseconds {
+                return lhs.mtimeNanoseconds > rhs.mtimeNanoseconds
+            }
+            return lhs.pathHash < rhs.pathHash
+        }
+
+        var flattened: [IndexedMemoryChunk] = []
+        flattened.reserveCapacity(min(maxIndexedChunks, orderedRecords.reduce(0) { $0 + $1.items.count }))
+        var anyVectors = false
+
+        for record in orderedRecords {
+            for item in record.items {
+                guard flattened.count < maxIndexedChunks else { break }
+                if item.embedding != nil { anyVectors = true }
+                flattened.append(item)
+            }
+            if flattened.count >= maxIndexedChunks { break }
+        }
+
+        flatCandidates = flattened
+        hasAnyEmbeddings = anyVectors
+    }
+
+    private func emptyStats() -> TranscriptedMemoryRefreshStats {
+        TranscriptedMemoryRefreshStats(
+            scannedFiles: 0,
+            reparsedFiles: 0,
+            skippedUnchangedFiles: 0,
+            removedFiles: 0,
+            totalChunks: flatCandidates.count,
+            embeddedChunks: flatCandidates.filter { $0.embedding != nil }.count
+        )
+    }
+
+    // MARK: - Capture Directory Scanner
+
+    private static func scanCaptureFiles(in capturesDirectory: URL, limit: Int) -> [ScannedFile] {
+        let fm = FileManager.default
+        var results: [ScannedFile] = []
+
+        for sourceKind in TranscriptedSourceKind.allCases {
+            let laneURL = capturesDirectory.appendingPathComponent(
+                sourceKind.captureDirectoryName,
+                isDirectory: true
+            )
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: laneURL.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            guard let enumerator = fm.enumerator(
+                at: laneURL,
+                includingPropertiesForKeys: [
+                    .isRegularFileKey,
+                    .isSymbolicLinkKey,
+                    .fileSizeKey,
+                ],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else {
+                continue
+            }
+
+            let laneBasePath = laneURL.standardizedFileURL.path
+            for case let fileURL as URL in enumerator {
+                guard fileURL.pathExtension.lowercased() == "md" else { continue }
+                guard let resourceValues = try? fileURL.resourceValues(
+                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+                ),
+                resourceValues.isSymbolicLink != true,
+                resourceValues.isRegularFile == true else {
+                    continue
+                }
+
+                // Use `lstat` directly to obtain sub-second mtime and double-check non-symlink regular file.
+                var info = stat()
+                guard lstat(fileURL.path, &info) == 0,
+                      info.st_mode & S_IFMT == S_IFREG,
+                      info.st_size > 0,
+                      info.st_size <= defaultMaxFileBytes else {
+                    continue
+                }
+
+                let fullPath = fileURL.standardizedFileURL.path
+                let suffix: String
+                if fullPath.hasPrefix(laneBasePath + "/") {
+                    suffix = String(fullPath.dropFirst(laneBasePath.count + 1))
+                } else {
+                    suffix = fileURL.lastPathComponent
+                }
+                let relativePath = "\(sourceKind.captureDirectoryName)/\(suffix)"
+                let hash = sha256Hex(relativePath)
+
+                results.append(
+                    ScannedFile(
+                        url: fileURL,
+                        relativePath: relativePath,
+                        pathHash: hash,
+                        sourceKind: sourceKind,
+                        mtimeSeconds: Int64(info.st_mtimespec.tv_sec),
+                        mtimeNanoseconds: Int64(info.st_mtimespec.tv_nsec),
+                        size: Int64(info.st_size)
+                    )
+                )
+            }
+        }
+
+        // Keep newest files first, deterministic tie-break on pathHash.
+        results.sort { lhs, rhs in
+            if lhs.mtimeSeconds != rhs.mtimeSeconds {
+                return lhs.mtimeSeconds > rhs.mtimeSeconds
+            }
+            if lhs.mtimeNanoseconds != rhs.mtimeNanoseconds {
+                return lhs.mtimeNanoseconds > rhs.mtimeNanoseconds
+            }
+            return lhs.pathHash < rhs.pathHash
+        }
+
+        if results.count > limit {
+            return Array(results.prefix(limit))
+        }
+        return results
+    }
+
+    private static func readAndChunkFile(_ file: ScannedFile) -> [TranscriptedMemoryChunk] {
+        // Open without following symlinks and verify regular file size before reading.
+        let fd = open(file.url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return [] }
+        defer { close(fd) }
+
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0,
+              info.st_size <= defaultMaxFileBytes else {
+            return []
+        }
+
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? handle.readToEnd(),
+              let markdown = String(data: data, encoding: .utf8) else {
+            return []
+        }
+
+        let fallbackDate = SemanticMemoryRanker.utcDateISO(
+            for: Date(timeIntervalSince1970: TimeInterval(file.mtimeSeconds))
+        )
+        return TranscriptedMemoryChunker.chunk(
+            markdown: markdown,
+            sourceKind: file.sourceKind,
+            documentIdentifier: file.relativePath,
+            fallbackDateISO: fallbackDate
+        )
+    }
+
+    private static func sha256Hex(_ value: String) -> String {
+        let digest = SHA256.hash(data: Data(value.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - Owner-Only Binary Persistence (`0700` dir / `0600` file)
+
+    private func persistToDisk() {
+        guard SecureLocalStorage.ensureOwnerOnlyDirectory(at: indexDirectory) else {
+            return
+        }
+
+        // Determine consistent embedding dimension (if any vectors exist).
+        var dimension = 0
+        var vectors: [[Float]] = []
+        var persistedFiles: [PersistedFileEntry] = []
+
+        let orderedRecords = fileRecords.values.sorted { $0.pathHash < $1.pathHash }
+        for record in orderedRecords {
+            var persistedChunks: [PersistedChunkEntry] = []
+            persistedChunks.reserveCapacity(record.items.count)
+            for item in record.items {
+                // Guarantee every persisted chunk is scrubbed before touching disk.
+                let scrubbed = SecretRules.scrub(item.chunk.text, config: .forPersistence)
+                let verify = SecretRules.scrub(scrubbed.clean, config: .forPersistence)
+                guard verify.findings.isEmpty else { continue }
+
+                let safeChunk = TranscriptedMemoryChunk(
+                    id: item.chunk.id,
+                    sourceKind: item.chunk.sourceKind,
+                    dateISO: item.chunk.dateISO,
+                    text: verify.clean,
+                    salientTerms: item.chunk.salientTerms,
+                    channel: item.chunk.channel
+                )
+
+                var slot: Int?
+                if let embedding = item.embedding,
+                   let normalized = SemanticMemoryRanker.l2Normalize(embedding),
+                   normalized.count <= Self.maxEmbeddingDimension {
+                    if dimension == 0 {
+                        dimension = normalized.count
+                    }
+                    if normalized.count == dimension {
+                        slot = vectors.count
+                        vectors.append(normalized)
+                    }
+                }
+                persistedChunks.append(PersistedChunkEntry(chunk: safeChunk, vectorSlot: slot))
+            }
+
+            persistedFiles.append(
+                PersistedFileEntry(
+                    pathHash: record.pathHash,
+                    sourceKind: record.sourceKind,
+                    mtimeSeconds: record.mtimeSeconds,
+                    mtimeNanoseconds: record.mtimeNanoseconds,
+                    size: record.size,
+                    chunks: persistedChunks
+                )
+            )
+        }
+
+        let manifest = PersistedManifest(
+            version: Int(Self.binaryFormatVersion),
+            files: persistedFiles
+        )
+        guard let jsonData = try? JSONEncoder().encode(manifest),
+              jsonData.count <= Self.maxManifestJSONBytes,
+              let jsonLength = UInt32(exactly: jsonData.count),
+              let dimU32 = UInt32(exactly: dimension),
+              let vecCountU32 = UInt32(exactly: vectors.count) else {
+            return
+        }
+
+        var payload = Data()
+        payload.reserveCapacity(20 + jsonData.count + vectors.count * dimension * 4)
+        payload.append(contentsOf: Self.binaryMagic)
+        appendUInt32LE(Self.binaryFormatVersion, to: &payload)
+        appendUInt32LE(jsonLength, to: &payload)
+        appendUInt32LE(dimU32, to: &payload)
+        payload.append(jsonData)
+        appendUInt32LE(vecCountU32, to: &payload)
+        for vector in vectors {
+            for value in vector {
+                appendUInt32LE(value.bitPattern, to: &payload)
+            }
+        }
+
+        let tempURL = indexDirectory.appendingPathComponent(".index.bin.tmp.\(UUID().uuidString)")
+        guard let handle = SecureLocalStorage.openFileForReadingAndAppending(at: tempURL) else {
+            return
+        }
+        do {
+            try handle.write(contentsOf: payload)
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            _ = SecureLocalStorage.removeOwnerOnlyFile(at: tempURL)
+            return
+        }
+
+        if !SecureLocalStorage.replaceOwnerOnlyFile(at: indexFileURL, with: tempURL) {
+            _ = SecureLocalStorage.removeOwnerOnlyFile(at: tempURL)
+        }
+    }
+
+    private func loadFromDiskIfPresent() {
+        hasLoadedFromDisk = true
+        guard let handle = SecureLocalStorage.openExistingFileForReading(at: indexFileURL) else {
+            return
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.readToEnd(),
+              let loaded = Self.decodeBinaryIndex(data) else {
+            return
+        }
+        fileRecords = loaded
+        rebuildFlatCandidates()
+    }
+
+    private static func decodeBinaryIndex(_ data: Data) -> [String: InMemoryFileRecord]? {
+        // Header: 4B magic + 4B version + 4B jsonLen + 4B dimension = 16 bytes, plus 4B vectorCount.
+        guard data.count >= 20 else { return nil }
+        guard Array(data.prefix(4)) == binaryMagic else { return nil }
+
+        let version = readUInt32LE(from: data, at: 4)
+        guard version == binaryFormatVersion else { return nil }
+
+        let jsonLength = Int(readUInt32LE(from: data, at: 8))
+        let dimension = Int(readUInt32LE(from: data, at: 12))
+        guard jsonLength > 0, jsonLength <= maxManifestJSONBytes,
+              dimension >= 0, dimension <= maxEmbeddingDimension else {
+            return nil
+        }
+
+        let jsonEnd = 16 + jsonLength
+        guard jsonEnd + 4 <= data.count else { return nil }
+
+        let jsonSlice = data.subdata(in: 16..<jsonEnd)
+        guard let manifest = try? JSONDecoder().decode(PersistedManifest.self, from: jsonSlice),
+              manifest.version == Int(binaryFormatVersion) else {
+            return nil
+        }
+
+        let vectorCount = Int(readUInt32LE(from: data, at: jsonEnd))
+        let floatSectionOffset = jsonEnd + 4
+
+        let (floatCount, overflow1) = vectorCount.multipliedReportingOverflow(by: dimension)
+        let (floatBytes, overflow2) = floatCount.multipliedReportingOverflow(by: 4)
+        guard !overflow1, !overflow2,
+              floatSectionOffset + floatBytes == data.count else {
+            return nil
+        }
+
+        var vectors: [[Float]?] = []
+        vectors.reserveCapacity(vectorCount)
+        if dimension > 0 && vectorCount > 0 {
+            var offset = floatSectionOffset
+            for _ in 0..<vectorCount {
+                var vec = [Float]()
+                vec.reserveCapacity(dimension)
+                for _ in 0..<dimension {
+                    let bits = readUInt32LE(from: data, at: offset)
+                    vec.append(Float(bitPattern: bits))
+                    offset += 4
+                }
+                vectors.append(SemanticMemoryRanker.l2Normalize(vec))
+            }
+        }
+
+        var records: [String: InMemoryFileRecord] = [:]
+        records.reserveCapacity(manifest.files.count)
+        for file in manifest.files {
+            var items: [IndexedMemoryChunk] = []
+            items.reserveCapacity(file.chunks.count)
+            for entry in file.chunks {
+                // Re-verify scrubbing on load so tampered/stale disk entries never slip through.
+                let first = SecretRules.scrub(entry.chunk.text, config: .forPersistence)
+                let second = SecretRules.scrub(first.clean, config: .forPersistence)
+                guard second.findings.isEmpty else { continue }
+                let safeChunk = TranscriptedMemoryChunk(
+                    id: entry.chunk.id,
+                    sourceKind: entry.chunk.sourceKind,
+                    dateISO: entry.chunk.dateISO,
+                    text: second.clean,
+                    salientTerms: entry.chunk.salientTerms,
+                    channel: entry.chunk.channel
+                )
+                let vector: [Float]?
+                if let slot = entry.vectorSlot, slot >= 0, slot < vectors.count {
+                    vector = vectors[slot]
+                } else {
+                    vector = nil
+                }
+                items.append(IndexedMemoryChunk(chunk: safeChunk, embedding: vector))
+            }
+            records[file.pathHash] = InMemoryFileRecord(
+                pathHash: file.pathHash,
+                sourceKind: file.sourceKind,
+                mtimeSeconds: file.mtimeSeconds,
+                mtimeNanoseconds: file.mtimeNanoseconds,
+                size: file.size,
+                items: items
+            )
+        }
+        return records
+    }
+
+    private func removePersistedFiles() {
+        _ = SecureLocalStorage.removeOwnerOnlyFile(at: indexFileURL)
+        if let contents = try? FileManager.default.contentsOfDirectory(
+            at: indexDirectory,
+            includingPropertiesForKeys: nil
+        ) {
+            for item in contents where item.lastPathComponent.hasPrefix(".index.bin.tmp.") {
+                _ = SecureLocalStorage.removeOwnerOnlyFile(at: item)
+            }
+        }
+        _ = rmdir(indexDirectory.path)
+    }
+
+    private func appendUInt32LE(_ value: UInt32, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func readUInt32LE(from data: Data, at offset: Int) -> UInt32 {
+        let base = data.startIndex + offset
+        let b0 = UInt32(data[base])
+        let b1 = UInt32(data[base + 1]) << 8
+        let b2 = UInt32(data[base + 2]) << 16
+        let b3 = UInt32(data[base + 3]) << 24
+        return b0 | b1 | b2 | b3
+    }
+}

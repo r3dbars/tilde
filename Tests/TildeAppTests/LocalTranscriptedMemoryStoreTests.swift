@@ -1,0 +1,445 @@
+import Foundation
+import Testing
+@testable import TildeApp
+@testable import TildeCore
+
+/// Deterministic in-memory mock embedding provider for unit tests.
+private actor MockEmbeddingProvider: LocalEmbeddingProviding {
+    private var shouldFail: Bool
+    private var delay: Duration
+    private(set) var singleCallCount = 0
+    private(set) var batchCallCount = 0
+    private(set) var embeddedTextCount = 0
+    private(set) var stopCallCount = 0
+
+    init(shouldFail: Bool = false, delay: Duration = .zero) {
+        self.shouldFail = shouldFail
+        self.delay = delay
+    }
+
+    func setShouldFail(_ fail: Bool) {
+        shouldFail = fail
+    }
+
+    func embed(_ text: String, timeout: Duration) async -> [Float]? {
+        singleCallCount += 1
+        if delay > .zero {
+            if delay > timeout {
+                try? await Task.sleep(for: timeout)
+                return nil
+            }
+            try? await Task.sleep(for: delay)
+        }
+        guard !shouldFail else { return nil }
+        embeddedTextCount += 1
+        return Self.syntheticVector(for: text)
+    }
+
+    func embedBatch(_ texts: [String], timeout: Duration) async -> [[Float]?] {
+        batchCallCount += 1
+        if shouldFail {
+            return Array(repeating: nil, count: texts.count)
+        }
+        var output: [[Float]?] = []
+        output.reserveCapacity(texts.count)
+        for text in texts {
+            embeddedTextCount += 1
+            output.append(Self.syntheticVector(for: text))
+        }
+        return output
+    }
+
+    func stop() async {
+        stopCallCount += 1
+    }
+
+    /// Maps topic buckets onto orthogonal 4-D unit vectors so semantic ranking is deterministic.
+    static func syntheticVector(for text: String) -> [Float] {
+        let lower = text.lowercased()
+        var vec: [Float] = [0.05, 0.05, 0.05, 0.05]
+        if lower.contains("kubernetes") || lower.contains("deployment") || lower.contains("staging") {
+            vec[0] += 1.0
+        }
+        if lower.contains("austin") || lower.contains("flight") || lower.contains("conference") {
+            vec[1] += 1.0
+        }
+        if lower.contains("podcast") || lower.contains("microphone") || lower.contains("recording") {
+            vec[2] += 1.0
+        }
+        if lower.contains("sourdough") || lower.contains("coffee") || lower.contains("grocery") {
+            vec[3] += 1.0
+        }
+        return SemanticMemoryRanker.l2Normalize(vec) ?? [1, 0, 0, 0]
+    }
+}
+
+private struct TempMemoryFixture {
+    let rootURL: URL
+    let capturesURL: URL
+    let indexURL: URL
+
+    init() throws {
+        // Foundation's `resolvingSymlinksInPath()` strips `/private` on macOS,
+        // leaving `/var` (a symlink) which `SecureLocalStorage`'s `O_NOFOLLOW`
+        // traversal intentionally rejects. Resolve the temp root via POSIX `realpath`.
+        let rawTempPath = FileManager.default.temporaryDirectory.path
+        let resolvedTempPath: String
+        if let cPath = realpath(rawTempPath, nil) {
+            resolvedTempPath = String(cString: cPath)
+            free(cPath)
+        } else {
+            resolvedTempPath = rawTempPath
+        }
+        let base = URL(fileURLWithPath: resolvedTempPath, isDirectory: true)
+        rootURL = base.appendingPathComponent("tilde-memory-test-\(UUID().uuidString)", isDirectory: true)
+        capturesURL = rootURL.appendingPathComponent("captures", isDirectory: true)
+        indexURL = rootURL.appendingPathComponent("TranscriptedMemory", isDirectory: true)
+
+        let fm = FileManager.default
+        for lane in ["meetings", "dictations", "writing"] {
+            try fm.createDirectory(
+                at: capturesURL.appendingPathComponent(lane, isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
+    }
+
+    @discardableResult
+    func writeCapture(lane: String, name: String, content: String) throws -> URL {
+        let url = capturesURL
+            .appendingPathComponent(lane, isDirectory: true)
+            .appendingPathComponent(name)
+        try Data(content.utf8).write(to: url, options: .atomic)
+        return url
+    }
+
+    func remove() {
+        try? FileManager.default.removeItem(at: rootURL)
+    }
+}
+
+@Suite("Local Transcripted semantic memory store and embedding client", .serialized)
+struct LocalTranscriptedMemoryStoreTests {
+    private static let fixedNow = Date(timeIntervalSince1970: 1_795_737_600) // 2026-11-27 UTC
+
+    @Test("Incremental refresh indexes fixtures, skips unchanged files, enforces 0700/0600 permissions, and scrubs persisted bytes")
+    func incrementalIndexingPermissionsAndScrubbing() async throws {
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-25-deploy.md",
+            content: """
+            ---
+            date: 2026-11-25
+            channel: Zoom
+            ---
+
+            ## Transcript
+            [00:00:10] Alex: We will run the Kubernetes staging deployment Thursday afternoon after the load test completes.
+            [00:00:35] Sam: Sounds great, never paste AKIAIOSFODNN7EXAMPLE or ops@example.com into the rollout notes.
+            """
+        )
+        try fixture.writeCapture(
+            lane: "dictations",
+            name: "2026-11-26-travel.md",
+            content: """
+            ---
+            date: 2026-11-26
+            ---
+
+            ## 09:00 — Austin trip
+            Confirm the Austin conference flight itinerary and call 415-555-2671 if the shuttle changes.
+            """
+        )
+        try fixture.writeCapture(
+            lane: "writing",
+            name: "2026-11-24-podcast.md",
+            content: """
+            ---
+            date: 2026-11-24
+            ---
+
+            Testing the dynamic podcast microphone gain staging before recording the engineering interview.
+            """
+        )
+
+        let mockEmbedder = MockEmbeddingProvider()
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: mockEmbedder,
+            nowProvider: { Self.fixedNow }
+        )
+
+        // First refresh: parses & embeds all 3 files.
+        let firstStats = await store.refreshNow()
+        #expect(firstStats.scannedFiles == 3)
+        #expect(firstStats.reparsedFiles == 3)
+        #expect(firstStats.skippedUnchangedFiles == 0)
+        #expect(firstStats.totalChunks >= 3)
+        #expect(firstStats.embeddedChunks == firstStats.totalChunks)
+
+        let embeddedAfterFirst = await mockEmbedder.embeddedTextCount
+        #expect(embeddedAfterFirst == firstStats.totalChunks)
+
+        // Verify strict owner-only permissions: 0700 directory, 0600 index file.
+        var dirStat = stat()
+        #expect(lstat(fixture.indexURL.path, &dirStat) == 0)
+        #expect(dirStat.st_mode & 0o7777 == 0o700)
+
+        let indexFile = await store.indexFileURL
+        var fileStat = stat()
+        #expect(lstat(indexFile.path, &fileStat) == 0)
+        #expect(fileStat.st_mode & 0o7777 == 0o600)
+
+        // Verify zero raw secrets or PII were persisted on disk.
+        let persistedBytes = try Data(contentsOf: indexFile)
+        let persistedText = String(decoding: persistedBytes, as: UTF8.self)
+        #expect(!persistedText.contains("AKIAIOSFODNN7EXAMPLE"))
+        #expect(!persistedText.contains("ops@example.com"))
+        #expect(!persistedText.contains("415-555-2671"))
+
+        // Second refresh with unchanged files: skips all 3 files and performs 0 new embeddings!
+        let secondStats = await store.refreshNow()
+        #expect(secondStats.scannedFiles == 3)
+        #expect(secondStats.reparsedFiles == 0)
+        #expect(secondStats.skippedUnchangedFiles == 3)
+        #expect(await mockEmbedder.embeddedTextCount == embeddedAfterFirst)
+
+        // Retrieve semantic match and verify results are scrubbed.
+        let results = await store.retrieve(query: "kubernetes staging rollout", limit: 2)
+        #expect(!results.isEmpty)
+        #expect(results[0].sourceKind == .meeting)
+        #expect(results[0].text.contains("Kubernetes"))
+        #expect(!results[0].text.contains("AKIAIOSFODNN7EXAMPLE"))
+        #expect(!results[0].text.contains("ops@example.com"))
+
+        // Modify 1 file: only that single file is re-parsed and re-embedded.
+        let travelURL = try fixture.writeCapture(
+            lane: "dictations",
+            name: "2026-11-26-travel.md",
+            content: """
+            ---
+            date: 2026-11-26
+            ---
+
+            ## 09:00 — Austin trip updated
+            Moved the Austin conference flight to Friday morning with a direct connection and airport lounge pass.
+            """
+        )
+        // Touch mtime forward by 2 seconds so filesystems with coarse mtime definitely register change.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(2)],
+            ofItemAtPath: travelURL.path
+        )
+
+        let thirdStats = await store.refreshNow()
+        #expect(thirdStats.reparsedFiles == 1)
+        #expect(thirdStats.skippedUnchangedFiles == 2)
+
+        // Cold-relaunch reload: a brand-new store instance reads persisted index.bin directly.
+        let relaunchedStore = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: mockEmbedder,
+            nowProvider: { Self.fixedNow }
+        )
+        let relaunchedResults = await relaunchedStore.retrieve(query: "austin conference flight", limit: 2)
+        #expect(!relaunchedResults.isEmpty)
+        #expect(relaunchedResults[0].text.contains("Friday morning"))
+
+        // Deleting a capture prunes its chunks on next refresh.
+        try FileManager.default.removeItem(at: travelURL)
+        let fourthStats = await store.refreshNow()
+        #expect(fourthStats.removedFiles == 1)
+        #expect(fourthStats.scannedFiles == 2)
+    }
+
+    @Test("Embedding failure falls back seamlessly to fast BM25 lexical ranking")
+    func embeddingFailureFallsBackToLexicalRanking() async throws {
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        try fixture.writeCapture(
+            lane: "writing",
+            name: "2026-11-26-compiler.md",
+            content: "Swift actor reentrancy guards prevent stale background tasks from writing after a privacy wipe."
+        )
+        try fixture.writeCapture(
+            lane: "dictations",
+            name: "2026-11-26-groceries.md",
+            content: "Buy sourdough bread, olive oil, roasted almonds, and espresso beans on the way home."
+        )
+
+        let failingEmbedder = MockEmbeddingProvider(shouldFail: true)
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: failingEmbedder,
+            nowProvider: { Self.fixedNow }
+        )
+
+        let stats = await store.refreshNow()
+        #expect(stats.totalChunks == 2)
+        #expect(stats.embeddedChunks == 0)
+
+        let results = await store.retrieve(query: "actor reentrancy privacy wipe", limit: 2)
+        #expect(results.count == 1)
+        #expect(results[0].text.contains("actor reentrancy"))
+    }
+
+    @Test("stopAndClearMemoryCache and deleteIndex wipe memory, stop helper, and delete persisted files")
+    func stopAndDeleteIndexPrivacyWipe() async throws {
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        try fixture.writeCapture(
+            lane: "writing",
+            name: "2026-11-26-plan.md",
+            content: "Drafting the quarterly security audit plan and local encryption verification steps."
+        )
+
+        let mockEmbedder = MockEmbeddingProvider()
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: mockEmbedder,
+            nowProvider: { Self.fixedNow }
+        )
+
+        _ = await store.refreshNow()
+        let indexFile = await store.indexFileURL
+        #expect(FileManager.default.fileExists(atPath: indexFile.path))
+        #expect(await store.indexedChunkCount == 1)
+
+        // stopAndClearMemoryCache wipes memory & stops embedder, while keeping disk file.
+        await store.stopAndClearMemoryCache()
+        #expect(await store.indexedChunkCount == 0)
+        #expect(await mockEmbedder.stopCallCount == 1)
+        #expect(await store.retrieve(query: "security audit").isEmpty)
+        #expect(FileManager.default.fileExists(atPath: indexFile.path))
+
+        // deleteIndex removes persisted index.bin from disk.
+        await store.deleteIndex()
+        #expect(await mockEmbedder.stopCallCount == 2)
+        #expect(!FileManager.default.fileExists(atPath: indexFile.path))
+    }
+
+    @Test("Ignores symlinked markdown files inside captures directory")
+    func ignoresSymlinkedCaptureFiles() async throws {
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        let outsideFile = fixture.rootURL.appendingPathComponent("outside-secret.md")
+        try Data("This external file outside captures must never be indexed by symlink traversal.".utf8)
+            .write(to: outsideFile)
+        let symlinkURL = fixture.capturesURL
+            .appendingPathComponent("writing", isDirectory: true)
+            .appendingPathComponent("sneaky.md")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: outsideFile)
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            nowProvider: { Self.fixedNow }
+        )
+        let stats = await store.refreshNow()
+        #expect(stats.scannedFiles == 0)
+        #expect(stats.totalChunks == 0)
+    }
+
+    // MARK: - LocalLlamaEmbeddingClient
+
+    @Test("LocalLlamaEmbeddingClient never puts API key in argv, stays loopback-only, and parses llama.cpp shapes")
+    func embeddingClientSecurityAndParsing() async throws {
+        let args = LocalLlamaEmbeddingClient.helperArguments(modelPath: "/tmp/model.gguf", port: 17_879)
+        #expect(args.contains("--embedding"))
+        #expect(args.contains("--no-webui"))
+        #expect(args.contains("127.0.0.1"))
+        #expect(args.contains("17879"))
+        #expect(!args.contains(where: { $0.lowercased().contains("api-key") || $0.contains("LLAMA_API_KEY") }))
+
+        // Disabled client never invokes network executor.
+        actor CallRecorder {
+            var count = 0
+            func record() { count += 1 }
+        }
+        let disabledRecorder = CallRecorder()
+        let disabledClient = LocalLlamaEmbeddingClient(
+            configuration: LocalLlamaEmbeddingConfiguration(enabled: false, manageSubprocess: false),
+            requestExecutor: { _ in
+                await disabledRecorder.record()
+                throw URLError(.cancelled)
+            }
+        )
+        let disabledResult = await disabledClient.embed("hello world", timeout: .milliseconds(100))
+        #expect(disabledResult == nil)
+        #expect(await disabledRecorder.count == 0)
+
+        // Enabled client sends Bearer header to loopback `/embedding` and normalizes returned vector.
+        actor RequestInspector {
+            var lastURL: URL?
+            var lastAuthHeader: String?
+            func capture(_ request: URLRequest) {
+                lastURL = request.url
+                lastAuthHeader = request.value(forHTTPHeaderField: "Authorization")
+            }
+        }
+        let inspector = RequestInspector()
+        let enabledClient = LocalLlamaEmbeddingClient(
+            configuration: LocalLlamaEmbeddingConfiguration(
+                enabled: true,
+                manageSubprocess: false,
+                port: 17_879,
+                apiKey: "test-bearer-secret"
+            ),
+            requestExecutor: { request in
+                await inspector.capture(request)
+                let body = Data(#"[{"index":0,"embedding":[[3.0,4.0]]}]"#.utf8)
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: nil
+                )!
+                return (body, response)
+            }
+        )
+
+        let vector = await enabledClient.embed("test query", timeout: .milliseconds(150))
+        #expect(await inspector.lastURL?.absoluteString == "http://127.0.0.1:17879/embedding")
+        #expect(await inspector.lastAuthHeader == "Bearer test-bearer-secret")
+        let unwrapped = try #require(vector)
+        #expect(unwrapped.count == 2)
+        #expect(abs(unwrapped[0] - 0.6) < 1e-5)
+        #expect(abs(unwrapped[1] - 0.8) < 1e-5)
+
+        // Parses alternative llama.cpp & OpenAI-shaped responses cleanly.
+        #expect(
+            LocalLlamaEmbeddingClient.parseSingleEmbedding(
+                from: Data(#"{"embedding":[1.0,2.0,3.0]}"#.utf8)
+            ) == [1.0, 2.0, 3.0]
+        )
+        #expect(
+            LocalLlamaEmbeddingClient.parseSingleEmbedding(
+                from: Data(#"{"data":[{"index":0,"embedding":[0.5,-0.5]}]}"#.utf8)
+            ) == [0.5, -0.5]
+        )
+
+        // Strict timeout returns nil promptly when executor stalls.
+        let slowClient = LocalLlamaEmbeddingClient(
+            configuration: LocalLlamaEmbeddingConfiguration(enabled: true, manageSubprocess: false),
+            requestExecutor: { _ in
+                try await Task.sleep(for: .seconds(5))
+                throw URLError(.timedOut)
+            }
+        )
+        let start = ContinuousClock.now
+        let timedOut = await slowClient.embed("slow query", timeout: .milliseconds(60))
+        let elapsed = ContinuousClock.now - start
+        #expect(timedOut == nil)
+        #expect(elapsed < .milliseconds(500))
+    }
+}

@@ -1,0 +1,548 @@
+import Foundation
+import Testing
+@testable import TildeCore
+
+@Suite("Transcripted semantic memory chunker, ranker, and cloud pause prompt")
+struct TranscriptedMemoryTests {
+    // MARK: - TranscriptedMemoryChunker
+
+    @Test("Strips YAML frontmatter, extracts ISO date and channel, and never leaks metadata keys")
+    func frontmatterStrippingAndMetadataExtraction() {
+        let markdown = """
+        ---
+        title: Weekly Engineering Sync
+        date: 2026-11-18T15:30:00Z
+        kind: meeting
+        channel: Zoom
+        ---
+
+        ## Summary
+        We agreed to move the search rollout to Thursday afternoon once the latency regression tests pass in continuous integration.
+        """
+
+        let chunks = TranscriptedMemoryChunker.chunk(
+            markdown: markdown,
+            sourceKind: nil,
+            documentIdentifier: "meetings/weekly-sync.md"
+        )
+
+        #expect(chunks.count == 1)
+        let first = chunks[0]
+        #expect(first.sourceKind == .meeting)
+        #expect(first.dateISO == "2026-11-18")
+        #expect(first.channel == "zoom")
+        #expect(!first.text.contains("title:"))
+        #expect(!first.text.contains("Weekly Engineering Sync"))
+        #expect(first.text.contains("Thursday afternoon"))
+        #expect(first.salientTerms.contains("thursday"))
+        #expect(first.salientTerms.contains("latency"))
+    }
+
+    @Test("Preserves speaker turn boundaries inside ## Transcript sections within 200-400 char chunks")
+    func meetingTranscriptPreservesSpeakerTurns() {
+        let markdown = """
+        ---
+        date: 2026-11-20
+        ---
+
+        ## Transcript
+        [00:01:02] Maya: Did we finalize the rollout schedule for the mobile beta release next Thursday afternoon?
+        [00:01:18] Jordan: Yes, engineering is freezing builds Wednesday night and publishing the TestFlight beta Thursday at two.
+        [00:01:40] Maya: Great, let's make sure the onboarding checklist mentions local permissions and offline fallback behavior clearly.
+        [00:02:05] Jordan: Agreed, I will update the release checklist and send the final staging link before the afternoon standup.
+        [00:02:30] Maya: Also check whether the telemetry dashboard stays completely disabled in offline builds so privacy checks pass.
+        """
+
+        let chunks = TranscriptedMemoryChunker.chunk(
+            markdown: markdown,
+            sourceKind: .meeting,
+            documentIdentifier: "meetings/2026-11-20-beta.md"
+        )
+
+        #expect(chunks.count >= 2)
+        for chunk in chunks {
+            #expect(chunk.sourceKind == .meeting)
+            #expect(chunk.dateISO == "2026-11-20")
+            #expect(chunk.text.count <= TranscriptedMemoryChunker.defaultTargetMaxCharacters)
+            // Every line in a transcript chunk should start cleanly on a speaker turn boundary.
+            for line in chunk.text.split(separator: "\n") {
+                #expect(line.hasPrefix("[00:"))
+            }
+        }
+    }
+
+    @Test("Preserves ## dictation entry boundaries and per-entry dates without merging across headings")
+    func dictationPreservesEntryBoundaries() {
+        let markdown = """
+        ---
+        date: 2026-11-10
+        ---
+
+        ## 2026-11-11 09:15 — Dentist reminder
+        Remember to confirm the Friday morning dental cleaning appointment before leaving for Austin.
+
+        ## 2026-11-12 16:40 — Compiler note
+        Investigate why Swift strict concurrency warnings spiked when refactoring the actor queue.
+        """
+
+        let chunks = TranscriptedMemoryChunker.chunk(
+            markdown: markdown,
+            sourceKind: .dictation,
+            documentIdentifier: "dictations/notes.md"
+        )
+
+        #expect(chunks.count == 2)
+        #expect(chunks[0].sourceKind == .dictation)
+        #expect(chunks[0].dateISO == "2026-11-11")
+        #expect(chunks[0].text.contains("dental cleaning"))
+        #expect(!chunks[0].text.contains("Swift strict concurrency"))
+
+        #expect(chunks[1].dateISO == "2026-11-12")
+        #expect(chunks[1].text.contains("Swift strict concurrency"))
+        #expect(!chunks[1].text.contains("dental cleaning"))
+    }
+
+    @Test("Drops empty, divider-only, and trivial chunks")
+    func dropsEmptyAndTrivialChunks() {
+        let markdown = """
+        ---
+        date: 2026-11-21
+        ---
+
+        ## Empty
+
+        ---
+
+        ok
+
+        This is a substantive paragraph discussing the distributed cache invalidation strategy for desktop clients.
+        """
+
+        let chunks = TranscriptedMemoryChunker.chunk(
+            markdown: markdown,
+            sourceKind: .writing,
+            documentIdentifier: "writing/cache-notes.md"
+        )
+
+        #expect(chunks.count == 1)
+        #expect(chunks[0].text.contains("distributed cache invalidation"))
+    }
+
+    @Test("Scrubs API keys, emails, phone numbers, cards, SSNs, and PEM blocks from chunks and salient terms")
+    func chunkerScrubsSecretsAndPII() {
+        let markdown = """
+        ---
+        date: 2026-11-22
+        channel: alice@example.com
+        ---
+
+        ## Notes
+        Send the deployment credentials AKIAIOSFODNN7EXAMPLE and sk-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP1234 to alice@example.com or call 415-555-2671 about the Thursday migration.
+
+        Also never store SSN 212-34-5678 or card 4111 1111 1111 1111 in the migration checklist notes.
+        """
+
+        let chunks = TranscriptedMemoryChunker.chunk(
+            markdown: markdown,
+            sourceKind: .writing,
+            documentIdentifier: "writing/migration.md"
+        )
+
+        #expect(!chunks.isEmpty)
+        let joined = chunks.map(\.text).joined(separator: "\n")
+        #expect(!joined.contains("AKIAIOSFODNN7EXAMPLE"))
+        #expect(!joined.contains("sk-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP1234"))
+        #expect(!joined.contains("alice@example.com"))
+        #expect(!joined.contains("415-555-2671"))
+        #expect(!joined.contains("212-34-5678"))
+        #expect(!joined.contains("4111 1111 1111 1111"))
+        #expect(joined.contains("\u{27E8}redacted:api-key\u{27E9}"))
+        #expect(joined.contains("\u{27E8}redacted:email\u{27E9}"))
+        #expect(joined.contains("\u{27E8}redacted:phone\u{27E9}"))
+
+        for chunk in chunks {
+            // Channel carrying an email must be dropped fail-closed.
+            #expect(chunk.channel == nil)
+            #expect(!chunk.salientTerms.contains("redacted"))
+            #expect(!chunk.salientTerms.contains("alice"))
+        }
+    }
+
+    @Test("Deterministic chunk IDs remain identical across repeated parses")
+    func deterministicChunkIDs() {
+        let md = "We decided to ship the offline indexing milestone before the holiday code freeze."
+        let first = TranscriptedMemoryChunker.chunk(
+            markdown: md,
+            sourceKind: .writing,
+            documentIdentifier: "writing/2026-11-22-milestone.md"
+        )
+        let second = TranscriptedMemoryChunker.chunk(
+            markdown: md,
+            sourceKind: .writing,
+            documentIdentifier: "writing/2026-11-22-milestone.md"
+        )
+
+        #expect(first == second)
+        #expect(first.first?.dateISO == "2026-11-22")
+    }
+
+    // MARK: - SemanticMemoryRanker
+
+    @Test("Hybrid ranker prefers high cosine similarity and boosts fresher memories via 30-day decay")
+    func hybridCosineAndRecencyRanking() {
+        let olderMatch = IndexedMemoryChunk(
+            chunk: TranscriptedMemoryChunk(
+                id: "old",
+                sourceKind: .meeting,
+                dateISO: "2026-08-01",
+                text: "Quarterly budget review confirmed cloud infrastructure limits for the autumn release.",
+                salientTerms: ["quarterly", "budget", "cloud", "infrastructure", "autumn", "release"]
+            ),
+            embedding: SemanticMemoryRanker.l2Normalize([0.95, 0.05, 0.0])
+        )
+        let fresherMatch = IndexedMemoryChunk(
+            chunk: TranscriptedMemoryChunk(
+                id: "fresh",
+                sourceKind: .meeting,
+                dateISO: "2026-11-26",
+                text: "Infrastructure team approved the updated cloud rollout window for Thursday afternoon.",
+                salientTerms: ["infrastructure", "approved", "cloud", "rollout", "thursday", "afternoon"]
+            ),
+            embedding: SemanticMemoryRanker.l2Normalize([0.95, 0.05, 0.0])
+        )
+        let unrelated = IndexedMemoryChunk(
+            chunk: TranscriptedMemoryChunk(
+                id: "unrelated",
+                sourceKind: .dictation,
+                dateISO: "2026-11-27",
+                text: "Pick up sourdough bread, olive oil, and espresso beans from the market.",
+                salientTerms: ["sourdough", "bread", "olive", "espresso", "beans", "market"]
+            ),
+            embedding: SemanticMemoryRanker.l2Normalize([0.0, 1.0, 0.0])
+        )
+
+        let queryEmbedding = SemanticMemoryRanker.l2Normalize([1.0, 0.0, 0.0])
+        let results = SemanticMemoryRanker.rank(
+            query: "cloud rollout timing",
+            queryEmbedding: queryEmbedding,
+            candidates: [unrelated, olderMatch, fresherMatch],
+            referenceDateISO: "2026-11-27"
+        )
+
+        #expect(results.count == 2)
+        #expect(results[0].text == fresherMatch.chunk.text)
+        #expect(results[1].text == olderMatch.chunk.text)
+        #expect(results[0].score > results[1].score)
+    }
+
+    @Test("Falls back cleanly to fast BM25 + recency when embeddings are unavailable")
+    func lexicalFallbackWhenEmbeddingsUnavailable() {
+        let candidates: [IndexedMemoryChunk] = [
+            IndexedMemoryChunk(
+                chunk: TranscriptedMemoryChunk(
+                    id: "c1",
+                    sourceKind: .dictation,
+                    dateISO: "2026-11-25",
+                    text: "Remember to book the Austin flight for the conference next Thursday.",
+                    salientTerms: ["remember", "book", "austin", "flight", "conference", "thursday"]
+                ),
+                embedding: nil
+            ),
+            IndexedMemoryChunk(
+                chunk: TranscriptedMemoryChunk(
+                    id: "c2",
+                    sourceKind: .meeting,
+                    dateISO: "2026-11-26",
+                    text: "Database schema migration uses a blue-green replica strategy on Postgres.",
+                    salientTerms: ["database", "schema", "migration", "replica", "strategy", "postgres"]
+                ),
+                embedding: nil
+            ),
+            IndexedMemoryChunk(
+                chunk: TranscriptedMemoryChunk(
+                    id: "c3",
+                    sourceKind: .writing,
+                    dateISO: "2026-10-01",
+                    text: "Austin hotel reservations are refundable until forty-eight hours prior.",
+                    salientTerms: ["austin", "hotel", "reservations", "refundable", "hours", "prior"]
+                ),
+                embedding: nil
+            ),
+        ]
+
+        let results = SemanticMemoryRanker.rank(
+            query: "austin flight conference",
+            queryEmbedding: nil,
+            candidates: candidates,
+            referenceDateISO: "2026-11-27"
+        )
+
+        #expect(results.count == 2)
+        #expect(results[0].text.contains("Austin flight"))
+        #expect(results[1].text.contains("Austin hotel"))
+    }
+
+    @Test("Deduplicates near-identical chunks, enforces top-K and character budget, and re-scrubs fail-closed")
+    func deduplicationBudgetAndFailClosedReScrubbing() {
+        let secretChunk = IndexedMemoryChunk(
+            chunk: TranscriptedMemoryChunk(
+                id: "secret",
+                sourceKind: .writing,
+                dateISO: "2026-11-27",
+                text: "Deploy token AKIAIOSFODNN7EXAMPLE and contact ops@example.com for the Kubernetes upgrade.",
+                salientTerms: ["deploy", "token", "contact", "kubernetes", "upgrade"]
+            ),
+            embedding: nil
+        )
+        let dupChunk = IndexedMemoryChunk(
+            chunk: TranscriptedMemoryChunk(
+                id: "dup",
+                sourceKind: .writing,
+                dateISO: "2026-11-26",
+                text: "Deploy token AKIAIOSFODNN7EXAMPLE and contact ops@example.com for the Kubernetes upgrade.",
+                salientTerms: ["deploy", "token", "contact", "kubernetes", "upgrade"]
+            ),
+            embedding: nil
+        )
+        let extraChunks = (1...6).map { index in
+            IndexedMemoryChunk(
+                chunk: TranscriptedMemoryChunk(
+                    id: "extra-\(index)",
+                    sourceKind: .meeting,
+                    dateISO: "2026-11-2\(min(index, 7))",
+                    text: "Kubernetes upgrade checklist item \(index): verify cluster node pool autoscaling, ingress certificates, and rollout rollback thresholds before maintenance window \(index) begins.",
+                    salientTerms: ["kubernetes", "upgrade", "checklist", "item\(index)", "cluster", "autoscaling", "maintenance"]
+                ),
+                embedding: nil
+            )
+        }
+
+        let results = SemanticMemoryRanker.rank(
+            query: "kubernetes upgrade checklist",
+            queryEmbedding: nil,
+            candidates: [secretChunk, dupChunk] + extraChunks,
+            referenceDateISO: "2026-11-27",
+            policy: SemanticMemoryRanker.Policy(topK: 4, maxTotalCharacters: 420)
+        )
+
+        #expect(results.count <= 4)
+        let totalChars = results.reduce(0) { $0 + $1.text.count }
+        #expect(totalChars <= 420)
+
+        let combined = results.map(\.text).joined(separator: "\n")
+        #expect(!combined.contains("AKIAIOSFODNN7EXAMPLE"))
+        #expect(!combined.contains("ops@example.com"))
+
+        // Near-duplicate of the first secret chunk must not appear twice.
+        let upgradeMentions = results.filter { $0.text.contains("Deploy token") }.count
+        #expect(upgradeMentions <= 1)
+    }
+
+    @Test("Recency decay hits 0.5 at exactly 30 days")
+    func recencyDecayHalfLife() {
+        let sameDay = SemanticMemoryRanker.recencyScore(
+            dateISO: "2026-11-27",
+            referenceDateISO: "2026-11-27",
+            halfLifeDays: 30.0
+        )
+        let thirtyDaysOld = SemanticMemoryRanker.recencyScore(
+            dateISO: "2026-10-28",
+            referenceDateISO: "2026-11-27",
+            halfLifeDays: 30.0
+        )
+        let undated = SemanticMemoryRanker.recencyScore(
+            dateISO: "",
+            referenceDateISO: "2026-11-27",
+            halfLifeDays: 30.0
+        )
+
+        #expect(abs(sameDay - 1.0) < 1e-6)
+        #expect(abs(thirtyDaysOld - 0.5) < 1e-6)
+        #expect(undated > 0 && undated < 0.25)
+    }
+
+    // MARK: - CloudPausePromptBuilder
+
+    @Test("Builds scrubbed empty-cursor and pause-escalation prompts targeting gpt-6.2-sol")
+    func buildsScrubbedCloudPausePrompts() {
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(
+                    speaker: .other,
+                    text: "Can we still meet Thursday? My number is 415-555-2671 and key is AKIAIOSFODNN7EXAMPLE."
+                ),
+            ],
+            referenceSnippets: [],
+            windowTitle: "DM with alex@example.com"
+        )
+        let memories = [
+            RetrievedMemorySnippet(
+                sourceKind: .meeting,
+                dateISO: "2026-11-25",
+                text: "Confirmed Thursday at 2pm works; email alex@example.com if anything shifts.",
+                score: 0.91
+            ),
+        ]
+
+        let emptyPrompt = CloudPausePromptBuilder.build(
+            requestKind: .emptyCursor,
+            textBeforeCursor: "",
+            register: .chat,
+            scene: scene,
+            retrievedMemories: memories,
+            personalVoiceScaffold: "Text: sounds good\nContinuation: let's do Thursday afternoon"
+        )
+
+        #expect(emptyPrompt.targetModel == "gpt-6.2-sol")
+        #expect(emptyPrompt.includedMemoryCount == 1)
+        #expect(emptyPrompt.systemInstructions.contains("4-10 words"))
+        #expect(emptyPrompt.systemInstructions.contains("NO quotes"))
+        #expect(emptyPrompt.userPrompt.contains("CursorState: empty_cursor"))
+        #expect(emptyPrompt.userPrompt.contains("Memories"))
+        // Secrets and PII must be scrubbed across scene, windowTitle, and memories.
+        #expect(!emptyPrompt.combinedPrompt.contains("415-555-2671"))
+        #expect(!emptyPrompt.combinedPrompt.contains("AKIAIOSFODNN7EXAMPLE"))
+        #expect(!emptyPrompt.combinedPrompt.contains("alex@example.com"))
+
+        let pausePrompt = CloudPausePromptBuilder.build(
+            requestKind: .pauseEscalation,
+            textBeforeCursor: "yeah I can do Thursday, ping me at bob@example.com if ",
+            register: .chat,
+            scene: scene,
+            retrievedMemories: memories
+        )
+        #expect(pausePrompt.systemInstructions.contains("3-8 words"))
+        #expect(pausePrompt.userPrompt.contains("CursorState: pause_escalation"))
+        #expect(!pausePrompt.combinedPrompt.contains("bob@example.com"))
+    }
+
+    @Test("cleanAndSliceCloudOutput strips quotes, backticks, code fences, think blocks, and labels")
+    func cleansQuotesBackticksAndLabels() {
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "\"Yeah Thursday works for me\"",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "Yeah Thursday works for me"
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "`Reply: yeah Thursday at two works`",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "yeah Thursday at two works"
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "<think>considering schedule</think>\nContinuation: \"Thursday afternoon works for me\"",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "Thursday afternoon works for me"
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "```text\nReply: sounds good, see you Thursday\n```",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "sounds good, see you Thursday"
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "<no_suggestion>",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "As an AI language model I cannot assist with that.",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        // Rejects structured secrets in model output fail-closed.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "use AKIAIOSFODNN7EXAMPLE for staging",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+    }
+
+    @Test("cleanAndSliceCloudOutput handles speculative prefix slicing for matching and divergent typing")
+    func speculativePrefixSlicing() {
+        // Empty cursor request: user typed "Yeah " while cloud call returned "Yeah Thursday works".
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "Yeah Thursday works",
+                textBeforeCursor: "Yeah ",
+                isEmptyCursor: true
+            ) == "Thursday works"
+        )
+
+        // Case-insensitive match + partial word typed in flight.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "Yeah Thursday works",
+                textBeforeCursor: "yeah thu",
+                isEmptyCursor: true
+            ) == "rsday works"
+        )
+
+        // User typed first word without space yet; leading space before next word stays intact.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "Yeah Thursday works",
+                textBeforeCursor: "Yeah",
+                isEmptyCursor: true
+            ) == " Thursday works"
+        )
+
+        // Divergent typing while in flight returns nil.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "Yeah Thursday works",
+                textBeforeCursor: "Actually Friday ",
+                isEmptyCursor: true
+            ) == nil
+        )
+
+        // User already typed the full suggestion -> nothing left to offer.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "Yeah Thursday works",
+                textBeforeCursor: "Yeah Thursday works",
+                isEmptyCursor: true
+            ) == nil
+        )
+
+        // Pause escalation: strips accidental tail echo from model output.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "we could meet on Thursday afternoon",
+                textBeforeCursor: "I was thinking we could ",
+                isEmptyCursor: false
+            ) == "meet on Thursday afternoon"
+        )
+
+        // Pause escalation with baseline speculative slicing: matching vs divergent.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "on Thursday afternoon",
+                textBeforeCursor: "Let's meet on ",
+                isEmptyCursor: false,
+                baselineTextBeforeCursor: "Let's meet "
+            ) == "Thursday afternoon"
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "on Thursday afternoon",
+                textBeforeCursor: "Let's meet next ",
+                isEmptyCursor: false,
+                baselineTextBeforeCursor: "Let's meet "
+            ) == nil
+        )
+    }
+}
