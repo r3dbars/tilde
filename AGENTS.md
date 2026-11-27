@@ -83,9 +83,10 @@ safer, or simpler.
   decision, not a bug — and the menu bar carries a persistent, honest status
   line with a one-click path to grant access or open System Settings, plus a
   first-launch explanation dialog offering the same two actions. Do not add
-  cloud sync, accept sounds, or hidden telemetry. Personal History and
-  Screen Memory must both remain explicit, local, and user-controlled
-  (subject to the opt-in Cloud Pause Thinker exception above).
+  cloud sync, accept sounds, or hidden telemetry. Personal History must remain
+  explicit, local, and user-controlled, with no exception. Screen Memory must
+  remain explicit, local, and user-controlled (subject to the opt-in Cloud
+  Pause Thinker exception above).
 - Show app, helper, and model status in the menu, and record input-method and
   runtime failures in privacy-safe diagnostics.
 

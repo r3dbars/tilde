@@ -41,15 +41,25 @@ actor CloudPauseCoordinator {
             return
         }
         await memoryStore.setEnabled(true)
+        guard isEnabled() else {
+            await stop()
+            return
+        }
         await memoryStore.refreshIfNeeded()
+        guard isEnabled() else {
+            await stop()
+            return
+        }
         await codexClient.prewarm()
+        guard isEnabled() else {
+            await stop()
+            return
+        }
     }
 
     func handleEnabledChanged(_ enabled: Bool) async {
         if enabled {
-            await memoryStore.setEnabled(true)
-            await memoryStore.refreshIfNeeded()
-            await codexClient.prewarm()
+            await startIfEnabled()
         } else {
             await stop()
         }
@@ -60,8 +70,7 @@ actor CloudPauseCoordinator {
         await codexClient.stop()
     }
 
-    /// Bounded synchronous teardown used by `AppDelegate.applicationWillTerminate`
-    /// so no `codex app-server` child process can be orphaned on app exit.
+    /// Bounded synchronous quit-time teardown used by `AppDelegate.applicationWillTerminate`.
     nonisolated func stopSynchronously(timeoutSeconds: Double = 2.0) {
         let semaphore = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) { [self] in

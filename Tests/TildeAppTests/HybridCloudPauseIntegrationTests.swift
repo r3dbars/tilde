@@ -803,6 +803,7 @@ struct HybridCloudPauseIntegrationTests {
         let historyStore = StubPersonalHistoryStore()
         var observedToggleEvents: [Bool] = []
         let deletedIndex = AtomicBoolBox(false)
+        var outcomeStoresDeleted = 0
 
         let model = TildeSettingsViewModel(
             appDelegate: nil,
@@ -818,6 +819,9 @@ struct HybridCloudPauseIntegrationTests {
             onDeleteCloudPauseMemoryIndex: {
                 await coordinator.deleteAllMemoryIndex()
                 deletedIndex.current = true
+            },
+            deleteLocalOutcomeStores: {
+                outcomeStoresDeleted += 1
             }
         )
 
@@ -836,6 +840,7 @@ struct HybridCloudPauseIntegrationTests {
         }
 
         #expect(deletedIndex.current)
+        #expect(outcomeStoresDeleted == 1)
         #expect(await historyStore.deleteAllCalls == 1)
         #expect(!FileManager.default.fileExists(atPath: indexPath))
 
@@ -843,5 +848,37 @@ struct HybridCloudPauseIntegrationTests {
         #expect(observedToggleEvents == [true, false])
         #expect(!settings.cloudPauseThinkerEnabled)
         await coordinator.stop()
+    }
+
+    @Test("9. Fast ON->OFF toggle before startIfEnabled/handleEnabledChanged(true) completes leaves indexing and Codex stopped")
+    func staleEnableToggleAfterFlipOffDoesNotStartWork() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-27-infra.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: meeting
+            ---
+            Dana confirmed the staging proxy deployment runs on port 8443.
+            """
+        )
+
+        let enabled = AtomicBoolBox(false)
+        let stack = makeStack(fixture: fixture, enabled: enabled, scene: nil) { _ in
+            "port 8443"
+        }
+
+        // Simulates a stale Task { await coordinator.handleEnabledChanged(true) }
+        // executing after the user already flipped the setting back OFF.
+        await stack.coordinator.handleEnabledChanged(true)
+        await stack.coordinator.startIfEnabled()
+
+        #expect(await !stack.store.isEnabled)
+        #expect(await stack.store.indexedChunkCount == 0)
+        #expect(await stack.embedder.batchCallCount == 0)
+        #expect(stack.transport.launchCount == 0)
     }
 }

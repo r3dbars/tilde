@@ -21,7 +21,8 @@ struct TildeSettingsViewModelTests {
                 store: EmptyPersonalHistoryStore(),
                 settings: settings
             ),
-            settings: settings
+            settings: settings,
+            deleteLocalOutcomeStores: {}
         )
         return (model, settings, defaults)
     }
@@ -57,7 +58,8 @@ struct TildeSettingsViewModelTests {
                     store: EmptyPersonalHistoryStore(),
                     settings: settings
                 ),
-                settings: settings
+                settings: settings,
+                deleteLocalOutcomeStores: {}
             )
         }
 

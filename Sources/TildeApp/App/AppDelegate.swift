@@ -744,6 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func setCloudPauseThinkerEnabled(_ enabled: Bool) {
+        guard launchMode == .production else { return }
         if enabled {
             let coordinator = self.cloudPauseCoordinator
             Task { await coordinator.handleEnabledChanged(true) }
