@@ -29,6 +29,8 @@ public enum SemanticMemoryRanker {
         public var lexicalOnlyRecencyWeight: Double
         public var minimumSemanticSimilarity: Double
         public var minimumLexicalScore: Double
+        public var minimumHybridLexicalOverride: Double
+        public var minimumSemanticRelativeScoreRatio: Double
         public var nearDuplicateJaccardThreshold: Double
 
         public init(
@@ -40,8 +42,10 @@ public enum SemanticMemoryRanker {
             recencyWeight: Double = 0.10,
             lexicalOnlyLexicalWeight: Double = 0.85,
             lexicalOnlyRecencyWeight: Double = 0.15,
-            minimumSemanticSimilarity: Double = 0.15,
-            minimumLexicalScore: Double = 0.05,
+            minimumSemanticSimilarity: Double = 0.36,
+            minimumLexicalScore: Double = 0.15,
+            minimumHybridLexicalOverride: Double = 0.35,
+            minimumSemanticRelativeScoreRatio: Double = 0.55,
             nearDuplicateJaccardThreshold: Double = 0.75
         ) {
             self.topK = max(1, topK)
@@ -54,6 +58,8 @@ public enum SemanticMemoryRanker {
             self.lexicalOnlyRecencyWeight = lexicalOnlyRecencyWeight
             self.minimumSemanticSimilarity = minimumSemanticSimilarity
             self.minimumLexicalScore = minimumLexicalScore
+            self.minimumHybridLexicalOverride = minimumHybridLexicalOverride
+            self.minimumSemanticRelativeScoreRatio = max(0.0, min(1.0, minimumSemanticRelativeScoreRatio))
             self.nearDuplicateJaccardThreshold = nearDuplicateJaccardThreshold
         }
     }
@@ -154,6 +160,7 @@ public enum SemanticMemoryRanker {
 
         var scored: [ScoredCandidate] = []
         scored.reserveCapacity(min(candidates.count, policy.topK * 4))
+        var anyUsedSemantic = false
 
         for index in candidates.indices {
             let candidate = candidates[index]
@@ -179,9 +186,10 @@ public enum SemanticMemoryRanker {
                let cosine = cosineSimilarity(queryVec, candidateVec) {
                 let semantic = max(0.0, cosine)
                 guard semantic >= policy.minimumSemanticSimilarity
-                        || lexical >= policy.minimumLexicalScore else {
+                        || (semantic >= 0.20 && lexical >= policy.minimumHybridLexicalOverride) else {
                     continue
                 }
+                anyUsedSemantic = true
                 let combined = (policy.embeddingWeight * semantic)
                     + (policy.lexicalWeight * lexical)
                     + (policy.recencyWeight * recency)
@@ -207,6 +215,11 @@ public enum SemanticMemoryRanker {
             return lhs.chunk.id < rhs.chunk.id
         }
 
+        let topScore = scored[0].score
+        let semanticRelativeFloor = anyUsedSemantic
+            ? (topScore * policy.minimumSemanticRelativeScoreRatio)
+            : 0.0
+
         var selected: [RetrievedMemorySnippet] = []
         selected.reserveCapacity(policy.topK)
         var selectedTokenSets: [Set<String>] = []
@@ -215,6 +228,9 @@ public enum SemanticMemoryRanker {
 
         for entry in scored {
             guard selected.count < policy.topK, remainingCharacters >= TranscriptedMemoryChunker.minimumChunkCharacters else {
+                break
+            }
+            if anyUsedSemantic && entry.score < semanticRelativeFloor {
                 break
             }
 

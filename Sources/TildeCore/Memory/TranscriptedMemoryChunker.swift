@@ -235,7 +235,7 @@ public enum TranscriptedMemoryChunker {
 
     static func stripRedactionTokens(from text: String) -> String {
         text.replacingOccurrences(
-            of: #"\u{27E8}redacted:[a-z-]+\u{27E9}"#,
+            of: #"\u27E8redacted:[a-z-]+\u27E9"#,
             with: " ",
             options: .regularExpression
         )

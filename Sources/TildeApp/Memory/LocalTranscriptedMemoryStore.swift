@@ -30,9 +30,18 @@ actor LocalTranscriptedMemoryStore {
 
     private static let indexFileName = "index.bin"
     private static let binaryMagic: [UInt8] = Array("TLDM".utf8)
-    private static let binaryFormatVersion: UInt32 = 1
+    private static let binaryFormatVersion: UInt32 = 2
+    private static let binaryHeaderBytes = 24
     private static let maxManifestJSONBytes = 32 * 1024 * 1024
+    private static let maxIndexFileBytes: Int64 = 64 * 1024 * 1024
     private static let maxEmbeddingDimension = 16_384
+    private static let defaultEmbeddingModelIdentifier = "embeddinggemma-2-q8_0"
+
+    private struct DecodedIndex {
+        let records: [String: InMemoryFileRecord]
+        let dimension: Int?
+        let invalidatedVectors: Bool
+    }
 
     // MARK: - Persistence Models
 
@@ -91,6 +100,9 @@ actor LocalTranscriptedMemoryStore {
     private var hasAnyEmbeddings = false
     private var hasLoadedFromDisk = false
     private var isCacheCleared = false
+    private(set) var isEnabled = true
+    private var activeEmbeddingDimension: Int?
+    private var needsPersistAfterLoad = false
     private var mutationEpoch: UInt64 = 0
     private var activeRefreshTask: Task<TranscriptedMemoryRefreshStats, Never>?
 
@@ -140,9 +152,34 @@ actor LocalTranscriptedMemoryStore {
 
     // MARK: - Public API
 
+    /// Enables or disables the store explicitly.
+    ///
+    /// Lifecycle contract for callers (such as `AppDelegate`):
+    /// - Call `setEnabled(true)` when toggling Transcripted memory ON (re-enables indexing/retrieval
+    ///   and resumes the local embedding client after a prior `stop()`).
+    /// - Call `stopAndClearMemoryCache()` (or `setEnabled(false)`) when toggling OFF.
+    /// - Call `deleteIndex()` when the user deletes local memory data (atomically disables, wipes
+    ///   RAM and `index.bin`, and stops the embedding helper).
+    func setEnabled(_ enabled: Bool) async {
+        if enabled {
+            isEnabled = true
+            isCacheCleared = false
+            mutationEpoch &+= 1
+            let epoch = mutationEpoch
+            await embeddingClient?.resume()
+            if mutationEpoch != epoch || !isEnabled {
+                await embeddingClient?.stop()
+            }
+        } else {
+            await stopAndClearMemoryCache()
+        }
+    }
+
     /// Non-blocking incremental scan over `{meetings,dictations,writing}`.
+    /// No-ops while the store is disabled (after `stopAndClearMemoryCache()` or `deleteIndex()`).
     /// Coalesces concurrent calls if a refresh is already running.
     func refreshIfNeeded() {
+        guard isEnabled else { return }
         isCacheCleared = false
         guard activeRefreshTask == nil else { return }
         let epoch = mutationEpoch
@@ -162,8 +199,10 @@ actor LocalTranscriptedMemoryStore {
     }
 
     /// Runs (or awaits an in-flight) incremental refresh and returns privacy-safe counts.
+    /// Returns empty counts immediately while the store is disabled.
     @discardableResult
     func refreshNow() async -> TranscriptedMemoryRefreshStats {
+        guard isEnabled else { return emptyStats() }
         isCacheCleared = false
         if let existing = activeRefreshTask {
             return await existing.value
@@ -189,17 +228,21 @@ actor LocalTranscriptedMemoryStore {
     /// Retrieves up to `limit` scrubbed, deduplicated memory snippets matching `query`.
     /// Embeds `query` within `liveQueryEmbedTimeout` (`<= 150 ms`) and seamlessly falls back
     /// to `<5 ms` BM25 + recency ranking when embeddings are unavailable or time out.
+    /// Returns `[]` immediately if disabled or if a concurrent wipe occurs while embedding.
     func retrieve(
         query: String,
         limit: Int = 4,
         maxTotalCharacters: Int = 1_200
     ) async -> [RetrievedMemorySnippet] {
+        guard isEnabled else { return [] }
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuery.isEmpty, limit > 0 else { return [] }
 
+        let epoch = mutationEpoch
         if !hasLoadedFromDisk && !isCacheCleared {
-            loadFromDiskIfPresent()
+            loadFromDiskIfPresent(expectedEpoch: epoch)
         }
+        guard isEnabled, mutationEpoch == epoch else { return [] }
 
         let candidates = flatCandidates
         guard !candidates.isEmpty else { return [] }
@@ -212,6 +255,9 @@ actor LocalTranscriptedMemoryStore {
         var queryEmbedding: [Float]?
         if hasAnyEmbeddings, let client = embeddingClient {
             queryEmbedding = await client.embed(scrubbedQuery, timeout: liveQueryEmbedTimeout)
+            guard isEnabled, mutationEpoch == epoch else {
+                return []
+            }
         }
 
         let referenceDateISO = SemanticMemoryRanker.utcDateISO(for: nowProvider())
@@ -228,9 +274,25 @@ actor LocalTranscriptedMemoryStore {
         )
     }
 
-    /// Cancels any in-flight refresh, clears all in-memory chunks/vectors, and stops any
-    /// managed embedding helper. Leaves the on-disk index untouched (for toggle-off).
+    /// Atomically disables the store, cancels any in-flight refresh, clears all in-memory
+    /// chunks/vectors, and stops any managed embedding helper. Leaves the on-disk index
+    /// untouched (for toggle-off). Call `setEnabled(true)` to re-enable.
     func stopAndClearMemoryCache() async {
+        clearInMemoryStateAndDisable()
+        await embeddingClient?.stop()
+    }
+
+    /// Full privacy wipe: synchronously disables the store, bumps `mutationEpoch`, cancels
+    /// any in-flight refresh, clears memory, and deletes all persisted index files BEFORE the
+    /// first `await`, then stops the embedding helper.
+    func deleteIndex() async {
+        clearInMemoryStateAndDisable()
+        removePersistedFiles()
+        await embeddingClient?.stop()
+    }
+
+    private func clearInMemoryStateAndDisable() {
+        isEnabled = false
         mutationEpoch &+= 1
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
@@ -239,13 +301,8 @@ actor LocalTranscriptedMemoryStore {
         hasAnyEmbeddings = false
         hasLoadedFromDisk = false
         isCacheCleared = true
-        await embeddingClient?.stop()
-    }
-
-    /// Full privacy wipe: stops helper, clears memory, and removes all persisted index files.
-    func deleteIndex() async {
-        await stopAndClearMemoryCache()
-        removePersistedFiles()
+        activeEmbeddingDimension = nil
+        needsPersistAfterLoad = false
     }
 
     // MARK: - Incremental Indexing Pipeline
@@ -257,8 +314,16 @@ actor LocalTranscriptedMemoryStore {
             }
         }
 
+        guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
+            return emptyStats()
+        }
+
         if !hasLoadedFromDisk {
-            loadFromDiskIfPresent()
+            loadFromDiskIfPresent(expectedEpoch: expectedEpoch)
+        }
+
+        guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
+            return emptyStats()
         }
 
         let capturesRoot = capturesDirectory
@@ -267,7 +332,7 @@ actor LocalTranscriptedMemoryStore {
             Self.scanCaptureFiles(in: capturesRoot, limit: fileCap)
         }.value
 
-        guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+        guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
             return emptyStats()
         }
 
@@ -280,10 +345,29 @@ actor LocalTranscriptedMemoryStore {
         var reparsedCount = 0
         var skippedCount = 0
         var remainingChunkBudget = maxIndexedChunks
-        var didMutate = removedCount > 0 || !FileManager.default.fileExists(atPath: indexFileURL.path)
+        var expectedDimension = activeEmbeddingDimension
+        var didMutate = needsPersistAfterLoad
+            || removedCount > 0
+            || !FileManager.default.fileExists(atPath: indexFileURL.path)
+
+        func stripMismatchedVectors(keeping dimension: Int) {
+            for (key, var record) in nextRecords {
+                var changed = false
+                for idx in record.items.indices {
+                    if let vec = record.items[idx].embedding, vec.count != dimension {
+                        record.items[idx] = IndexedMemoryChunk(chunk: record.items[idx].chunk, embedding: nil)
+                        changed = true
+                    }
+                }
+                if changed {
+                    nextRecords[key] = record
+                    didMutate = true
+                }
+            }
+        }
 
         for file in scanned {
-            guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+            guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
                 return emptyStats()
             }
             guard remainingChunkBudget > 0 else { break }
@@ -296,21 +380,49 @@ actor LocalTranscriptedMemoryStore {
                 skippedCount += 1
                 var reusedItems = Array(existing.items.prefix(remainingChunkBudget))
 
-                // If embeddings were previously unavailable, backfill them when an embedder is online
-                // without re-parsing the unchanged file.
+                // Invalidate any vectors whose dimension mismatches the active embedding space.
+                if let expectedDim = expectedDimension {
+                    for idx in reusedItems.indices {
+                        if let vec = reusedItems[idx].embedding, vec.count != expectedDim {
+                            reusedItems[idx] = IndexedMemoryChunk(chunk: reusedItems[idx].chunk, embedding: nil)
+                            didMutate = true
+                        }
+                    }
+                }
+
+                // If embeddings were previously unavailable or invalidated, backfill them when an
+                // embedder is online without re-parsing the unchanged file.
                 if let client = embeddingClient,
                    reusedItems.contains(where: { $0.embedding == nil }) {
                     let missingIndices = reusedItems.indices.filter { reusedItems[$0].embedding == nil }
                     let missingTexts = missingIndices.map { reusedItems[$0].chunk.text }
                     let vectors = await client.embedBatch(missingTexts, timeout: indexingEmbedTimeout)
-                    guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+                    guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
                         return emptyStats()
                     }
                     for (offset, itemIndex) in missingIndices.enumerated() where offset < vectors.count {
-                        if let vector = vectors[offset] {
+                        if let rawVector = vectors[offset],
+                           let normalized = SemanticMemoryRanker.l2Normalize(rawVector),
+                           normalized.count <= Self.maxEmbeddingDimension {
+                            if let currentDim = expectedDimension {
+                                if normalized.count != currentDim {
+                                    expectedDimension = normalized.count
+                                    stripMismatchedVectors(keeping: normalized.count)
+                                    for idx in reusedItems.indices where idx != itemIndex {
+                                        if let vec = reusedItems[idx].embedding, vec.count != normalized.count {
+                                            reusedItems[idx] = IndexedMemoryChunk(
+                                                chunk: reusedItems[idx].chunk,
+                                                embedding: nil
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                expectedDimension = normalized.count
+                            }
                             reusedItems[itemIndex] = IndexedMemoryChunk(
                                 chunk: reusedItems[itemIndex].chunk,
-                                embedding: vector
+                                embedding: normalized
                             )
                             didMutate = true
                         }
@@ -337,7 +449,7 @@ actor LocalTranscriptedMemoryStore {
                 Self.readAndChunkFile(file)
             }.value
 
-            guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+            guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
                 return emptyStats()
             }
 
@@ -350,12 +462,34 @@ actor LocalTranscriptedMemoryStore {
                     boundedChunks.map(\.text),
                     timeout: indexingEmbedTimeout
                 )
-                guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+                guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
                     return emptyStats()
                 }
                 for (index, chunk) in boundedChunks.enumerated() {
-                    let vector = index < vectors.count ? vectors[index] : nil
-                    indexedItems.append(IndexedMemoryChunk(chunk: chunk, embedding: vector))
+                    let rawVector = index < vectors.count ? vectors[index] : nil
+                    let normalized = rawVector.flatMap { vec -> [Float]? in
+                        guard vec.count <= Self.maxEmbeddingDimension else { return nil }
+                        return SemanticMemoryRanker.l2Normalize(vec)
+                    }
+                    if let normalized {
+                        if let currentDim = expectedDimension {
+                            if normalized.count != currentDim {
+                                expectedDimension = normalized.count
+                                stripMismatchedVectors(keeping: normalized.count)
+                                for idx in indexedItems.indices {
+                                    if let vec = indexedItems[idx].embedding, vec.count != normalized.count {
+                                        indexedItems[idx] = IndexedMemoryChunk(
+                                            chunk: indexedItems[idx].chunk,
+                                            embedding: nil
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            expectedDimension = normalized.count
+                        }
+                    }
+                    indexedItems.append(IndexedMemoryChunk(chunk: chunk, embedding: normalized))
                 }
             } else {
                 indexedItems = boundedChunks.map { IndexedMemoryChunk(chunk: $0, embedding: nil) }
@@ -372,15 +506,55 @@ actor LocalTranscriptedMemoryStore {
             remainingChunkBudget -= indexedItems.count
         }
 
-        guard !Task.isCancelled, mutationEpoch == expectedEpoch else {
+        guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
+            return emptyStats()
+        }
+
+        // If a new vector dimension invalidated earlier records during this pass, backfill them now.
+        if let client = embeddingClient, let targetDim = expectedDimension {
+            let keysNeedingBackfill = nextRecords.keys.sorted().filter { key in
+                nextRecords[key]?.items.contains(where: { $0.embedding == nil }) == true
+            }
+            for key in keysNeedingBackfill {
+                guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
+                    return emptyStats()
+                }
+                guard var record = nextRecords[key] else { continue }
+                let missingIndices = record.items.indices.filter { record.items[$0].embedding == nil }
+                guard !missingIndices.isEmpty else { continue }
+                let vectors = await client.embedBatch(
+                    missingIndices.map { record.items[$0].chunk.text },
+                    timeout: indexingEmbedTimeout
+                )
+                guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
+                    return emptyStats()
+                }
+                for (offset, itemIndex) in missingIndices.enumerated() where offset < vectors.count {
+                    if let rawVector = vectors[offset],
+                       let normalized = SemanticMemoryRanker.l2Normalize(rawVector),
+                       normalized.count == targetDim {
+                        record.items[itemIndex] = IndexedMemoryChunk(
+                            chunk: record.items[itemIndex].chunk,
+                            embedding: normalized
+                        )
+                        didMutate = true
+                    }
+                }
+                nextRecords[key] = record
+            }
+        }
+
+        guard !Task.isCancelled, isEnabled, mutationEpoch == expectedEpoch else {
             return emptyStats()
         }
 
         fileRecords = nextRecords
+        activeEmbeddingDimension = expectedDimension
+        needsPersistAfterLoad = false
         rebuildFlatCandidates()
 
         if didMutate {
-            persistToDisk()
+            persistToDisk(expectedEpoch: expectedEpoch)
         }
 
         let embeddedCount = flatCandidates.reduce(into: 0) { count, item in
@@ -483,14 +657,17 @@ actor LocalTranscriptedMemoryStore {
                 }
 
                 let fullPath = fileURL.standardizedFileURL.path
-                let suffix: String
+                let relativePath: String
+                let hash: String
                 if fullPath.hasPrefix(laneBasePath + "/") {
-                    suffix = String(fullPath.dropFirst(laneBasePath.count + 1))
+                    let suffix = String(fullPath.dropFirst(laneBasePath.count + 1))
+                    relativePath = "\(sourceKind.captureDirectoryName)/\(suffix)"
+                    hash = sha256Hex(relativePath)
                 } else {
-                    suffix = fileURL.lastPathComponent
+                    // Hash the full canonical path so identical filenames in distinct folders never collide.
+                    hash = sha256Hex("\(sourceKind.captureDirectoryName):\(fullPath)")
+                    relativePath = "\(sourceKind.captureDirectoryName)/\(hash.prefix(16))-\(fileURL.lastPathComponent)"
                 }
-                let relativePath = "\(sourceKind.captureDirectoryName)/\(suffix)"
-                let hash = sha256Hex(relativePath)
 
                 results.append(
                     ScannedFile(
@@ -561,13 +738,29 @@ actor LocalTranscriptedMemoryStore {
 
     // MARK: - Owner-Only Binary Persistence (`0700` dir / `0600` file)
 
-    private func persistToDisk() {
+    private func currentModelFingerprint() -> UInt64 {
+        let identifier = embeddingClient?.embeddingModelIdentifier
+            ?? Self.defaultEmbeddingModelIdentifier
+        return Self.fnv1a64(identifier)
+    }
+
+    static func fnv1a64(_ input: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return hash
+    }
+
+    private func persistToDisk(expectedEpoch: UInt64) {
+        guard isEnabled, mutationEpoch == expectedEpoch else { return }
         guard SecureLocalStorage.ensureOwnerOnlyDirectory(at: indexDirectory) else {
             return
         }
 
-        // Determine consistent embedding dimension (if any vectors exist).
-        var dimension = 0
+        // Determine consistent embedding dimension (never mix vector spaces on disk).
+        var dimension = activeEmbeddingDimension ?? 0
         var vectors: [[Float]] = []
         var persistedFiles: [PersistedFileEntry] = []
 
@@ -617,6 +810,10 @@ actor LocalTranscriptedMemoryStore {
             )
         }
 
+        if vectors.isEmpty {
+            dimension = 0
+        }
+
         let manifest = PersistedManifest(
             version: Int(Self.binaryFormatVersion),
             files: persistedFiles
@@ -629,10 +826,18 @@ actor LocalTranscriptedMemoryStore {
             return
         }
 
+        let totalBytes = Int64(Self.binaryHeaderBytes)
+            + Int64(jsonData.count)
+            + 4
+            + (Int64(vectors.count) * Int64(dimension) * 4)
+        guard totalBytes <= Self.maxIndexFileBytes else { return }
+
+        let fingerprint = currentModelFingerprint()
         var payload = Data()
-        payload.reserveCapacity(20 + jsonData.count + vectors.count * dimension * 4)
+        payload.reserveCapacity(Int(totalBytes))
         payload.append(contentsOf: Self.binaryMagic)
         appendUInt32LE(Self.binaryFormatVersion, to: &payload)
+        appendUInt64LE(fingerprint, to: &payload)
         appendUInt32LE(jsonLength, to: &payload)
         appendUInt32LE(dimU32, to: &payload)
         payload.append(jsonData)
@@ -642,6 +847,8 @@ actor LocalTranscriptedMemoryStore {
                 appendUInt32LE(value.bitPattern, to: &payload)
             }
         }
+
+        guard isEnabled, mutationEpoch == expectedEpoch else { return }
 
         let tempURL = indexDirectory.appendingPathComponent(".index.bin.tmp.\(UUID().uuidString)")
         guard let handle = SecureLocalStorage.openFileForReadingAndAppending(at: tempURL) else {
@@ -653,48 +860,84 @@ actor LocalTranscriptedMemoryStore {
             try handle.close()
         } catch {
             try? handle.close()
-            _ = SecureLocalStorage.removeOwnerOnlyFile(at: tempURL)
+            forceRemoveFile(at: tempURL)
+            return
+        }
+
+        guard isEnabled, mutationEpoch == expectedEpoch else {
+            forceRemoveFile(at: tempURL)
             return
         }
 
         if !SecureLocalStorage.replaceOwnerOnlyFile(at: indexFileURL, with: tempURL) {
-            _ = SecureLocalStorage.removeOwnerOnlyFile(at: tempURL)
+            forceRemoveFile(at: tempURL)
         }
     }
 
-    private func loadFromDiskIfPresent() {
+    private func loadFromDiskIfPresent(expectedEpoch: UInt64) {
+        guard isEnabled, mutationEpoch == expectedEpoch else { return }
         hasLoadedFromDisk = true
         guard let handle = SecureLocalStorage.openExistingFileForReading(at: indexFileURL) else {
             return
         }
-        defer { try? handle.close() }
-        guard let data = try? handle.readToEnd(),
-              let loaded = Self.decodeBinaryIndex(data) else {
+        var info = stat()
+        let sizeValid = fstat(handle.fileDescriptor, &info) == 0
+            && info.st_size > 0
+            && info.st_size <= Self.maxIndexFileBytes
+        guard sizeValid else {
+            try? handle.close()
+            if isEnabled && mutationEpoch == expectedEpoch {
+                forceRemoveFile(at: indexFileURL)
+            }
             return
         }
-        fileRecords = loaded
+        let data = try? handle.readToEnd()
+        try? handle.close()
+
+        guard isEnabled, mutationEpoch == expectedEpoch else { return }
+
+        let expectedFingerprint = embeddingClient.map { Self.fnv1a64($0.embeddingModelIdentifier) }
+        guard let data,
+              let decoded = Self.decodeBinaryIndex(
+                  data,
+                  expectedModelFingerprint: expectedFingerprint
+              ) else {
+            // Corrupt, truncated, or older-version index file: discard cleanly so next refresh rebuilds.
+            forceRemoveFile(at: indexFileURL)
+            return
+        }
+
+        guard isEnabled, mutationEpoch == expectedEpoch else { return }
+        fileRecords = decoded.records
+        activeEmbeddingDimension = decoded.dimension
+        needsPersistAfterLoad = decoded.invalidatedVectors
         rebuildFlatCandidates()
     }
 
-    private static func decodeBinaryIndex(_ data: Data) -> [String: InMemoryFileRecord]? {
-        // Header: 4B magic + 4B version + 4B jsonLen + 4B dimension = 16 bytes, plus 4B vectorCount.
-        guard data.count >= 20 else { return nil }
+    private static func decodeBinaryIndex(
+        _ data: Data,
+        expectedModelFingerprint: UInt64?
+    ) -> DecodedIndex? {
+        // v2 Header: 4B magic + 4B version + 8B modelFingerprint + 4B jsonLen + 4B dimension = 24 bytes,
+        // plus 4B vectorCount after JSON.
+        guard data.count >= binaryHeaderBytes + 4 else { return nil }
         guard Array(data.prefix(4)) == binaryMagic else { return nil }
 
         let version = readUInt32LE(from: data, at: 4)
         guard version == binaryFormatVersion else { return nil }
 
-        let jsonLength = Int(readUInt32LE(from: data, at: 8))
-        let dimension = Int(readUInt32LE(from: data, at: 12))
+        let storedFingerprint = readUInt64LE(from: data, at: 8)
+        let jsonLength = Int(readUInt32LE(from: data, at: 16))
+        let dimension = Int(readUInt32LE(from: data, at: 20))
         guard jsonLength > 0, jsonLength <= maxManifestJSONBytes,
               dimension >= 0, dimension <= maxEmbeddingDimension else {
             return nil
         }
 
-        let jsonEnd = 16 + jsonLength
+        let jsonEnd = binaryHeaderBytes + jsonLength
         guard jsonEnd + 4 <= data.count else { return nil }
 
-        let jsonSlice = data.subdata(in: 16..<jsonEnd)
+        let jsonSlice = data.subdata(in: binaryHeaderBytes..<jsonEnd)
         guard let manifest = try? JSONDecoder().decode(PersistedManifest.self, from: jsonSlice),
               manifest.version == Int(binaryFormatVersion) else {
             return nil
@@ -710,9 +953,17 @@ actor LocalTranscriptedMemoryStore {
             return nil
         }
 
+        let fingerprintMatches: Bool
+        if let expected = expectedModelFingerprint {
+            fingerprintMatches = (storedFingerprint == expected)
+        } else {
+            fingerprintMatches = true
+        }
+
         var vectors: [[Float]?] = []
-        vectors.reserveCapacity(vectorCount)
-        if dimension > 0 && vectorCount > 0 {
+        var invalidatedAny = !fingerprintMatches && vectorCount > 0
+        if fingerprintMatches && dimension > 0 && vectorCount > 0 {
+            vectors.reserveCapacity(vectorCount)
             var offset = floatSectionOffset
             for _ in 0..<vectorCount {
                 var vec = [Float]()
@@ -722,7 +973,9 @@ actor LocalTranscriptedMemoryStore {
                     vec.append(Float(bitPattern: bits))
                     offset += 4
                 }
-                vectors.append(SemanticMemoryRanker.l2Normalize(vec))
+                let normalized = SemanticMemoryRanker.l2Normalize(vec)
+                if normalized == nil { invalidatedAny = true }
+                vectors.append(normalized)
             }
         }
 
@@ -745,9 +998,12 @@ actor LocalTranscriptedMemoryStore {
                     channel: entry.chunk.channel
                 )
                 let vector: [Float]?
-                if let slot = entry.vectorSlot, slot >= 0, slot < vectors.count {
+                if fingerprintMatches, let slot = entry.vectorSlot, slot >= 0, slot < vectors.count {
                     vector = vectors[slot]
                 } else {
+                    if entry.vectorSlot != nil && !fingerprintMatches {
+                        invalidatedAny = true
+                    }
                     vector = nil
                 }
                 items.append(IndexedMemoryChunk(chunk: safeChunk, embedding: vector))
@@ -761,23 +1017,46 @@ actor LocalTranscriptedMemoryStore {
                 items: items
             )
         }
-        return records
+        let resolvedDimension: Int? = (fingerprintMatches && dimension > 0 && !vectors.isEmpty) ? dimension : nil
+        return DecodedIndex(
+            records: records,
+            dimension: resolvedDimension,
+            invalidatedVectors: invalidatedAny
+        )
     }
 
     private func removePersistedFiles() {
-        _ = SecureLocalStorage.removeOwnerOnlyFile(at: indexFileURL)
+        forceRemoveFile(at: indexFileURL)
         if let contents = try? FileManager.default.contentsOfDirectory(
             at: indexDirectory,
             includingPropertiesForKeys: nil
         ) {
             for item in contents where item.lastPathComponent.hasPrefix(".index.bin.tmp.") {
-                _ = SecureLocalStorage.removeOwnerOnlyFile(at: item)
+                forceRemoveFile(at: item)
             }
         }
         _ = rmdir(indexDirectory.path)
     }
 
+    /// Deletes a persisted file, falling back to direct `unlink` / `FileManager.removeItem`
+    /// if `SecureLocalStorage.removeOwnerOnlyFile` fails (for instance due to mode drift),
+    /// so a user privacy wipe always deletes `index.bin`.
+    private func forceRemoveFile(at url: URL) {
+        if SecureLocalStorage.removeOwnerOnlyFile(at: url) {
+            return
+        }
+        if unlink(url.path) == 0 || errno == ENOENT {
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+
     private func appendUInt32LE(_ value: UInt32, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private func appendUInt64LE(_ value: UInt64, to data: inout Data) {
         var le = value.littleEndian
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
     }
@@ -789,5 +1068,11 @@ actor LocalTranscriptedMemoryStore {
         let b2 = UInt32(data[base + 2]) << 16
         let b3 = UInt32(data[base + 3]) << 24
         return b0 | b1 | b2 | b3
+    }
+
+    private static func readUInt64LE(from data: Data, at offset: Int) -> UInt64 {
+        let lo = UInt64(readUInt32LE(from: data, at: offset))
+        let hi = UInt64(readUInt32LE(from: data, at: offset + 4))
+        return lo | (hi << 32)
     }
 }

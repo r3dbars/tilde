@@ -4,25 +4,46 @@ import Testing
 @testable import TildeCore
 
 /// Deterministic in-memory mock embedding provider for unit tests.
+/// Faithfully models `stop()` / `resume()`, configurable model identity, dimension, and latency.
 private actor MockEmbeddingProvider: LocalEmbeddingProviding {
+    nonisolated let embeddingModelIdentifier: String
     private var shouldFail: Bool
+    private var isStopped = false
     private var delay: Duration
+    private var vectorDimension: Int
     private(set) var singleCallCount = 0
     private(set) var batchCallCount = 0
     private(set) var embeddedTextCount = 0
     private(set) var stopCallCount = 0
+    private(set) var resumeCallCount = 0
 
-    init(shouldFail: Bool = false, delay: Duration = .zero) {
+    init(
+        modelIdentifier: String = "embeddinggemma-2-q8_0",
+        shouldFail: Bool = false,
+        delay: Duration = .zero,
+        vectorDimension: Int = 4
+    ) {
+        self.embeddingModelIdentifier = modelIdentifier
         self.shouldFail = shouldFail
         self.delay = delay
+        self.vectorDimension = max(4, vectorDimension)
     }
 
     func setShouldFail(_ fail: Bool) {
         shouldFail = fail
     }
 
+    func setDelay(_ newDelay: Duration) {
+        delay = newDelay
+    }
+
+    func setVectorDimension(_ newDimension: Int) {
+        vectorDimension = max(4, newDimension)
+    }
+
     func embed(_ text: String, timeout: Duration) async -> [Float]? {
         singleCallCount += 1
+        guard !isStopped else { return nil }
         if delay > .zero {
             if delay > timeout {
                 try? await Task.sleep(for: timeout)
@@ -30,33 +51,45 @@ private actor MockEmbeddingProvider: LocalEmbeddingProviding {
             }
             try? await Task.sleep(for: delay)
         }
-        guard !shouldFail else { return nil }
+        guard !shouldFail, !isStopped else { return nil }
         embeddedTextCount += 1
-        return Self.syntheticVector(for: text)
+        return Self.syntheticVector(for: text, dimension: vectorDimension)
     }
 
     func embedBatch(_ texts: [String], timeout: Duration) async -> [[Float]?] {
         batchCallCount += 1
-        if shouldFail {
+        guard !isStopped else {
+            return Array(repeating: nil, count: texts.count)
+        }
+        if delay > .zero {
+            try? await Task.sleep(for: delay)
+        }
+        if shouldFail || isStopped {
             return Array(repeating: nil, count: texts.count)
         }
         var output: [[Float]?] = []
         output.reserveCapacity(texts.count)
         for text in texts {
             embeddedTextCount += 1
-            output.append(Self.syntheticVector(for: text))
+            output.append(Self.syntheticVector(for: text, dimension: vectorDimension))
         }
         return output
     }
 
     func stop() async {
         stopCallCount += 1
+        isStopped = true
     }
 
-    /// Maps topic buckets onto orthogonal 4-D unit vectors so semantic ranking is deterministic.
-    static func syntheticVector(for text: String) -> [Float] {
+    func resume() async {
+        resumeCallCount += 1
+        isStopped = false
+    }
+
+    /// Maps topic buckets onto orthogonal unit vectors so semantic ranking is deterministic.
+    static func syntheticVector(for text: String, dimension: Int = 4) -> [Float] {
         let lower = text.lowercased()
-        var vec: [Float] = [0.05, 0.05, 0.05, 0.05]
+        var vec = Array(repeating: Float(0.05), count: max(4, dimension))
         if lower.contains("kubernetes") || lower.contains("deployment") || lower.contains("staging") {
             vec[0] += 1.0
         }
@@ -69,7 +102,7 @@ private actor MockEmbeddingProvider: LocalEmbeddingProviding {
         if lower.contains("sourdough") || lower.contains("coffee") || lower.contains("grocery") {
             vec[3] += 1.0
         }
-        return SemanticMemoryRanker.l2Normalize(vec) ?? [1, 0, 0, 0]
+        return SemanticMemoryRanker.l2Normalize(vec) ?? Array(repeating: Float(1), count: max(4, dimension))
     }
 }
 
@@ -356,6 +389,12 @@ struct LocalTranscriptedMemoryStoreTests {
     func embeddingClientSecurityAndParsing() async throws {
         let args = LocalLlamaEmbeddingClient.helperArguments(modelPath: "/tmp/model.gguf", port: 17_879)
         #expect(args.contains("--embedding"))
+        #expect(args.contains("--pooling"))
+        if let poolingIndex = args.firstIndex(of: "--pooling"), poolingIndex + 1 < args.count {
+            #expect(args[poolingIndex + 1] == "mean")
+        } else {
+            Issue.record("Expected --pooling mean in helperArguments")
+        }
         #expect(args.contains("--no-webui"))
         #expect(args.contains("127.0.0.1"))
         #expect(args.contains("17879"))
@@ -441,5 +480,227 @@ struct LocalTranscriptedMemoryStoreTests {
         let elapsed = ContinuousClock.now - start
         #expect(timedOut == nil)
         #expect(elapsed < .milliseconds(500))
+    }
+
+    @Test("Real LocalLlamaEmbeddingClient stop() disables embedding and resume() restores it")
+    func realEmbeddingClientStopResumeLifecycle() async throws {
+        let client = LocalLlamaEmbeddingClient(
+            configuration: LocalLlamaEmbeddingConfiguration(
+                enabled: true,
+                manageSubprocess: false,
+                port: 17_879
+            ),
+            requestExecutor: { request in
+                let body = Data(#"[{"index":0,"embedding":[[0.6,0.8]]}]"#.utf8)
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: nil
+                )!
+                return (body, response)
+            }
+        )
+
+        // Works initially.
+        let initial = await client.embed("kubernetes deployment", timeout: .milliseconds(200))
+        #expect(initial != nil)
+
+        // After stop(), embed returns nil cleanly.
+        await client.stop()
+        let whileStopped = await client.embed("kubernetes deployment", timeout: .milliseconds(200))
+        #expect(whileStopped == nil)
+
+        // After resume(), embed works again!
+        await client.resume()
+        let afterResume = await client.embed("kubernetes deployment", timeout: .milliseconds(200))
+        let unwrapped = try #require(afterResume)
+        #expect(unwrapped.count == 2)
+        #expect(abs(unwrapped[0] - 0.6) < 1e-5)
+    }
+
+    @Test("Malformed embedding JSON and HTTP 500 fail open to nil (BM25 fallback)")
+    func malformedEmbeddingJSONAndHTTP500FailOpen() async throws {
+        let malformedClient = LocalLlamaEmbeddingClient(
+            configuration: LocalLlamaEmbeddingConfiguration(enabled: true, manageSubprocess: false),
+            requestExecutor: { request in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data("{not valid json".utf8), response)
+            }
+        )
+        #expect(await malformedClient.embed("hello", timeout: .milliseconds(150)) == nil)
+
+        let wrongShapeClient = LocalLlamaEmbeddingClient(
+            configuration: LocalLlamaEmbeddingConfiguration(enabled: true, manageSubprocess: false),
+            requestExecutor: { request in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"embedding":"not-a-vector"}"#.utf8), response)
+            }
+        )
+        #expect(await wrongShapeClient.embed("hello", timeout: .milliseconds(150)) == nil)
+
+        let http500Client = LocalLlamaEmbeddingClient(
+            configuration: LocalLlamaEmbeddingConfiguration(enabled: true, manageSubprocess: false),
+            requestExecutor: { request in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"error":"internal server error"}"#.utf8), response)
+            }
+        )
+        #expect(await http500Client.embed("hello", timeout: .milliseconds(150)) == nil)
+    }
+
+    @Test("Toggle off then setEnabled(true) resumes embedder and restores semantic retrieval")
+    func storeToggleOffAndReEnableResumesEmbedder() async throws {
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-26-k8s.md",
+            content: "Kubernetes staging deployment rollout window confirmed for Thursday afternoon."
+        )
+
+        let mockEmbedder = MockEmbeddingProvider()
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: mockEmbedder,
+            nowProvider: { Self.fixedNow }
+        )
+
+        let first = await store.refreshNow()
+        #expect(first.embeddedChunks == 1)
+
+        // Toggle OFF: clears RAM, stops embedder, and causes refreshNow/retrieve to no-op.
+        await store.stopAndClearMemoryCache()
+        #expect(await store.isEnabled == false)
+        #expect(await store.retrieve(query: "kubernetes staging").isEmpty)
+        let disabledRefresh = await store.refreshNow()
+        #expect(disabledRefresh.totalChunks == 0)
+
+        // Toggle ON: resumes embedder and allows reload + retrieval with live embeddings.
+        await store.setEnabled(true)
+        #expect(await store.isEnabled == true)
+        #expect(await mockEmbedder.resumeCallCount == 1)
+
+        let afterReEnable = await store.retrieve(query: "kubernetes staging", limit: 2)
+        #expect(afterReEnable.count == 1)
+        #expect(afterReEnable[0].text.contains("Kubernetes"))
+    }
+
+    @Test("Concurrent deleteIndex racing in-flight refresh and retrieve wipes index.bin and returns empty")
+    func concurrentDeleteIndexRacesRefreshAndRetrieve() async throws {
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-26-deploy.md",
+            content: "Kubernetes staging deployment rollout checklist with load test verification."
+        )
+
+        // 1. Race deleteIndex() against an in-flight slow refresh.
+        let slowEmbedder = MockEmbeddingProvider(delay: .milliseconds(120))
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: slowEmbedder,
+            liveQueryEmbedTimeout: .milliseconds(500),
+            indexingEmbedTimeout: .seconds(2),
+            nowProvider: { Self.fixedNow }
+        )
+
+        let refreshTask = Task { await store.refreshNow() }
+        try? await Task.sleep(for: .milliseconds(25))
+        await store.deleteIndex()
+        _ = await refreshTask.value
+
+        let indexFile = await store.indexFileURL
+        #expect(!FileManager.default.fileExists(atPath: indexFile.path))
+        #expect(await store.indexedChunkCount == 0)
+        #expect(await store.isEnabled == false)
+
+        // 2. Re-enable, populate index, then race deleteIndex() against an in-flight retrieve().
+        await store.setEnabled(true)
+        await slowEmbedder.setDelay(.zero)
+        let populated = await store.refreshNow()
+        #expect(populated.embeddedChunks == 1)
+        #expect(FileManager.default.fileExists(atPath: indexFile.path))
+
+        // Deliberately drift index.bin mode to 0644 to verify deleteIndex fallback still removes it.
+        #expect(chmod(indexFile.path, 0o644) == 0)
+
+        await slowEmbedder.setDelay(.milliseconds(120))
+        let retrieveTask = Task {
+            await store.retrieve(query: "kubernetes staging rollout", limit: 2)
+        }
+        try? await Task.sleep(for: .milliseconds(25))
+        await store.deleteIndex()
+        let racedResults = await retrieveTask.value
+
+        #expect(racedResults.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: indexFile.path))
+        #expect(await store.indexedChunkCount == 0)
+    }
+
+    @Test("Corrupt/truncated index.bin and model-fingerprint mismatch recover cleanly without crashing")
+    func corruptIndexAndModelFingerprintMismatchRecovery() async throws {
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-26-k8s.md",
+            content: "Kubernetes staging deployment verification runs every Thursday afternoon."
+        )
+
+        // 1. Corrupt/truncated index.bin on disk is discarded and rebuilt cleanly.
+        try FileManager.default.createDirectory(at: fixture.indexURL, withIntermediateDirectories: true)
+        #expect(chmod(fixture.indexURL.path, 0o700) == 0)
+        let indexFile = fixture.indexURL.appendingPathComponent("index.bin")
+        try Data("TLDM\u{01}\u{00}\u{00}\u{00}corrupt-truncated".utf8).write(to: indexFile)
+        #expect(chmod(indexFile.path, 0o600) == 0)
+
+        let modelV1 = MockEmbeddingProvider(modelIdentifier: "embeddinggemma-v1", vectorDimension: 4)
+        let storeV1 = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: modelV1,
+            nowProvider: { Self.fixedNow }
+        )
+
+        // Retrieving before refresh sees corrupt file, discards cleanly, returns empty without crashing.
+        #expect(await storeV1.retrieve(query: "kubernetes staging").isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: indexFile.path))
+
+        // Refresh rebuilds valid v2 index.bin with modelV1 fingerprint and 4-D vectors.
+        let v1Stats = await storeV1.refreshNow()
+        #expect(v1Stats.embeddedChunks == 1)
+        #expect(FileManager.default.fileExists(atPath: indexFile.path))
+
+        // 2. Relaunch with a DIFFERENT embedding model (different fingerprint + 6-D vectors).
+        let modelV2 = MockEmbeddingProvider(modelIdentifier: "embeddinggemma-v2", vectorDimension: 6)
+        let storeV2 = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: modelV2,
+            nowProvider: { Self.fixedNow }
+        )
+
+        // Before refresh, retrieve loads chunks with invalidated vectors (BM25 fallback, never mixes v1 vectors).
+        let fallbackResults = await storeV2.retrieve(query: "kubernetes staging deployment", limit: 2)
+        #expect(fallbackResults.count == 1)
+        #expect(await modelV2.singleCallCount == 0)
+
+        // Refresh backfills fresh v2 vectors without reparsing unchanged markdown file.
+        let v2Stats = await storeV2.refreshNow()
+        #expect(v2Stats.skippedUnchangedFiles == 1)
+        #expect(v2Stats.embeddedChunks == 1)
+        #expect(await modelV2.embeddedTextCount == 1)
+
+        // Subsequent semantic retrieval now uses modelV2 embeddings.
+        let v2Results = await storeV2.retrieve(query: "kubernetes staging", limit: 2)
+        #expect(v2Results.count == 1)
+        #expect(await modelV2.singleCallCount == 1)
     }
 }

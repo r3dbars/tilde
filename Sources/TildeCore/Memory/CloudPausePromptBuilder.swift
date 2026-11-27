@@ -56,15 +56,18 @@ public enum CloudPausePromptBuilder {
     private static let unsafeScalars: Set<Unicode.Scalar> = [
         "\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}", "\u{FEFF}",
     ]
-    private static let refusalMarkers = [
-        "i cannot assist",
-        "i can't assist",
-        "cannot help with that",
-        "as an ai",
-        "as a language model",
-    ]
+    private static let refusalRegex = try! NSRegularExpression(
+        pattern: #"\b(?:i\s+cannot\s+assist|i\s+can['\u2019]t\s+assist|cannot\s+help\s+with\s+that|as\s+an\s+ai|as\s+a\s+language\s+model)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let localUserPathRegex = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9._-])/(?:Users|home)/[^\s"'<>()\[\]{},;|`\u27E8\u27E9]*[^\s"'<>()\[\]{},;|`\u27E8\u27E9.!?:]"#
+    )
     private static let attachedPunctuation: Set<Character> = [
         ",", ".", "!", "?", ";", ":", "'", "\u{2019}", ")", "]",
+    ]
+    private static let spaceAfterPunctuation: Set<Character> = [
+        ".", "!", "?", ",", ";", ":", ")", "]",
     ]
     private static let labelRegex = try! NSRegularExpression(
         pattern: #"^(?:(?:reply|continuation|completion|suggestion|output|answer|response|assistant|draft|next\s+words?)\s*:\s*)"#,
@@ -100,7 +103,8 @@ public enum CloudPausePromptBuilder {
             sections.append(memoriesBlock)
         }
 
-        let scrubbedPrefix = scrubForCloud(String(textBeforeCursor.suffix(maxTypedPrefixCharacters)))
+        let fullScrubbedPrefix = scrubForCloud(textBeforeCursor)
+        let scrubbedPrefix = safeWordBoundarySuffix(fullScrubbedPrefix, limit: maxTypedPrefixCharacters)
         switch requestKind {
         case .emptyCursor:
             sections.append("CursorState: empty_cursor")
@@ -140,31 +144,38 @@ public enum CloudPausePromptBuilder {
     ) -> String? {
         guard !containsUnsafeCharacter(raw) else { return nil }
 
-        // Strip reasoning blocks and fenced code wrappers before extracting the first content line.
-        var candidate = raw
-            .replacingOccurrences(of: #"(?is)<think>.*?</think>"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)</?think>"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip closed `<think>...</think>` blocks first; if an opening `<think>` is unterminated,
+        // drop everything from `<think>` through the end of the string so reasoning never leaks.
+        var working = raw
+            .replacingOccurrences(of: #"(?is)<think>[\s\S]*?</think>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?is)<think>[\s\S]*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)</think>"#, with: "", options: .regularExpression)
 
-        if candidate.hasPrefix("```") {
-            let lines = candidate.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if working.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("```") {
+            let trimmedFence = working.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lines = trimmedFence.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             let innerLines = lines.dropFirst().prefix(while: { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") })
-            candidate = innerLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            working = innerLines.joined(separator: "\n")
         }
 
-        let firstLine = candidate
+        let firstRawLine = working
             .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first(where: { !$0.isEmpty }) ?? ""
+            .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
+        let hadLeadingSpace = detectLeadingSpace(in: firstRawLine)
 
-        candidate = cleanWrappersAndLabels(firstLine)
+        let candidate = cleanWrappersAndLabels(firstRawLine)
         guard !candidate.isEmpty else { return nil }
         guard candidate.lowercased() != noSuggestionSentinel else { return nil }
         guard !isRefusalOrMetaLeak(candidate) else { return nil }
 
-        // Fail closed if the model output contains a structured secret.
-        let secretCheck = SecretRules.scrub(candidate, config: .forPromptContext)
+        // Fail closed if the model output contains any secret or PII (strict `.forPersistence` rules)
+        // or a local POSIX user path.
+        let secretCheck = SecretRules.scrub(candidate, config: .forPersistence)
         guard secretCheck.findings.isEmpty else { return nil }
+        let candidateRange = NSRange(location: 0, length: (candidate as NSString).length)
+        guard localUserPathRegex.firstMatch(in: candidate, range: candidateRange) == nil else {
+            return nil
+        }
 
         // Apply speculative prefix slicing and echo removal.
         let sliced: String
@@ -180,13 +191,18 @@ public enum CloudPausePromptBuilder {
             guard let matched = sliceForPauseSpeculation(
                 candidate: candidate,
                 baselineTextBeforeCursor: baseline,
-                currentTextBeforeCursor: textBeforeCursor
+                currentTextBeforeCursor: textBeforeCursor,
+                hadLeadingSpace: hadLeadingSpace
             ) else {
                 return nil
             }
             sliced = matched
         } else {
-            sliced = slicePauseOverlap(candidate: candidate, textBeforeCursor: textBeforeCursor)
+            sliced = slicePauseOverlap(
+                candidate: candidate,
+                textBeforeCursor: textBeforeCursor,
+                hadLeadingSpace: hadLeadingSpace
+            )
         }
 
         let bounded = boundOutput(sliced)
@@ -244,7 +260,8 @@ public enum CloudPausePromptBuilder {
         guard let scaffold else { return nil }
         let trimmed = scaffold.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let scrubbed = scrubForCloud(String(trimmed.prefix(maxVoiceScaffoldCharacters)))
+        let scrubbedFull = scrubForCloud(trimmed)
+        let scrubbed = safeWordBoundaryPrefix(scrubbedFull, limit: maxVoiceScaffoldCharacters)
         guard !scrubbed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return "VoiceExamples (style only, never copy facts):\n\(jsonQuoted(scrubbed))"
     }
@@ -257,8 +274,11 @@ public enum CloudPausePromptBuilder {
             var header = "Conversation:"
             if let title = scene.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
                !title.isEmpty {
-                let scrubbedTitle = scrubForCloud(String(title.prefix(120)))
-                header += "\n{\"window\":\(jsonQuoted(scrubbedTitle))}"
+                let scrubbedFullTitle = scrubForCloud(title)
+                let scrubbedTitle = safeWordBoundaryPrefix(scrubbedFullTitle, limit: 120)
+                if !scrubbedTitle.isEmpty {
+                    header += "\n{\"window\":\(jsonQuoted(scrubbedTitle))}"
+                }
             }
             var budget = maxSceneCharacters - header.count
             var lines: [String] = []
@@ -272,7 +292,8 @@ public enum CloudPausePromptBuilder {
                     budget -= (line.count + 1)
                 } else if lines.isEmpty {
                     let allowedText = max(24, budget - 40)
-                    let tail = String(scrubbedText.suffix(allowedText))
+                    let tail = safeWordBoundarySuffix(scrubbedText, limit: allowedText)
+                    guard !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { break }
                     let clippedLine = "{\"speaker\":\(jsonQuoted(speakerLabel(turn.speaker))),\"text\":\(jsonQuoted(tail))}"
                     lines.append(clippedLine)
                     break
@@ -285,7 +306,8 @@ public enum CloudPausePromptBuilder {
 
         case .referencing:
             guard let snippet = scene.referenceSnippets.first else { return nil }
-            let scrubbed = scrubForCloud(String(snippet.prefix(maxSceneCharacters)))
+            let scrubbedFull = scrubForCloud(snippet)
+            let scrubbed = safeWordBoundaryPrefix(scrubbedFull, limit: maxSceneCharacters)
             guard !scrubbed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             return "Reference:\n{\"text\":\(jsonQuoted(scrubbed))}"
 
@@ -303,7 +325,8 @@ public enum CloudPausePromptBuilder {
             guard remaining > 40 else { break }
             let scrubbed = scrubForCloud(snippet.text).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !scrubbed.isEmpty else { continue }
-            let clipped = scrubbed.count <= remaining ? scrubbed : String(scrubbed.prefix(remaining))
+            let clipped = safeWordBoundaryPrefix(scrubbed, limit: remaining)
+            guard !clipped.isEmpty else { continue }
             let line = "{\"source\":\(jsonQuoted(snippet.sourceKind.rawValue)),\"date\":\(jsonQuoted(snippet.dateISO)),\"text\":\(jsonQuoted(clipped))}"
             lines.append(line)
             remaining -= clipped.count
@@ -315,8 +338,80 @@ public enum CloudPausePromptBuilder {
 
     private static func scrubForCloud(_ text: String) -> String {
         let first = SecretRules.scrub(text, config: .forPersistence)
-        let second = SecretRules.scrub(first.clean, config: .forPersistence)
-        return second.findings.isEmpty ? second.clean : ""
+        let pathScrubbed = scrubLocalUserPaths(first.clean)
+        let second = SecretRules.scrub(pathScrubbed, config: .forPersistence)
+        guard second.findings.isEmpty else { return "" }
+        let range = NSRange(location: 0, length: (second.clean as NSString).length)
+        guard localUserPathRegex.firstMatch(in: second.clean, range: range) == nil else {
+            return ""
+        }
+        return second.clean
+    }
+
+    private static func scrubLocalUserPaths(_ text: String) -> String {
+        let nsText = text as NSString
+        let range = NSRange(location: 0, length: nsText.length)
+        return localUserPathRegex.stringByReplacingMatches(
+            in: text,
+            range: range,
+            withTemplate: "\u{27E8}redacted:path\u{27E9}"
+        )
+    }
+
+    /// Truncates from the end while never leaving a half-cut `⟨redacted:...⟩` marker.
+    private static func safeWordBoundaryPrefix(_ text: String, limit: Int) -> String {
+        guard limit > 0, text.count > limit else { return text }
+        let cutoff = text.index(text.startIndex, offsetBy: limit)
+        let splitInsideToken = cutoff < text.endIndex
+            && !text[text.index(before: cutoff)].isWhitespace
+            && !text[cutoff].isWhitespace
+        var slice = String(text[..<cutoff])
+
+        if let openIndex = slice.lastIndex(of: "\u{27E8}") {
+            let tail = slice[openIndex...]
+            if !tail.contains("\u{27E9}") {
+                slice = String(slice[..<openIndex])
+                return slice.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        if splitInsideToken,
+           let lastSpace = slice.lastIndex(where: \.isWhitespace),
+           slice.distance(from: slice.startIndex, to: lastSpace) >= min(40, limit / 2) {
+            slice = String(slice[..<lastSpace])
+        }
+        return slice.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Truncates from the start while never leaving a half-cut `⟨redacted:...⟩` marker
+    /// and always preserving trailing whitespace (cursor boundary context).
+    private static func safeWordBoundarySuffix(_ text: String, limit: Int) -> String {
+        guard limit > 0, text.count > limit else { return text }
+        let cutoff = text.index(text.endIndex, offsetBy: -limit)
+        let splitInsideToken = cutoff > text.startIndex
+            && !text[text.index(before: cutoff)].isWhitespace
+            && !text[cutoff].isWhitespace
+        var slice = String(text[cutoff...])
+
+        if let closeIndex = slice.firstIndex(of: "\u{27E9}") {
+            let head = slice[..<closeIndex]
+            if !head.contains("\u{27E8}") {
+                slice = String(slice[slice.index(after: closeIndex)...])
+                if slice.contains(where: { !$0.isWhitespace }) {
+                    slice = String(slice.drop(while: { $0 == " " || $0 == "\t" }))
+                }
+                return slice
+            }
+        }
+
+        if splitInsideToken,
+           let firstSpace = slice.firstIndex(where: \.isWhitespace) {
+            let afterSpace = slice.index(after: firstSpace)
+            if slice.distance(from: afterSpace, to: slice.endIndex) >= min(40, limit / 2) {
+                slice = String(slice[afterSpace...])
+            }
+        }
+        return slice
     }
 
     private static func speakerLabel(_ speaker: ScreenScene.Speaker) -> String {
@@ -328,7 +423,9 @@ public enum CloudPausePromptBuilder {
     }
 
     private static func jsonQuoted(_ value: String) -> String {
-        guard let data = try? JSONEncoder().encode(value),
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let data = try? encoder.encode(value),
               let encoded = String(data: data, encoding: .utf8) else {
             let escaped = value
                 .replacingOccurrences(of: "\\", with: "\\\\")
@@ -340,6 +437,25 @@ public enum CloudPausePromptBuilder {
     }
 
     // MARK: - Output Cleaning & Speculative Prefix Slicing
+
+    private static func detectLeadingSpace(in rawLine: String) -> Bool {
+        if rawLine.first == " " || rawLine.first == "\t" {
+            return true
+        }
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        if trimmed.count >= 3,
+           let first = trimmed.first,
+           let last = trimmed.last,
+           (first == "\"" && last == "\"")
+               || (first == "`" && last == "`")
+               || (first == "\u{201C}" && last == "\u{201D}") {
+            let inner = trimmed.dropFirst().dropLast()
+            if inner.first == " " || inner.first == "\t" {
+                return true
+            }
+        }
+        return false
+    }
 
     private static func cleanWrappersAndLabels(_ rawLine: String) -> String {
         var text = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -364,19 +480,55 @@ public enum CloudPausePromptBuilder {
             ("\u{2018}", "\u{2019}"),
         ]
         while result.count >= 2, let first = result.first, let last = result.last {
-            if pairs.contains(where: { $0.0 == first && $0.1 == last }) {
-                result = String(result.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
+            guard let pair = pairs.first(where: { $0.0 == first && $0.1 == last }) else {
                 break
             }
+            let inner = String(result.dropFirst().dropLast())
+            guard wrapsEntireCompletion(inner: inner, open: pair.0, close: pair.1) else {
+                break
+            }
+            result = inner.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        // Strip unmatched stray backticks or leading/trailing double quotes from partial wrapping.
-        if result.hasPrefix("`") { result.removeFirst() }
-        if result.hasSuffix("`") { result.removeLast() }
-        if result.hasPrefix("\"") { result.removeFirst() }
-        if result.hasSuffix("\"") { result.removeLast() }
+        // Only strip a lone stray backtick if there are no internal backticks; never strip
+        // unmatched double quotes that may belong to balanced internal quotes like `said "hello"`.
+        if result.hasPrefix("`") && result.filter({ $0 == "`" }).count == 1 {
+            result.removeFirst()
+        } else if result.hasSuffix("`") && result.filter({ $0 == "`" }).count == 1 {
+            result.removeLast()
+        }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func wrapsEntireCompletion(inner: String, open: Character, close: Character) -> Bool {
+        if open == close {
+            // For single quotes, allow internal apostrophes flanked by letters (e.g., `'I'll be there'`).
+            if open == "'" {
+                let chars = Array(inner)
+                for idx in chars.indices where chars[idx] == "'" {
+                    let prevIsLetter = idx > 0 && chars[idx - 1].isLetter
+                    let nextIsLetter = idx + 1 < chars.count && chars[idx + 1].isLetter
+                    if !(prevIsLetter && nextIsLetter) {
+                        return false
+                    }
+                }
+                return true
+            }
+            // For `"` and `` ` ``, an internal occurrence means the outer delimiter closed earlier
+            // (e.g., `"hello" and "world"`), so do not strip outer quotes.
+            return !inner.contains(open)
+        }
+
+        // Asymmetric smart quotes: verify nesting depth never drops below 0 inside `inner`.
+        var depth = 0
+        for ch in inner {
+            if ch == open {
+                depth += 1
+            } else if ch == close {
+                depth -= 1
+                if depth < 0 { return false }
+            }
+        }
+        return depth == 0
     }
 
     private static func stripLeadingLabel(_ text: String) -> String {
@@ -408,7 +560,8 @@ public enum CloudPausePromptBuilder {
     private static func sliceForPauseSpeculation(
         candidate: String,
         baselineTextBeforeCursor: String,
-        currentTextBeforeCursor: String
+        currentTextBeforeCursor: String,
+        hadLeadingSpace: Bool
     ) -> String? {
         // If user backspaced or edited before the baseline, the in-flight suggestion is stale.
         guard currentTextBeforeCursor.hasPrefix(baselineTextBeforeCursor) else {
@@ -416,7 +569,8 @@ public enum CloudPausePromptBuilder {
         }
         let strippedBaseline = slicePauseOverlap(
             candidate: candidate,
-            textBeforeCursor: baselineTextBeforeCursor
+            textBeforeCursor: baselineTextBeforeCursor,
+            hadLeadingSpace: hadLeadingSpace
         )
         let typedDelta = String(currentTextBeforeCursor.dropFirst(baselineTextBeforeCursor.count))
         if typedDelta.isEmpty {
@@ -442,22 +596,19 @@ public enum CloudPausePromptBuilder {
         let candChars = Array(candidate)
         guard !typedChars.isEmpty else { return candidate }
 
-        // If `typedPrefix` starts with leading whitespace and `candidate` does not,
-        // skip matching leading whitespace on whichever side has it only if both start cleanly.
         var tIndex = 0
         var cIndex = 0
         while tIndex < typedChars.count && typedChars[tIndex].isWhitespace {
-            if cIndex < candChars.count && candChars[cIndex].isWhitespace {
-                cIndex += 1
-            }
             tIndex += 1
-        }
-        guard tIndex < typedChars.count else {
-            // User only typed whitespace.
-            return candidate
         }
         while cIndex < candChars.count && candChars[cIndex].isWhitespace {
             cIndex += 1
+        }
+        guard tIndex < typedChars.count else {
+            // User only typed whitespace: consume any leading whitespace in `candidate`
+            // so we never emit a duplicate leading space.
+            guard cIndex < candChars.count else { return "" }
+            return String(candChars[cIndex...])
         }
 
         while tIndex < typedChars.count {
@@ -495,7 +646,8 @@ public enum CloudPausePromptBuilder {
     /// normalizes leading spacing relative to `textBeforeCursor`.
     private static func slicePauseOverlap(
         candidate: String,
-        textBeforeCursor: String
+        textBeforeCursor: String,
+        hadLeadingSpace: Bool
     ) -> String {
         guard !textBeforeCursor.isEmpty else { return candidate }
 
@@ -544,14 +696,21 @@ public enum CloudPausePromptBuilder {
             return remainder
         }
 
-        // 2. No overlap: ensure clean spacing relative to `textBeforeCursor`.
+        // 2. No overlap: ensure clean spacing relative to `textBeforeCursor` without
+        //    ever splitting a mid-word continuation (e.g., `"tomor"` + `"row at noon"`).
         if textBeforeCursor.last?.isWhitespace == true {
             return String(candidate.drop(while: \.isWhitespace))
         }
         if let first = candidate.first, first.isWhitespace || attachedPunctuation.contains(first) {
             return candidate
         }
-        return " " + candidate
+        if hadLeadingSpace {
+            return " " + candidate
+        }
+        if let last = textBeforeCursor.last, spaceAfterPunctuation.contains(last) {
+            return " " + candidate
+        }
+        return candidate
     }
 
     private static func boundOutput(_ text: String) -> String {
@@ -573,7 +732,8 @@ public enum CloudPausePromptBuilder {
     }
 
     private static func isRefusalOrMetaLeak(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        return refusalMarkers.contains(where: lower.contains)
+        let nsText = text as NSString
+        let range = NSRange(location: 0, length: nsText.length)
+        return refusalRegex.firstMatch(in: text, range: range) != nil
     }
 }

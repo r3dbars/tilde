@@ -5,12 +5,19 @@ import TildeCore
 /// Implementations must fail open cleanly (`nil`) on timeout, missing model, or
 /// disabled state so `LocalTranscriptedMemoryStore` falls back to `<5 ms` BM25 ranking.
 protocol LocalEmbeddingProviding: Sendable {
+    /// Stable model identifier hashed into `index.bin` so vector spaces are never mixed
+    /// across embedding model upgrades or switches.
+    var embeddingModelIdentifier: String { get }
+
     func embed(_ text: String, timeout: Duration) async -> [Float]?
     func embedBatch(_ texts: [String], timeout: Duration) async -> [[Float]?]
     func stop() async
+    func resume() async
 }
 
 extension LocalEmbeddingProviding {
+    var embeddingModelIdentifier: String { "embeddinggemma-2-q8_0" }
+
     func embedBatch(_ texts: [String], timeout: Duration) async -> [[Float]?] {
         var results: [[Float]?] = []
         results.reserveCapacity(texts.count)
@@ -25,6 +32,7 @@ extension LocalEmbeddingProviding {
     }
 
     func stop() async {}
+    func resume() async {}
 }
 
 struct LocalLlamaEmbeddingConfiguration: Equatable, Sendable {
@@ -155,6 +163,11 @@ actor LocalLlamaEmbeddingClient: LocalEmbeddingProviding {
         }
     }
 
+    nonisolated var embeddingModelIdentifier: String {
+        let name = configuration.modelURL.lastPathComponent
+        return name.isEmpty ? "embeddinggemma-2-q8_0" : name
+    }
+
     /// Loopback-only arguments for a managed `llama-server --embedding` child.
     /// Deliberately excludes `LLAMA_API_KEY` (supplied only via environment).
     static func helperArguments(modelPath: String, port: Int) -> [String] {
@@ -163,6 +176,7 @@ actor LocalLlamaEmbeddingClient: LocalEmbeddingProviding {
             "--host", "127.0.0.1",
             "--port", String(port),
             "--embedding",
+            "--pooling", "mean",
             "-c", "2048",
             "-b", "2048",
             "-ub", "2048",
@@ -248,9 +262,12 @@ actor LocalLlamaEmbeddingClient: LocalEmbeddingProviding {
         }
     }
 
-    /// Resets stopped state so the client can be reused after being paused.
-    func resume() {
+    /// Resets stopped state so the client can be reused after being paused or toggled off/on.
+    func resume() async {
         isStopped = false
+        if case .failed = subprocessState {
+            subprocessState = .idle
+        }
     }
 
     // MARK: - Request Construction & Response Parsing

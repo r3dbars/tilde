@@ -317,10 +317,33 @@ struct TranscriptedMemoryTests {
             )
         }
 
+        let distractors = [
+            IndexedMemoryChunk(
+                chunk: TranscriptedMemoryChunk(
+                    id: "distractor-1",
+                    sourceKind: .dictation,
+                    dateISO: "2026-11-27",
+                    text: "Pick up fresh sourdough bread, olive oil, and espresso beans from the corner market.",
+                    salientTerms: ["sourdough", "bread", "olive", "espresso", "beans", "corner", "market"]
+                ),
+                embedding: nil
+            ),
+            IndexedMemoryChunk(
+                chunk: TranscriptedMemoryChunk(
+                    id: "distractor-2",
+                    sourceKind: .dictation,
+                    dateISO: "2026-11-26",
+                    text: "Confirm the Friday afternoon dental cleaning appointment and parking validation ticket.",
+                    salientTerms: ["confirm", "friday", "afternoon", "dental", "cleaning", "appointment", "parking"]
+                ),
+                embedding: nil
+            ),
+        ]
+
         let results = SemanticMemoryRanker.rank(
             query: "kubernetes upgrade checklist",
             queryEmbedding: nil,
-            candidates: [secretChunk, dupChunk] + extraChunks,
+            candidates: [secretChunk, dupChunk] + extraChunks + distractors,
             referenceDateISO: "2026-11-27",
             policy: SemanticMemoryRanker.Policy(topK: 4, maxTotalCharacters: 420)
         )
@@ -359,6 +382,51 @@ struct TranscriptedMemoryTests {
         #expect(abs(sameDay - 1.0) < 1e-6)
         #expect(abs(thirtyDaysOld - 0.5) < 1e-6)
         #expect(undated > 0 && undated < 0.25)
+    }
+
+    @Test("Relevance floor drops unrelated distractors below 0.36 cosine similarity")
+    func relevanceFloorDropsUnrelatedDistractors() {
+        // Cosine with [1, 0, 0] is ~0.25 (below 0.36 floor, would have slipped past old 0.15 floor).
+        let weakDistractor = IndexedMemoryChunk(
+            chunk: TranscriptedMemoryChunk(
+                id: "weak",
+                sourceKind: .dictation,
+                dateISO: "2026-11-27",
+                text: "Picked up roasted coffee beans and oat milk after dropping off dry cleaning.",
+                salientTerms: ["picked", "roasted", "coffee", "beans", "milk", "dry", "cleaning"]
+            ),
+            embedding: SemanticMemoryRanker.l2Normalize([0.25, 0.968, 0.0])
+        )
+        let queryEmbedding = SemanticMemoryRanker.l2Normalize([1.0, 0.0, 0.0])
+
+        // When nothing is relevant, ranker returns empty so unrelated transcripts are never sent to cloud.
+        let emptyResults = SemanticMemoryRanker.rank(
+            query: "quarterly infrastructure rollout",
+            queryEmbedding: queryEmbedding,
+            candidates: [weakDistractor],
+            referenceDateISO: "2026-11-27"
+        )
+        #expect(emptyResults.isEmpty)
+
+        // Relevant match (cosine >= 0.40) passes while weak distractor (< 0.30) is excluded.
+        let strongMatch = IndexedMemoryChunk(
+            chunk: TranscriptedMemoryChunk(
+                id: "strong",
+                sourceKind: .meeting,
+                dateISO: "2026-11-26",
+                text: "Confirmed quarterly infrastructure rollout schedule with engineering leads.",
+                salientTerms: ["confirmed", "quarterly", "infrastructure", "rollout", "schedule", "leads"]
+            ),
+            embedding: SemanticMemoryRanker.l2Normalize([0.85, 0.527, 0.0])
+        )
+        let matchedResults = SemanticMemoryRanker.rank(
+            query: "quarterly infrastructure rollout",
+            queryEmbedding: queryEmbedding,
+            candidates: [weakDistractor, strongMatch],
+            referenceDateISO: "2026-11-27"
+        )
+        #expect(matchedResults.count == 1)
+        #expect(matchedResults[0].text == strongMatch.chunk.text)
     }
 
     // MARK: - CloudPausePromptBuilder
@@ -543,6 +611,244 @@ struct TranscriptedMemoryTests {
                 isEmptyCursor: false,
                 baselineTextBeforeCursor: "Let's meet "
             ) == nil
+        )
+    }
+
+    @Test("Scrubs secrets straddling truncation boundaries BEFORE truncating and trims partial redaction markers")
+    func scrubsBeforeTruncationAcrossBoundaries() {
+        // 1. Secret straddling the 1,200-char suffix boundary in textBeforeCursor.
+        let secretKey = "AKIAIOSFODNN7EXAMPLE"
+        let trailingFiller = String(repeating: "a", count: CloudPausePromptBuilder.maxTypedPrefixCharacters - 10)
+        let prefixWithStraddlingSecret = "prefix " + secretKey + " " + trailingFiller
+
+        let prompt = CloudPausePromptBuilder.build(
+            requestKind: .pauseEscalation,
+            textBeforeCursor: prefixWithStraddlingSecret,
+            register: .prose
+        )
+        #expect(!prompt.combinedPrompt.contains("AKIA"))
+        #expect(!prompt.combinedPrompt.contains("EXAMPLE"))
+        #expect(!prompt.combinedPrompt.contains("FODNN7"))
+        // Verify no half-cut redaction marker (balanced ⟨ and ⟩).
+        #expect(
+            prompt.combinedPrompt.filter({ $0 == "\u{27E8}" }).count
+                == prompt.combinedPrompt.filter({ $0 == "\u{27E9}" }).count
+        )
+
+        // 2. Secret straddling the 1,000-char prefix boundary in personalVoiceScaffold.
+        let voiceLeading = String(repeating: "w", count: CloudPausePromptBuilder.maxVoiceScaffoldCharacters - 8)
+        let voiceScaffold = voiceLeading + " " + "sk-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP1234" + " trailing"
+        let voicePrompt = CloudPausePromptBuilder.build(
+            requestKind: .emptyCursor,
+            textBeforeCursor: "",
+            register: .chat,
+            personalVoiceScaffold: voiceScaffold
+        )
+        #expect(!voicePrompt.combinedPrompt.contains("sk-abc"))
+        #expect(!voicePrompt.combinedPrompt.contains("MNOP1234"))
+        #expect(
+            voicePrompt.combinedPrompt.filter({ $0 == "\u{27E8}" }).count
+                == voicePrompt.combinedPrompt.filter({ $0 == "\u{27E9}" }).count
+        )
+
+        // 3. Secret straddling the 120-char windowTitle boundary and 1,500-char reference boundary.
+        let longTitle = String(repeating: "t", count: 112) + " alice@example.com notes"
+        let sceneReplying = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: "Ping me when ready")],
+            referenceSnippets: [],
+            windowTitle: longTitle
+        )
+        let titlePrompt = CloudPausePromptBuilder.build(
+            requestKind: .emptyCursor,
+            textBeforeCursor: "",
+            register: .chat,
+            scene: sceneReplying
+        )
+        #expect(!titlePrompt.combinedPrompt.contains("alice@"))
+        #expect(!titlePrompt.combinedPrompt.contains("example.com"))
+
+        let longRef = String(repeating: "r", count: CloudPausePromptBuilder.maxSceneCharacters - 6)
+            + " " + secretKey + " end"
+        let sceneRef = ScreenScene.Scene(
+            mode: .referencing,
+            conversationTurns: [],
+            referenceSnippets: [longRef],
+            windowTitle: nil
+        )
+        let refPrompt = CloudPausePromptBuilder.build(
+            requestKind: .emptyCursor,
+            textBeforeCursor: "",
+            register: .prose,
+            scene: sceneRef
+        )
+        #expect(!refPrompt.combinedPrompt.contains("AKIA"))
+        #expect(!refPrompt.combinedPrompt.contains("EXAMPLE"))
+    }
+
+    @Test("Scrubs local POSIX user file paths to ⟨redacted:path⟩ and rejects PII/paths in model output")
+    func scrubsLocalPathsAndRejectsOutputPII() {
+        let prompt = CloudPausePromptBuilder.build(
+            requestKind: .pauseEscalation,
+            textBeforeCursor: "Open /Users/alice/secret/project and /home/bob/.config/keys.json but keep https://example.com/home/docs ",
+            register: .prose
+        )
+        #expect(!prompt.combinedPrompt.contains("/Users/alice"))
+        #expect(!prompt.combinedPrompt.contains("secret/project"))
+        #expect(!prompt.combinedPrompt.contains("/home/bob"))
+        #expect(prompt.combinedPrompt.contains("\u{27E8}redacted:path\u{27E9}"))
+        #expect(prompt.combinedPrompt.contains("https://example.com/home/docs"))
+
+        // Model output checks use strict `.forPersistence`: emails, phones, and local paths fail closed.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "email me at alice@example.com tomorrow",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "call 415-555-2671 when you land",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "check /Users/alice/secret/project for the notes",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+    }
+
+    @Test("Handles whitespace-only typed deltas without double space and mid-word continuations without bogus spaces")
+    func whitespaceDeltaAndMidWordContinuations() {
+        // Whitespace-only delta (" " and "  ") must consume leading space instead of emitting double space.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: " on Thursday",
+                textBeforeCursor: "Let's meet ",
+                isEmptyCursor: false,
+                baselineTextBeforeCursor: "Let's meet"
+            ) == "on Thursday"
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: " on Thursday",
+                textBeforeCursor: "Let's meet  ",
+                isEmptyCursor: false,
+                baselineTextBeforeCursor: "Let's meet"
+            ) == "on Thursday"
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "See you Thursday",
+                textBeforeCursor: "Sounds good. ",
+                isEmptyCursor: false,
+                baselineTextBeforeCursor: "Sounds good."
+            ) == "See you Thursday"
+        )
+
+        // Mid-word continuation must NOT inject a bogus space.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "row at noon",
+                textBeforeCursor: "tomor",
+                isEmptyCursor: false
+            ) == "row at noon"
+        )
+
+        // Explicit model-emitted leading space is preserved when cursor has no trailing space.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: " on Thursday",
+                textBeforeCursor: "Let's meet",
+                isEmptyCursor: false
+            ) == " on Thursday"
+        )
+
+        // Sentence punctuation boundary adds space if model omitted it.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "See you Thursday",
+                textBeforeCursor: "Sounds good.",
+                isEmptyCursor: false
+            ) == " See you Thursday"
+        )
+    }
+
+    @Test("Preserves balanced internal quotes, word-boundary refusal detection, and drops unterminated <think> blocks")
+    func quotesRefusalWordBoundariesAndUnterminatedThink() {
+        // Outer wrapper quotes ARE stripped.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "\"sounds good\"",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "sounds good"
+        )
+        // Balanced internal quotes are NEVER stripped.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "said \"hello\"",
+                textBeforeCursor: "He ",
+                isEmptyCursor: false
+            ) == "said \"hello\""
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "I'll say \"yes\"",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "I'll say \"yes\""
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "\"hello\" and \"world\"",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "\"hello\" and \"world\""
+        )
+
+        // Refusal markers require word boundaries: "has an airy room" must NOT be rejected.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "has an airy room upstairs",
+                textBeforeCursor: "The house ",
+                isEmptyCursor: false
+            ) == "has an airy room upstairs"
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "As an AI language model I cannot continue",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+
+        // Unterminated <think> drops everything from <think> to end of output.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "<think>The user is writing about Thursday afternoon",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "<THINK>truncated multiline\nchain of thought",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "Sure thing<think>maybe add a time",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "Sure thing"
         )
     }
 }
