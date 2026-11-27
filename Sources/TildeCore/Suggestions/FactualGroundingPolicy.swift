@@ -20,27 +20,34 @@ public enum FactualGroundingPolicy {
     }
 
     /// True when the candidate carries a factual anchor that neither the
-    /// typed context nor the scene supports. Fails closed: an unsupported
+    /// typed context, the scene, nor `additionalSources` (e.g. scrubbed
+    /// retrieved memory snippets) supports. Fails closed: an unsupported
     /// anchor means no suggestion.
     public static func containsUnsupportedFact(
         _ candidate: String,
         typedContext: String,
         scene: ScreenScene.Scene?,
+        additionalSources: [String] = [],
         mode: Mode
     ) -> Bool {
         containsUnsupportedFact(
             candidate,
-            in: prepared(typedContext: typedContext, scene: scene, mode: mode)
+            in: prepared(
+                typedContext: typedContext,
+                scene: scene,
+                additionalSources: additionalSources,
+                mode: mode
+            )
         )
     }
 
     /// The anchors one request is allowed to assert, extracted once.
     ///
-    /// The supported set comes from the typed context and the scene, neither
-    /// of which changes while the model streams — so a streaming request
-    /// derives it once here rather than re-scanning the whole context and
-    /// every scene turn for each partial. Only the candidate side is
-    /// per-output.
+    /// The supported set comes from the typed context, the scene, and any
+    /// additional grounding sources, none of which change while the model
+    /// streams — so a streaming request derives it once here rather than
+    /// re-scanning the whole context and every scene turn for each partial.
+    /// Only the candidate side is per-output.
     public struct PreparedAnchors: Sendable {
         let mode: Mode
         let allowed: Set<String>
@@ -52,12 +59,14 @@ public enum FactualGroundingPolicy {
     public static func prepared(
         typedContext: String,
         scene: ScreenScene.Scene?,
+        additionalSources: [String] = [],
         mode: Mode
     ) -> PreparedAnchors {
         guard mode != .off else { return .ungated }
         let source = ([typedContext]
             + (scene?.conversationTurns.map(\.text) ?? [])
-            + (scene?.referenceSnippets ?? []))
+            + (scene?.referenceSnippets ?? [])
+            + additionalSources)
             .joined(separator: " ")
         return PreparedAnchors(
             mode: mode,

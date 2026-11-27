@@ -68,6 +68,43 @@ struct CloudPausePolicyTests {
                 referenceSnippets: []
             )
         ))
+        // User already replied ([other, self]) -> MUST NOT fire empty-cursor starter
+        #expect(!CloudPausePolicy.isActionableEmptyCursorScene(
+            ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Can we meet Thursday?"),
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Yes, Thursday works!"),
+                ],
+                referenceSnippets: []
+            )
+        ))
+        // Trailing whitespace-only other turn after self reply still resolves to self -> false
+        #expect(!CloudPausePolicy.isActionableEmptyCursorScene(
+            ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Can we meet Thursday?"),
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Yes, Thursday works!"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "   \n "),
+                ],
+                referenceSnippets: []
+            )
+        ))
+    }
+
+    @Test("Redaction leak detector catches angle brackets, bracketed/parenthesized redacted tags, and redacted: prefixes")
+    func redactionLeakDetection() {
+        #expect(CloudPausePolicy.containsRedactionLeak("email ⟨redacted:email⟩ soon"))
+        #expect(CloudPausePolicy.containsRedactionLeak("left bracket ⟨ only"))
+        #expect(CloudPausePolicy.containsRedactionLeak("right bracket ⟩ only"))
+        #expect(CloudPausePolicy.containsRedactionLeak("contact [REDACTED:email] today"))
+        #expect(CloudPausePolicy.containsRedactionLeak("see [redacted] for details"))
+        #expect(CloudPausePolicy.containsRedactionLeak("see (Redacted) for details"))
+        #expect(CloudPausePolicy.containsRedactionLeak("token is redacted:secret"))
+        #expect(CloudPausePolicy.containsRedactionLeak("value Redacted: phone"))
+        #expect(!CloudPausePolicy.containsRedactionLeak("Yeah Thursday afternoon works"))
+        #expect(!CloudPausePolicy.containsRedactionLeak("The report was redacted yesterday"))
     }
 
     @Test("Empty-cursor starter refuses sensitive and prompt-injection scenes fail-closed")
@@ -244,62 +281,115 @@ struct CloudPausePolicyTests {
         #expect(CloudPausePolicy.scrubScene(nil) == nil)
     }
 
-    @Test("Pause escalation scheduling requires 3+ typed chars, growing edge, and word/punctuation boundary")
+    @Test("Pause escalation scheduling requires 3+ typed chars in current burst, growing edge, and word/punctuation boundary")
     func pauseEscalationEligibility() {
         #expect(CloudPausePolicy.shouldSchedulePauseEscalation(
             context: "Sounds ",
+            typedText: "Sounds ",
             trailingTextAfterCaret: "",
             allowsPunctuation: true
         ))
         #expect(CloudPausePolicy.shouldSchedulePauseEscalation(
             context: "Thanks,",
+            typedText: "Thanks,",
+            trailingTextAfterCaret: "",
+            allowsPunctuation: true
+        ))
+        // Pre-existing document context alone does NOT satisfy the 3-char typed burst guard
+        #expect(!CloudPausePolicy.shouldSchedulePauseEscalation(
+            context: "Dear team, hi ",
+            typedText: "hi ",
+            trailingTextAfterCaret: "",
+            allowsPunctuation: true
+        ))
+        #expect(CloudPausePolicy.shouldSchedulePauseEscalation(
+            context: "Dear team, yes ",
+            typedText: "yes ",
             trailingTextAfterCaret: "",
             allowsPunctuation: true
         ))
         // Punctuation disallowed -> rejected
         #expect(!CloudPausePolicy.shouldSchedulePauseEscalation(
             context: "Thanks,",
+            typedText: "Thanks,",
             trailingTextAfterCaret: "",
             allowsPunctuation: false
         ))
         // Mid-word -> rejected
         #expect(!CloudPausePolicy.shouldSchedulePauseEscalation(
             context: "Sounds goo",
+            typedText: "Sounds goo",
             trailingTextAfterCaret: "",
             allowsPunctuation: true
         ))
         // Fewer than 3 alphanumeric chars -> rejected
         #expect(!CloudPausePolicy.shouldSchedulePauseEscalation(
             context: "hi ",
+            typedText: "hi ",
             trailingTextAfterCaret: "",
             allowsPunctuation: true
         ))
         // Non-growing edge -> rejected
         #expect(!CloudPausePolicy.shouldSchedulePauseEscalation(
             context: "Sounds ",
+            typedText: "Sounds ",
             trailingTextAfterCaret: "existing text",
             allowsPunctuation: true
         ))
         // Empty context -> rejected
         #expect(!CloudPausePolicy.shouldSchedulePauseEscalation(
             context: "",
+            typedText: "",
             trailingTextAfterCaret: "",
             allowsPunctuation: true
         ))
     }
 
-    @Test("Safety and availability Tier-1 silence reasons never escalate to Tier-2")
+    @Test("Escalation filter uses an explicit allowlist and fails closed on every safety, privacy, and scene reason")
     func escalationReasonFilter() {
-        #expect(!CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: .suggestionsPaused))
-        #expect(!CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: .sensitiveScene))
-        #expect(!CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: .promptInjectionScene))
-        #expect(!CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: .fieldTargetLost))
-        #expect(!CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: .runtimeUnavailable))
-        #expect(!CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: .supersededByTyping))
-        #expect(CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: .lowConfidence))
-        #expect(CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: .emptyOutput))
-        #expect(CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: .noSuggestion))
+        let allowed: Set<SuggestionDecisionReason> = [
+            .lowConfidence,
+            .emptyOutput,
+            .noSuggestion,
+            .contextReplay,
+            .prefixReplay,
+            .selfRepetition,
+            .sceneEcho,
+            .unsupportedFact,
+        ]
         #expect(CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: nil))
+        for reason in SuggestionDecisionReason.allCases {
+            #expect(
+                CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: reason) == allowed.contains(reason),
+                "Unexpected escalation verdict for \(reason.rawValue)"
+            )
+        }
+    }
+
+    @Test("FactualGroundingPolicy allows anchors present in additionalSources while rejecting ungrounded ones")
+    func factualGroundingAdditionalSources() {
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Can you check the staging config?"),
+            ],
+            referenceSnippets: []
+        )
+        let snippets = ["Dana confirmed the staging proxy listens on port 8443."]
+        #expect(!FactualGroundingPolicy.containsUnsupportedFact(
+            "I'll ask Dana about port 8443",
+            typedContext: "",
+            scene: scene,
+            additionalSources: snippets,
+            mode: .numbersAndNames
+        ))
+        #expect(FactualGroundingPolicy.containsUnsupportedFact(
+            "I'll ask Marcus about port 9999",
+            typedContext: "",
+            scene: scene,
+            additionalSources: snippets,
+            mode: .numbersAndNames
+        ))
     }
 
     // MARK: - Wire backward compatibility & ledger source
@@ -366,6 +456,15 @@ struct CloudPausePolicyTests {
         let decodedOff = try JSONDecoder().decode(GhostBrainResponse.self, from: JSONEncoder().encode(offLine))
         served.adopt(decodedOff)
         #expect(!served.cloudPauseEnabled)
+
+        // Malformed cloudPauseEnabled flag never breaks decoding of a Tier-1 suggestion
+        let malformedFlag = Data(
+            #"{"outcome":"suggestion","suggestion":"see you then","final":true,"cloudPauseEnabled":"yes"}"#.utf8
+        )
+        let decodedMalformed = GhostBrainResponse.decode(malformedFlag)
+        #expect(decodedMalformed.outcome == .suggestion)
+        #expect(decodedMalformed.suggestion == "see you then")
+        #expect(decodedMalformed.cloudPauseEnabled == nil)
 
         // Candidate source vocabulary includes cloud-pause
         #expect(TextFreeCandidateSource.cloudPause.rawValue == "cloud-pause")

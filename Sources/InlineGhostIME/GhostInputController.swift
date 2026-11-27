@@ -211,8 +211,8 @@ final class GhostInputController: IMKInputController {
     private var modelTask: Task<Void, Never>?
     private var speculativeChain: SpeculativeChainState?
     /// Pending delay timer before launching a Tier-2 Cloud Pause request
-    /// (120 ms empty-cursor focus debounce, post-Return clear check, or 500 ms
-    /// silent-pause escalation timer). Cancelled immediately on any keystroke.
+    /// (120 ms empty-cursor focus debounce or 500 ms silent-pause escalation
+    /// timer). Cancelled immediately on any keystroke.
     private var cloudPauseTimerTask: Task<Void, Never>?
     /// In-flight Tier-2 Cloud Pause socket request (`emptyCursor` or
     /// `pauseEscalation`). Survives printable typing so `CloudPausePolicy.sliceMatchingPrefix`
@@ -220,6 +220,11 @@ final class GhostInputController: IMKInputController {
     /// navigation, accept, blur, Secure Event Input, or when Tier-1 shows a ghost.
     private var inFlightCloudPauseTask: Task<Void, Never>?
     private var cloudPauseRevision = 0
+    /// Focus timestamp preserved while the newly focused field remains empty
+    /// and untouched so a `cloudPauseEnabled: false -> true` update from the
+    /// initial `.textFieldFocused` handshake can still schedule the first
+    /// focus prefetch right after IME launch.
+    private var emptyCursorFocusUntouchedSince: Date?
     private var bufferedReveal: (text: String, ticket: InlineSuggestionTicket, provenance: GhostProvenance, isChainedFinal: Bool)?
     /// The app's receipt for the ghost most recently handed to the reducer,
     /// read back by `recordOutcomeShown` when the `.shown` effect fires.
@@ -324,7 +329,9 @@ final class GhostInputController: IMKInputController {
         }
         let previousOwner = fallbackOwner
         let insertionObservation = synchronizeFallback(with: client)
-        if previousOwner != insertionObservation.owner {
+        let ownerChanged = previousOwner != insertionObservation.owner
+        emptyCursorFocusUntouchedSince = nil
+        if ownerChanged {
             cancelCloudPauseWork(cancelInFlight: true)
             notifyScreenMemory(.textFieldFocused)
         }
@@ -337,6 +344,9 @@ final class GhostInputController: IMKInputController {
             guard !modifiers.contains(.shift) else {
                 breakHistorySegment()
                 dismiss(client)
+                if ownerChanged {
+                    scheduleEmptyCursorPrefetch()
+                }
                 return false
             }
             if !state.isVisible, awaitingChainedGhost() {
@@ -348,6 +358,9 @@ final class GhostInputController: IMKInputController {
                 refractory.noteGhostClosed(.accepted, policy: Self.flowReveal)
             } else {
                 breakHistorySegment()
+                if ownerChanged {
+                    scheduleEmptyCursorPrefetch()
+                }
             }
             return accepted
 
@@ -435,14 +448,15 @@ final class GhostInputController: IMKInputController {
         dismiss(client)
         breakHistorySegment()
         resetFallback()
-        if isCommitKey {
-            scheduleEmptyCursorPrefetchAfterCommit()
+        if ownerChanged, !isCommitKey {
+            scheduleEmptyCursorPrefetch()
         }
         return false
     }
 
     /// Client-driven composition endings must never commit an unaccepted ghost.
     override func commitComposition(_ sender: Any!) {
+        emptyCursorFocusUntouchedSince = nil
         cancelCloudPauseWork(cancelInFlight: true)
         if let client = sender as? IMKTextInput { dismiss(client) }
         GhostOutcomeLedger.closeOpenGhost()
@@ -452,6 +466,7 @@ final class GhostInputController: IMKInputController {
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         Self.cadence.breakRun()
+        emptyCursorFocusUntouchedSince = nil
         cancelCloudPauseWork(cancelInFlight: true)
         GhostOutcomeLedger.configure { [weak self] in
             guard let self, let liveClient = self.client() else { return nil }
@@ -459,13 +474,16 @@ final class GhostInputController: IMKInputController {
             return self.contextBeforeCaret(liveClient)
         }
         guard !IsSecureEventInputEnabled() else { return }
+        let focusedAt = Date()
+        emptyCursorFocusUntouchedSince = focusedAt
         notifyScreenMemory(.textFieldFocused)
-        scheduleEmptyCursorPrefetch()
+        scheduleEmptyCursorPrefetch(focusedAt: focusedAt)
     }
 
     override func deactivateServer(_ sender: Any!) {
         screenMemoryTypingTask?.cancel()
         screenMemoryTypingTask = nil
+        emptyCursorFocusUntouchedSince = nil
         cancelCloudPauseWork(cancelInFlight: true)
         notifyScreenMemory(.textFieldBlurred)
         GhostStats.flush(force: true)
@@ -512,10 +530,16 @@ final class GhostInputController: IMKInputController {
             kind: kind,
             sessionIdentifier: suggestionSessionIdentifier
         )
-        Task {
+        Task { [weak self] in
             let response = await GhostBrainClient.notifyScreenMemory(event)
             await MainActor.run {
+                let wasEnabled = ServedConfiguration.cloudPauseEnabled
                 ServedConfiguration.adopt(response)
+                if !wasEnabled,
+                   ServedConfiguration.cloudPauseEnabled,
+                   kind == .textFieldFocused {
+                    self?.scheduleEmptyCursorPrefetchIfStillUntouchedAfterFocus()
+                }
             }
         }
     }
@@ -534,6 +558,7 @@ final class GhostInputController: IMKInputController {
     /// field with macOS secure event input.
     private func stopForSecureInput(_ client: IMKTextInput) -> Bool {
         guard IsSecureEventInputEnabled() else { return false }
+        emptyCursorFocusUntouchedSince = nil
         PersonalHistoryCapture.shared.sensitiveInputBegan()
         GhostOutcomeLedger.markPrivacyExcluded()
         breakHistorySegment()
@@ -799,6 +824,7 @@ final class GhostInputController: IMKInputController {
     }
 
     private func dismiss(_ client: IMKTextInput) {
+        emptyCursorFocusUntouchedSince = nil
         cancelPendingWork()
         apply(state.reduce(.dismiss), to: client)
     }
@@ -2011,6 +2037,41 @@ final class GhostInputController: IMKInputController {
 
     // MARK: - Tier-2 Cloud Pause (empty-cursor prefetch & 500 ms silent-pause escalation)
 
+    /// Maximum document length inspected when confirming a composer is
+    /// whitespace-only for `.emptyCursor`. Longer documents (or unreadable
+    /// fields where `attributedSubstring` returns `nil`) fail closed.
+    private static let emptyCursorMaximumInspectableLength = 64
+
+    /// Strict empty-composer confirmation for `.emptyCursor` prefetch and
+    /// presentation. Never treats an unreadable field (`readDocumentText`
+    /// returning `nil`) or a caret at `0` above existing text as empty.
+    static func isConfirmedEmptyComposer(
+        selection: NSRange,
+        documentLength: Int,
+        readDocumentText: (NSRange) -> String?
+    ) -> Bool {
+        guard selection.location == 0, selection.length == 0 else { return false }
+        guard documentLength >= 0 else { return false }
+        if documentLength == 0 {
+            return true
+        }
+        guard documentLength <= emptyCursorMaximumInspectableLength else { return false }
+        guard let text = readDocumentText(NSRange(location: 0, length: documentLength)) else {
+            return false
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func isConfirmedEmptyComposer(client: IMKTextInput, field: FieldSnapshot) -> Bool {
+        Self.isConfirmedEmptyComposer(
+            selection: field.selection,
+            documentLength: client.length(),
+            readDocumentText: { range in
+                client.attributedSubstring(from: range)?.string
+            }
+        )
+    }
+
     private static func suggestionsActiveInDefaults() -> Bool {
         let defaults = UserDefaults.standard
         let suggestionsEnabled = defaults.object(forKey: "GhostSuggestionsEnabled") as? Bool ?? true
@@ -2062,9 +2123,9 @@ final class GhostInputController: IMKInputController {
     /// Schedules a debounced (~120 ms) background empty-cursor reply starter
     /// when a field is focused so the ~1.2 s warm cloud call overlaps while the
     /// user reads the incoming message. No socket is opened if Cloud Pause is OFF.
-    private func scheduleEmptyCursorPrefetch() {
+    private func scheduleEmptyCursorPrefetch(focusedAt: Date = Date()) {
         cancelCloudPauseWork(cancelInFlight: true)
-        let focusedAt = Date()
+        emptyCursorFocusUntouchedSince = focusedAt
         let revision = cloudPauseRevision
         cloudPauseTimerTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: CloudPausePolicy.emptyCursorDebounceNanoseconds)
@@ -2076,20 +2137,27 @@ final class GhostInputController: IMKInputController {
         }
     }
 
-    /// Checks after Return-send whether the host cleared the composer (e.g.
-    /// Messages/Slack send) and, if empty, starts the same debounced
-    /// empty-cursor prefetch without opening a socket when Cloud Pause is OFF.
-    private func scheduleEmptyCursorPrefetchAfterCommit() {
-        cancelCloudPauseWork(cancelInFlight: true)
-        let revision = cloudPauseRevision
-        cloudPauseTimerTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: CloudPausePolicy.emptyCursorDebounceNanoseconds)
-            guard !Task.isCancelled,
-                  let self,
-                  self.cloudPauseRevision == revision else { return }
-            self.cloudPauseTimerTask = nil
-            self.beginEmptyCursorPrefetchIfEligible(focusedAt: Date(), revision: revision)
-        }
+    /// If the very first `.textFieldFocused` handshake after IME launch flips
+    /// `cloudPauseEnabled` from `false` to `true` after the initial focus
+    /// debounce already stood down, schedule the prefetch now while the field
+    /// is still confirmed empty and untouched.
+    @MainActor
+    private func scheduleEmptyCursorPrefetchIfStillUntouchedAfterFocus() {
+        guard let focusedAt = emptyCursorFocusUntouchedSince,
+              ServedConfiguration.cloudPauseEnabled,
+              Self.suggestionsActiveInDefaults(),
+              cloudPauseTimerTask == nil,
+              inFlightCloudPauseTask == nil,
+              !state.isVisible,
+              bufferedReveal == nil,
+              typedFallback.isEmpty,
+              let liveClient = client(),
+              !stopForSecureInput(liveClient) else { return }
+        let field = fieldSnapshot(liveClient)
+        guard !field.bundleIdentifier.isEmpty,
+              !Self.isOutcomeExcluded(bundleIdentifier: field.bundleIdentifier),
+              isConfirmedEmptyComposer(client: liveClient, field: field) else { return }
+        scheduleEmptyCursorPrefetch(focusedAt: focusedAt)
     }
 
     @MainActor
@@ -2102,15 +2170,15 @@ final class GhostInputController: IMKInputController {
               !stopForSecureInput(liveClient) else { return }
         let field = fieldSnapshot(liveClient)
         guard !field.bundleIdentifier.isEmpty,
-              field.selection.location != NSNotFound,
-              field.selection.length == 0,
-              !Self.isOutcomeExcluded(bundleIdentifier: field.bundleIdentifier) else { return }
+              !Self.isOutcomeExcluded(bundleIdentifier: field.bundleIdentifier),
+              isConfirmedEmptyComposer(client: liveClient, field: field) else { return }
         let context = contextBeforeCaret(liveClient, selection: field.selection)
         guard context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let trailingText = trailingTextAfterCaret(liveClient, selection: field.selection)
         guard SuggestionActivationPolicy.isAtGrowingEdge(trailingTextAfterCaret: trailingText) else {
             return
         }
+        emptyCursorFocusUntouchedSince = nil
         let revealNotBefore = focusedAt.addingTimeInterval(
             Double(CloudPausePolicy.emptyCursorMinimumRevealAgeNanoseconds) / 1_000_000_000
         )
@@ -2155,6 +2223,7 @@ final class GhostInputController: IMKInputController {
         guard liveContext == expectedContext,
               CloudPausePolicy.shouldSchedulePauseEscalation(
                   context: liveContext,
+                  typedText: typedFallback,
                   trailingTextAfterCaret: trailingText,
                   allowsPunctuation: Self.requestsAfterPunctuation
               ) else { return }
@@ -2182,6 +2251,7 @@ final class GhostInputController: IMKInputController {
             guard currentContext == expectedContext,
                   CloudPausePolicy.shouldSchedulePauseEscalation(
                       context: currentContext,
+                      typedText: self.typedFallback,
                       trailingTextAfterCaret: currentTrailing,
                       allowsPunctuation: Self.requestsAfterPunctuation
                   ) else { return }
@@ -2259,7 +2329,9 @@ final class GhostInputController: IMKInputController {
             let preField = fieldSnapshot(liveClient)
             let preContext = contextBeforeCaret(liveClient, selection: preField.selection)
             let remaining = revealNotBeforeIfEmpty.timeIntervalSinceNow
-            if preContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, remaining > 0 {
+            if preContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               isConfirmedEmptyComposer(client: liveClient, field: preField),
+               remaining > 0 {
                 try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
                 guard !Task.isCancelled, cloudPauseRevision == revision else { return }
             }
@@ -2278,6 +2350,14 @@ final class GhostInputController: IMKInputController {
               field.selection.length == 0 else { return }
 
         let liveContext = contextBeforeCaret(liveClient, selection: field.selection)
+        if kind == .emptyCursor,
+           liveContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Confirm the composer is genuinely empty (not an unreadable field
+            // or caret at 0 above existing text) whenever no prefix was typed.
+            guard isConfirmedEmptyComposer(client: liveClient, field: field) else {
+                return
+            }
+        }
         let liveTrailing = trailingTextAfterCaret(liveClient, selection: field.selection)
         let candidateWithSeparator = separator + rawSuggestion
 
@@ -2295,10 +2375,15 @@ final class GhostInputController: IMKInputController {
             return
         }
 
-        // Supersede any pending Tier-1 task/timer without touching visible state
+        // Cancel any pending Tier-1 task/timer without touching visible state
         // (guaranteed empty above) so a slower Tier-1 answer cannot clobber the
-        // cloud-pause ghost once shown.
-        endOpenOpportunity(.supersededByTyping, deadlineMissed: true)
+        // cloud-pause ghost once shown. Clear any open Tier-1 opportunity
+        // without fabricating a `.supersededByTyping` / `deadlineMissed: true`
+        // failure (the writer did not type past it; Tier-2 answered instead).
+        if let open = openOpportunity {
+            openOpportunity = nil
+            GhostOutcomeLedger.discardPendingOpportunity(id: open.id)
+        }
         cloudPauseTimerTask?.cancel()
         cloudPauseTimerTask = nil
         modelTask?.cancel()

@@ -132,6 +132,19 @@ enum GhostOutcomeLedger {
         append(event: event, diary: diary)
     }
 
+    /// Clears an open pending opportunity without recording a synthetic
+    /// `.supersededByTyping` / `deadlineMissed: true` failure (used when a
+    /// Tier-2 cloud-pause ghost answers the caret instead of the writer typing
+    /// past an in-flight Tier-1 request).
+    static func discardPendingOpportunity(id: UUID?) {
+        guard let id else { return }
+        lock.lock()
+        if pending?.id == id {
+            pending = nil
+        }
+        lock.unlock()
+    }
+
     static func configure(contextProvider: @escaping @Sendable () -> String?) {
         lock.lock()
         self.contextProvider = contextProvider

@@ -1,18 +1,32 @@
 import TildeCore
+import Carbon.HIToolbox.Events
 import Foundation
 import Security
+
+/// Output returned by an injectable Tier-2 Cloud Pause provider, pairing the
+/// raw completion text with the scrubbed Transcripted memory snippets that
+/// grounded the prompt so `FactualGroundingPolicy` allows facts drawn from
+/// retrieved memories while still rejecting hallucinations.
+public struct CloudPauseProviderResponse: Sendable, Equatable {
+    public let text: String
+    public let groundingSnippets: [String]
+    public init(text: String, groundingSnippets: [String] = []) {
+        self.text = text
+        self.groundingSnippets = groundingSnippets
+    }
+}
 
 /// Scrubbed, safety-gated payload handed to the injectable Tier-2 Cloud Pause
 /// provider (empty-cursor reply starters and 500 ms silent-pause escalation).
 /// Every text field has already passed `SecretRules.scrub` before this struct
 /// is constructed; excluded apps, sensitive scenes, and prompt-injection scenes
-/// are rejected fail-closed upstream.
+/// are rejected fail-closed upstream. Personal History is strictly on-device
+/// and never included in cloud payloads.
 struct CloudPauseRequest: Equatable, Sendable {
     let kind: GhostBrainRequestKind
     let scrubbedContext: String
     let register: ContinuationRegister
     let scrubbedScene: ScreenScene.Scene?
-    let personalVoiceScaffold: String?
     let appBundleIdentifier: String?
 
     init(
@@ -20,14 +34,12 @@ struct CloudPauseRequest: Equatable, Sendable {
         scrubbedContext: String,
         register: ContinuationRegister,
         scrubbedScene: ScreenScene.Scene? = nil,
-        personalVoiceScaffold: String? = nil,
         appBundleIdentifier: String? = nil
     ) {
         self.kind = kind
         self.scrubbedContext = scrubbedContext
         self.register = register
         self.scrubbedScene = scrubbedScene
-        self.personalVoiceScaffold = personalVoiceScaffold
         self.appBundleIdentifier = appBundleIdentifier
     }
 }
@@ -108,11 +120,14 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// Injectable Tier-2 Cloud Pause provider and opt-in gate. Both default to
     /// `nil` so existing callers, tests, and default installs remain 100%
     /// local and zero-egress.
-    private let cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> String?)?
+    private let cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse?)?
     private let cloudPauseGate: (@Sendable () -> Bool)?
     /// Injectable excluded-app lookup for Tier-2 Cloud Pause gating. Defaults
     /// to live `TildeSettings().personalHistoryExcludedApps` when `nil`.
     private let excludedAppsProvider: (@Sendable () -> Set<String>)?
+    /// Server-side Secure Event Input check enforced both before and after
+    /// invoking `cloudPauseProvider`. Defaults to live `IsSecureEventInputEnabled()`.
+    private let secureEventInputChecker: @Sendable () -> Bool
     private let productProfile: TildeProductProfile
     /// The whole behaviour the app serves, stamped on every response line
     /// so the keyboard runs the same interaction policy and every outcome
@@ -140,9 +155,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
         personalBiasTermsProvider: (@Sendable ([String], String?) -> [WeightedBiasTerm])? = nil,
         personalVoiceScaffoldProvider: (@Sendable (ContinuationRegister, String?) -> String?)? = nil,
         personalPhraseMatchProvider: (@Sendable (String, ContinuationRegister, String?) -> PersonalPhraseMatch?)? = nil,
-        cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> String?)? = nil,
+        cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse?)? = nil,
         cloudPauseGate: (@Sendable () -> Bool)? = nil,
         excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
+        secureEventInputChecker: (@Sendable () -> Bool)? = nil,
         configuration: TildeEffectiveConfiguration? = nil,
         productProfile: TildeProductProfile = PreviewModelSelection.completionProfile(
             for: TildeProductProfile.current
@@ -181,6 +197,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.cloudPauseProvider = cloudPauseProvider
         self.cloudPauseGate = cloudPauseGate
         self.excludedAppsProvider = excludedAppsProvider
+        self.secureEventInputChecker = secureEventInputChecker ?? { IsSecureEventInputEnabled() }
     }
 
     var isCloudPauseEnabled: Bool {
@@ -741,7 +758,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
               let cloudPauseProvider else {
             return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
         }
-        guard screenMemoryToggleGate?() ?? true,
+        guard !secureEventInputChecker(),
+              screenMemoryToggleGate?() ?? true,
               suggestionsGate?() ?? true else {
             return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
         }
@@ -803,16 +821,30 @@ final class GhostBrainServerHost: @unchecked Sendable {
             return .silence(reason: .sensitiveScene, opportunityID: opportunityID)
         }
 
+        // Scrub every text surface with `SecretRules` (.forPersistence removes
+        // structured secrets, emails, and phone numbers) BEFORE scene-policy
+        // checks and BEFORE crossing into `cloudPauseProvider`. Personal History
+        // remains strictly on-device and is never loaded or sent here.
+        let scrubbedContext = SecretRules.scrub(
+            completionRequest.context,
+            config: .forPersistence
+        ).clean
+        let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: .forPersistence)
+
         switch kind {
         case .emptyCursor:
-            if SceneSuggestionPolicy.suppressionReason(scene: scene, textBeforeCursor: nil) == .promptInjection {
+            if let reason = SceneSuggestionPolicy.suppressionReason(
+                scene: scrubbedScene,
+                textBeforeCursor: "",
+                options: productProfile.sceneSuggestionOptions
+            ) {
                 DiagnosticsLog.shared.record(
                     "suggestion-suppressed",
-                    metadata: ["reason": SceneSuggestionPolicy.SuppressionReason.promptInjection.rawValue]
+                    metadata: ["reason": reason.rawValue]
                 )
-                return .silence(reason: .promptInjectionScene, opportunityID: opportunityID)
+                return .silence(reason: SuggestionDecisionReason(scene: reason), opportunityID: opportunityID)
             }
-            guard CloudPausePolicy.isActionableEmptyCursorScene(scene) else {
+            guard CloudPausePolicy.isActionableEmptyCursorScene(scrubbedScene) else {
                 return .silence(reason: .noIncomingTurn, opportunityID: opportunityID)
             }
         case .pauseEscalation:
@@ -835,32 +867,20 @@ final class GhostBrainServerHost: @unchecked Sendable {
             scene: scene,
             hostBundleIdentifier: completionRequest.app
         )
-        let rawVoiceScaffold = personalVoiceScaffoldProvider?(register, completionRequest.app)
-
-        // Scrub every text surface with `SecretRules` (.forPersistence removes
-        // structured secrets, emails, and phone numbers) BEFORE crossing into
-        // `cloudPauseProvider`.
-        let scrubbedContext = SecretRules.scrub(
-            completionRequest.context,
-            config: .forPersistence
-        ).clean
-        let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: .forPersistence)
-        let scrubbedVoiceScaffold = rawVoiceScaffold.map {
-            SecretRules.scrub($0, config: .forPersistence).clean
-        }
 
         let cloudRequest = CloudPauseRequest(
             kind: kind,
             scrubbedContext: scrubbedContext,
             register: register,
             scrubbedScene: scrubbedScene,
-            personalVoiceScaffold: scrubbedVoiceScaffold,
             appBundleIdentifier: appBundle
         )
 
         let providerStartedAt = ProcessInfo.processInfo.systemUptime
-        let rawCandidate = await cloudPauseProvider(cloudRequest)
+        let providerResponse = await cloudPauseProvider(cloudRequest)
         let generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
+        let rawCandidate = providerResponse?.text
+        let groundingSnippets = providerResponse?.groundingSnippets ?? []
 
         guard !Task.isCancelled else {
             return .silence(
@@ -871,7 +891,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 generatorMilliseconds: generatorMilliseconds
             )
         }
-        guard cloudPauseGate?() == true,
+        guard !secureEventInputChecker(),
+              cloudPauseGate?() == true,
               screenMemoryToggleGate?() ?? true,
               suggestionsGate?() ?? true else {
             return .silence(
@@ -902,8 +923,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 generatorMilliseconds: generatorMilliseconds
             )
         }
-        // Never surface a redaction placeholder token echoed back by the cloud model.
-        guard !rawCandidate.contains("\u{27E8}redacted:") else {
+        // Never surface any redaction marker or placeholder token echoed back by
+        // the cloud model (angle brackets, bracketed/parenthesized redacted tags,
+        // or `redacted:` prefixes).
+        guard !CloudPausePolicy.containsRedactionLeak(rawCandidate) else {
             return .silence(
                 reason: .unsafeCharacter,
                 opportunityID: opportunityID,
@@ -955,6 +978,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
             )
         }
 
+        // Keep `.numbersAndNames` grounding active for Tier-2 even if the local
+        // profile disables grounding: cloud responses can hallucinate names or
+        // numbers absent from the typed context, visible scene, and retrieved
+        // scrubbed Transcripted snippets.
         let groundingMode: FactualGroundingPolicy.Mode = productProfile.decisionPolicy.factualGrounding == .off
             ? .numbersAndNames
             : productProfile.decisionPolicy.factualGrounding
@@ -962,6 +989,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             cleanedSuggestion.visibleText,
             typedContext: scrubbedContext,
             scene: scrubbedScene,
+            additionalSources: groundingSnippets,
             mode: groundingMode
         ) {
             return .silence(

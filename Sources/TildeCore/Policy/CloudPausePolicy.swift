@@ -18,24 +18,42 @@ public enum CloudPausePolicy {
     /// Delay after a silent Tier-1 completion before escalating to Tier-2.
     public static let pauseEscalationDelayNanoseconds: UInt64 = 500_000_000
 
-    /// True iff `scene` is a `.replying` scene with at least one non-empty
-    /// `.other` turn, and is neither emotionally sensitive nor a prompt
-    /// injection attempt.
+    /// True iff `scene` is a `.replying` scene whose newest non-empty turn is
+    /// from `.other` (i.e. an unanswered incoming message, not a thread where
+    /// the user already replied), and is neither emotionally sensitive nor a
+    /// prompt injection attempt.
     ///
     /// Guarantees empty-cursor starters NEVER fire on blank search bars, URL
-    /// bars, terminals, composing docs, or threads with no incoming message.
+    /// bars, terminals, composing docs, threads with no incoming message, or
+    /// threads where the writer already sent the latest turn.
     public static func isActionableEmptyCursorScene(_ scene: ScreenScene.Scene?) -> Bool {
         guard let scene, scene.mode == .replying else { return false }
-        let hasOtherTurn = scene.conversationTurns.contains { turn in
-            turn.speaker == .other
-                && !turn.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard let newestTurn = scene.conversationTurns.last(where: {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }), newestTurn.speaker == .other else {
+            return false
         }
-        guard hasOtherTurn else { return false }
         guard !SensitiveScenePolicy.isSensitive(scene: scene) else { return false }
         guard SceneSuggestionPolicy.suppressionReason(scene: scene, textBeforeCursor: nil) != .promptInjection else {
             return false
         }
         return true
+    }
+
+    /// True when a cloud model output contains any redaction marker or
+    /// placeholder token (`⟨`, `⟩`, `[redacted`, `(redacted`, `<redacted`,
+    /// `{redacted`, or `redacted:`, case-insensitive) that must never be
+    /// surfaced to the writer.
+    public static func containsRedactionLeak(_ text: String) -> Bool {
+        if text.contains("\u{27E8}") || text.contains("\u{27E9}") {
+            return true
+        }
+        let lowered = text.lowercased()
+        return lowered.contains("[redacted")
+            || lowered.contains("(redacted")
+            || lowered.contains("<redacted")
+            || lowered.contains("{redacted")
+            || lowered.contains("redacted:")
     }
 
     /// Reconciles an in-flight Tier-2 suggestion against the live field text.
@@ -132,17 +150,21 @@ public enum CloudPausePolicy {
         )
     }
 
-    /// Whether a silent Tier-1 completion at `(context, trailingTextAfterCaret)`
-    /// is eligible to schedule a 500 ms Tier-2 pause escalation: requires at
-    /// least `SuggestionActivationPolicy.minimumTypedCharacters` typed
-    /// alphanumeric characters, growing edge, and a word or punctuation boundary.
+    /// Whether a silent Tier-1 completion at `(context, typedText,
+    /// trailingTextAfterCaret)` is eligible to schedule a 500 ms Tier-2 pause
+    /// escalation: requires at least
+    /// `SuggestionActivationPolicy.minimumTypedCharacters` alphanumeric
+    /// characters typed in the current burst (`typedText`, not merely
+    /// pre-existing document context), growing edge, and a word or punctuation
+    /// boundary on `context`.
     public static func shouldSchedulePauseEscalation(
         context: String,
+        typedText: String,
         trailingTextAfterCaret: String,
         allowsPunctuation: Bool
     ) -> Bool {
         guard SuggestionActivationPolicy.allowsSuggestions(
-            afterUserTyped: context,
+            afterUserTyped: typedText,
             trailingTextAfterCaret: trailingTextAfterCaret
         ) else {
             return false
@@ -153,24 +175,24 @@ public enum CloudPausePolicy {
         )
     }
 
-    /// Safety/availability silence reasons from Tier 1 must never escalate to
-    /// Tier 2; only completion-quality silence (low confidence, empty output,
-    /// echo, non-actionable small-model gate, etc.) may escalate after a pause.
+    /// Explicit allowlist of Tier-1 completion-quality silence reasons that may
+    /// escalate to Tier-2 after a pause. Fails closed (`false`) for every
+    /// safety, privacy, pause, scene-suppression, availability, keyboard-state,
+    /// or future unknown reason.
     public static func shouldEscalateAfterTier1Silence(reason: SuggestionDecisionReason?) -> Bool {
         guard let reason else { return true }
         switch reason {
-        case .suggestionsPaused,
-             .fieldTargetLost,
-             .sensitiveScene,
-             .promptInjectionScene,
-             .runtimeUnavailable,
-             .supersededByTyping,
-             .notAtGrowingEdge,
-             .behindVisibleGhost,
-             .shown:
-            return false
-        default:
+        case .lowConfidence,
+             .emptyOutput,
+             .noSuggestion,
+             .contextReplay,
+             .prefixReplay,
+             .selfRepetition,
+             .sceneEcho,
+             .unsupportedFact:
             return true
+        default:
+            return false
         }
     }
 }
