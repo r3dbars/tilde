@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import TildeCore
 
@@ -52,7 +53,12 @@ protocol CodexProcessSession: Sendable {
 /// Factory abstraction for spawning `codex app-server`. Production uses
 /// `ProcessCodexTransport`; unit tests inject deterministic mock sessions.
 protocol CodexProcessTransport: Sendable {
-    func launch(executablePath: String, arguments: [String]) async throws -> any CodexProcessSession
+    func launch(
+        executablePath: String,
+        arguments: [String],
+        currentDirectoryURL: URL,
+        environment: [String: String]
+    ) async throws -> any CodexProcessSession
 }
 
 enum CodexProcessTransportError: Error, Sendable {
@@ -61,14 +67,50 @@ enum CodexProcessTransportError: Error, Sendable {
     case sessionClosed
 }
 
+/// Byte-level JSONL line framer safe across arbitrary chunk boundaries,
+/// including split multi-byte UTF-8 sequences and CRLF endings.
+struct JSONLineFramer: Sendable {
+    private var buffer = Data()
+
+    init() {}
+
+    mutating func append(_ chunk: Data) -> [Data] {
+        guard !chunk.isEmpty else { return [] }
+        buffer.append(chunk)
+        var lines: [Data] = []
+        while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+            var lineSlice = buffer[buffer.startIndex..<newlineIndex]
+            if lineSlice.last == 0x0D {
+                lineSlice = lineSlice.dropLast()
+            }
+            buffer.removeSubrange(buffer.startIndex...newlineIndex)
+            if !lineSlice.isEmpty {
+                lines.append(Data(lineSlice))
+            }
+        }
+        return lines
+    }
+}
+
 /// Real Foundation `Process` stdio transport for `codex app-server`.
-/// Uses non-blocking `readabilityHandler` feeding an `AsyncStream<Data>` and
-/// sets `F_SETNOSIGPIPE` on stdin so a crashed child can never raise `SIGPIPE`.
+/// Owns `dup`'d non-blocking POSIX file descriptors with `DispatchSourceRead`
+/// + `read(2)` so teardown never triggers Obj-C `NSFileHandleOperationException`
+/// or serializes `terminate()` behind a blocked stdin write.
 final class ProcessCodexTransport: CodexProcessTransport, Sendable {
     init() {}
 
-    func launch(executablePath: String, arguments: [String]) async throws -> any CodexProcessSession {
-        try ProcessCodexSession(executablePath: executablePath, arguments: arguments)
+    func launch(
+        executablePath: String,
+        arguments: [String],
+        currentDirectoryURL: URL,
+        environment: [String: String]
+    ) async throws -> any CodexProcessSession {
+        try ProcessCodexSession(
+            executablePath: executablePath,
+            arguments: arguments,
+            currentDirectoryURL: currentDirectoryURL,
+            environment: environment
+        )
     }
 }
 
@@ -76,27 +118,38 @@ private final class ProcessCodexSession: CodexProcessSession, @unchecked Sendabl
     let incomingLines: AsyncStream<Data>
 
     private let process: Process
-    private let stdinHandle: FileHandle
-    private let stdoutHandle: FileHandle
-    private let ioQueue = DispatchQueue(label: "bar.r3d.tilde.codex-process-io")
+    private let readQueue = DispatchQueue(label: "bar.r3d.tilde.codex-process-read")
+    private let writeQueue = DispatchQueue(label: "bar.r3d.tilde.codex-process-write")
     private let stateLock = NSLock()
-    private var buffer = Data()
-    private var closed = false
+
+    private var stdinFd: Int32 = -1
+    private var readSource: DispatchSourceRead?
+    private var ioClosed = false
+    private var shutdownTask: Task<Void, Never>?
+    private var framer = JSONLineFramer()
     private let continuation: AsyncStream<Data>.Continuation
 
+    private static let writeRetrySleepMicros: useconds_t = 5_000
+    private static let maxWriteRetryAttempts = 400 // ~2s total before treating pipe as wedged
+
     var isRunning: Bool {
-        stateLock.withLock { !closed } && process.isRunning
+        stateLock.withLock { !ioClosed } && process.isRunning
     }
 
-    init(executablePath: String, arguments: [String]) throws {
+    init(
+        executablePath: String,
+        arguments: [String],
+        currentDirectoryURL: URL,
+        environment: [String: String]
+    ) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
-        process.currentDirectoryURL = URL(fileURLWithPath: "/tmp", isDirectory: true)
+        process.currentDirectoryURL = currentDirectoryURL
+        process.environment = environment
 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
-        _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
 
         process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
@@ -106,103 +159,207 @@ private final class ProcessCodexSession: CodexProcessSession, @unchecked Sendabl
         self.incomingLines = stream
         self.continuation = continuation
         self.process = process
-        self.stdinHandle = stdinPipe.fileHandleForWriting
-        self.stdoutHandle = stdoutPipe.fileHandleForReading
 
         do {
             try process.run()
         } catch {
+            try? stdinPipe.fileHandleForReading.close()
             try? stdinPipe.fileHandleForWriting.close()
             try? stdoutPipe.fileHandleForReading.close()
+            try? stdoutPipe.fileHandleForWriting.close()
             continuation.finish()
             throw CodexProcessTransportError.launchFailed
         }
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            guard let self else { return }
-            self.ioQueue.async {
-                self.consumeStdoutChunk(chunk)
-            }
+        // Duplicate parent ends so we hold exclusive POSIX ownership of both
+        // file descriptors, then immediately close the Foundation Pipe handles
+        // so FileHandle can never double-close or raise NSFileHandleOperationException.
+        let dupStdin = Darwin.dup(stdinPipe.fileHandleForWriting.fileDescriptor)
+        let dupStdout = Darwin.dup(stdoutPipe.fileHandleForReading.fileDescriptor)
+        try? stdinPipe.fileHandleForReading.close()
+        try? stdinPipe.fileHandleForWriting.close()
+        try? stdoutPipe.fileHandleForReading.close()
+        try? stdoutPipe.fileHandleForWriting.close()
+
+        guard dupStdin >= 0, dupStdout >= 0 else {
+            if dupStdin >= 0 { _ = Darwin.close(dupStdin) }
+            if dupStdout >= 0 { _ = Darwin.close(dupStdout) }
+            LlamaServerProcessHost.shutDownNow(process)
+            continuation.finish()
+            throw CodexProcessTransportError.launchFailed
         }
+
+        _ = fcntl(dupStdin, F_SETNOSIGPIPE, 1)
+        _ = fcntl(dupStdin, F_SETFD, FD_CLOEXEC)
+        _ = Self.setNonBlocking(dupStdin)
+
+        _ = fcntl(dupStdout, F_SETFD, FD_CLOEXEC)
+        _ = Self.setNonBlocking(dupStdout)
+
+        self.stdinFd = dupStdin
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: dupStdout, queue: readQueue)
+        source.setEventHandler { [weak self] in
+            self?.drainStdout(fd: dupStdout)
+        }
+        source.setCancelHandler {
+            _ = Darwin.close(dupStdout)
+        }
+        self.readSource = source
+        source.resume()
+    }
+
+    deinit {
+        closeIOIfNeeded()
     }
 
     func sendLine(_ line: Data) async throws {
+        let payload: Data = {
+            var data = line
+            data.append(0x0A)
+            return data
+        }()
+
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            ioQueue.async { [self] in
-                guard stateLock.withLock({ !closed }) else {
-                    continuation.resume(throwing: CodexProcessTransportError.sessionClosed)
-                    return
+            writeQueue.async { [self] in
+                var offset = 0
+                var eagainRetries = 0
+
+                while offset < payload.count {
+                    enum WriteStep {
+                        case wrote(Int)
+                        case retryImmediate
+                        case retryAfterBackoff
+                        case closed
+                        case failed
+                    }
+
+                    let step: WriteStep = stateLock.withLock {
+                        guard !ioClosed, stdinFd >= 0 else { return .closed }
+                        let fd = stdinFd
+                        let remaining = payload.count - offset
+                        let n: Int = payload.withUnsafeBytes { rawBuffer in
+                            guard let base = rawBuffer.baseAddress else { return 0 }
+                            return Darwin.write(fd, base.advanced(by: offset), remaining)
+                        }
+                        if n > 0 {
+                            return .wrote(n)
+                        }
+                        if n == 0 {
+                            return .failed
+                        }
+                        let err = errno
+                        if err == EINTR {
+                            return .retryImmediate
+                        }
+                        if err == EAGAIN || err == EWOULDBLOCK {
+                            return .retryAfterBackoff
+                        }
+                        return .failed
+                    }
+
+                    switch step {
+                    case .wrote(let count):
+                        offset += count
+                        eagainRetries = 0
+                    case .retryImmediate:
+                        continue
+                    case .retryAfterBackoff:
+                        eagainRetries += 1
+                        if eagainRetries > Self.maxWriteRetryAttempts {
+                            continuation.resume(throwing: CodexProcessTransportError.writeFailed)
+                            return
+                        }
+                        usleep(Self.writeRetrySleepMicros)
+                    case .closed:
+                        continuation.resume(throwing: CodexProcessTransportError.sessionClosed)
+                        return
+                    case .failed:
+                        continuation.resume(throwing: CodexProcessTransportError.writeFailed)
+                        return
+                    }
                 }
-                do {
-                    var payload = line
-                    payload.append(0x0A)
-                    try stdinHandle.write(contentsOf: payload)
-                    continuation.resume(returning: ())
-                } catch {
-                    continuation.resume(throwing: CodexProcessTransportError.writeFailed)
-                }
+
+                continuation.resume(returning: ())
             }
         }
     }
 
     func terminate() async {
-        let shouldShutdown = stateLock.withLock { () -> Bool in
-            if closed { return false }
-            closed = true
-            return true
-        }
-        guard shouldShutdown else { return }
-
-        stdoutHandle.readabilityHandler = nil
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            ioQueue.async { [self] in
-                try? stdinHandle.close()
-                try? stdoutHandle.close()
-                continuation.finish()
-                done.resume()
-            }
-        }
-
-        let child = process
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global(qos: .utility).async {
-                LlamaServerProcessHost.shutDownNow(child)
-                done.resume()
-            }
-        }
+        closeIOIfNeeded()
+        let task = startOrJoinProcessShutdown()
+        await task.value
     }
 
-    private func consumeStdoutChunk(_ chunk: Data) {
-        guard stateLock.withLock({ !closed }) else { return }
-        if chunk.isEmpty {
-            finishFromEOF()
-            return
-        }
-        buffer.append(chunk)
-        while let newlineIndex = buffer.firstIndex(of: 0x0A) {
-            var lineSlice = buffer[buffer.startIndex..<newlineIndex]
-            if lineSlice.last == 0x0D {
-                lineSlice = lineSlice.dropLast()
-            }
-            buffer.removeSubrange(buffer.startIndex...newlineIndex)
-            if !lineSlice.isEmpty {
-                continuation.yield(Data(lineSlice))
+    private func drainStdout(fd: Int32) {
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        while true {
+            guard stateLock.withLock({ !ioClosed }) else { return }
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n > 0 {
+                let chunk = Data(buffer[0..<n])
+                let lines = framer.append(chunk)
+                for line in lines {
+                    continuation.yield(line)
+                }
+            } else if n == 0 {
+                finishFromEOF()
+                return
+            } else {
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    return
+                }
+                finishFromEOF()
+                return
             }
         }
     }
 
     private func finishFromEOF() {
-        let didClose = stateLock.withLock { () -> Bool in
-            if closed { return false }
-            closed = true
-            return true
+        closeIOIfNeeded()
+        _ = startOrJoinProcessShutdown()
+    }
+
+    private func closeIOIfNeeded() {
+        let resources: (stdinFd: Int32, readSource: DispatchSourceRead?)? = stateLock.withLock {
+            if ioClosed { return nil }
+            ioClosed = true
+            let fd = stdinFd
+            stdinFd = -1
+            let source = readSource
+            readSource = nil
+            return (fd, source)
         }
-        guard didClose else { return }
-        stdoutHandle.readabilityHandler = nil
-        try? stdinHandle.close()
-        try? stdoutHandle.close()
+        guard let resources else { return }
+        if resources.stdinFd >= 0 {
+            _ = Darwin.close(resources.stdinFd)
+        }
+        resources.readSource?.cancel()
         continuation.finish()
+    }
+
+    private func startOrJoinProcessShutdown() -> Task<Void, Never> {
+        stateLock.withLock {
+            if let existing = shutdownTask {
+                return existing
+            }
+            let child = process
+            let task = Task.detached(priority: .utility) {
+                LlamaServerProcessHost.shutDownNow(child)
+            }
+            shutdownTask = task
+            return task
+        }
+    }
+
+    private static func setNonBlocking(_ fd: Int32) -> Bool {
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0 else { return false }
+        return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0
     }
 }
 
@@ -210,14 +367,21 @@ private final class ProcessCodexSession: CodexProcessSession, @unchecked Sendabl
 /// optional cloud pause completions (`gpt-6.2-sol`, `ultrafast`, `low`).
 ///
 /// Key invariants:
-/// - Never spawns a child process when `isEnabled()` is `false`.
-/// - Reuses one warm ephemeral `thread/start` across turns, rotating after
-///   `maxTurnsPerThread` turns or `maxIdleSeconds` idle time.
+/// - Never spawns a child process when `isEnabled()` is `false`, and immediately
+///   stops any warm child when `isEnabled()` transitions to `false`.
+/// - Launches `codex app-server` inside an isolated owner-only (`0700`)
+///   `CODEX_HOME` and private (`0700`) `cwd` with an owner-only (`0600`)
+///   `config.toml` that disables all MCP servers, tools, and features, plus a
+///   symlinked `auth.json` (never reading or logging auth contents).
+/// - Rejects every JSON-RPC server request (`id` + `method`) immediately with
+///   `-32601` so approvals, elicitations, and tool callbacks can never run.
+/// - Starts a fresh ephemeral `thread/start` for every completion turn on the
+///   warm `codex app-server` process to prevent cross-app bleed and turn steering.
 /// - Single-flight: at most one cloud turn in flight; superseding, timeout, or
-///   task cancellation sends best-effort `turn/interrupt` and isolates turn IDs
-///   so late output from an earlier turn can never leak into a newer request.
-/// - One-shot automatic crash recovery with exponential backoff so a broken CLI
-///   never spin-loops.
+///   task cancellation sends best-effort `turn/interrupt` (even if `turn/start`
+///   responds late after abort) and isolates turn IDs via `discardedTurnIds`.
+/// - Exponential crash backoff that resets ONLY when a turn finishes without
+///   crashing (never inside `performBoot()`), and never penalizes intentional `stop()`.
 /// - Privacy-safe diagnostics only (`cloud-pause-timing` with numeric timings,
 ///   fixed outcome enum, and boolean `rotatedThread` — never prompt or output).
 actor CodexCloudPauseClient: CloudPauseCompletionServing {
@@ -226,10 +390,39 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     static let defaultServiceTier = "ultrafast"
     static let defaultTimeoutNanoseconds: UInt64 = 3_500_000_000
     static let defaultHandshakeTimeoutNanoseconds: UInt64 = 10_000_000_000
-    static let defaultMaxTurnsPerThread = 12
-    static let defaultMaxIdleSeconds: TimeInterval = 600
     static let defaultBaseCrashBackoffNanoseconds: UInt64 = 2_000_000_000
     static let defaultMaxCrashBackoffNanoseconds: UInt64 = 60_000_000_000
+
+    static let defaultBaseInstructions =
+        "You are an inline text autocomplete engine. Output ONLY the exact raw continuation text with no commentary, markdown, or tool calls. Never execute commands, read files, browse, or call tools."
+
+    static let isolatedConfigTOML = """
+    model = "gpt-6.2-sol"
+    service_tier = "ultrafast"
+    model_reasoning_effort = "low"
+    project_doc_max_bytes = 0
+    web_search = "disabled"
+
+    [tools]
+    web_search = false
+    view_image = false
+
+    [features]
+    shell_tool = false
+    unified_exec = false
+    apps = false
+    computer_use = false
+    browser_use = false
+    in_app_browser = false
+    memories = false
+    hooks = false
+    view_image = false
+    image_generation = false
+    sleep_tool = false
+    skill_search = false
+    tool_suggest = false
+    shell_snapshot = false
+    """
 
     static let defaultLaunchArguments: [String] = [
         "app-server",
@@ -237,6 +430,26 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         "-c", #"model_reasoning_effort="low""#,
         "-c", #"service_tier="ultrafast""#,
     ]
+
+    static var defaultCodexHomeURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+            .appendingPathComponent(TildeProductProfile.current.supportDirectoryName, isDirectory: true)
+            .appendingPathComponent("codex-home", isDirectory: true)
+    }
+
+    static var defaultCodexCwdURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+            .appendingPathComponent(TildeProductProfile.current.supportDirectoryName, isDirectory: true)
+            .appendingPathComponent("codex-cwd", isDirectory: true)
+    }
+
+    static var defaultAuthSourceURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex", isDirectory: true)
+            .appendingPathComponent("auth.json", isDirectory: false)
+    }
 
     static func resolveExecutablePath(
         fileManager: FileManager = .default,
@@ -269,6 +482,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private enum ClientError: Error {
         case disabled
         case cliMissing
+        case authMissing
+        case environmentSetupFailed
         case backoffActive
         case rpcError
         case invalidResponse
@@ -315,8 +530,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private let transport: any CodexProcessTransport
     private let executablePathProvider: @Sendable () -> String?
     private let isEnabledProvider: @Sendable () -> Bool
-    private let maxTurnsPerThread: Int
-    private let maxIdleNanoseconds: UInt64
+    private let codexHomeURL: URL
+    private let codexCwdURL: URL
+    private let authSourceURL: URL
     private let handshakeTimeoutNanoseconds: UInt64
     private let baseCrashBackoffNanoseconds: UInt64
     private let maxCrashBackoffNanoseconds: UInt64
@@ -325,13 +541,10 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
 
     private var session: (any CodexProcessSession)?
     private var sessionID: UInt64 = 0
+    private var lifecycleEpoch: UInt64 = 0
     private var readerTask: Task<Void, Never>?
     private var bootTask: Task<Bool, Never>?
     private var initialized = false
-    private var currentThreadId: String?
-    private var turnsOnCurrentThread = 0
-    private var lastTurnCompletedAtNanos: UInt64?
-    private var forceRotateThreadOnNextTurn = false
 
     private var nextRequestId: Int64 = 1
     private var nextGeneration: UInt64 = 1
@@ -342,6 +555,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private var abortedGenerations: Set<UInt64> = []
     private var discardedTurnIds: Set<String> = []
     private var discardedTurnIdOrder: [String] = []
+    private var abortedPendingTurnStarts: [Int64: String] = [:]
+    private var abortedPendingTurnStartOrder: [Int64] = []
 
     private var consecutiveCrashFailures = 0
     private var backoffUntilNanos: UInt64 = 0
@@ -351,8 +566,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         transport: any CodexProcessTransport = ProcessCodexTransport(),
         executablePathProvider: @escaping @Sendable () -> String? = { CodexCloudPauseClient.resolveExecutablePath() },
         isEnabledProvider: @escaping @Sendable () -> Bool = { TildeSettings().cloudPauseThinkerEnabled },
-        maxTurnsPerThread: Int = CodexCloudPauseClient.defaultMaxTurnsPerThread,
-        maxIdleSeconds: TimeInterval = CodexCloudPauseClient.defaultMaxIdleSeconds,
+        codexHomeURL: URL = CodexCloudPauseClient.defaultCodexHomeURL,
+        codexCwdURL: URL = CodexCloudPauseClient.defaultCodexCwdURL,
+        authSourceURL: URL = CodexCloudPauseClient.defaultAuthSourceURL,
         handshakeTimeoutNanoseconds: UInt64 = CodexCloudPauseClient.defaultHandshakeTimeoutNanoseconds,
         baseCrashBackoffNanoseconds: UInt64 = CodexCloudPauseClient.defaultBaseCrashBackoffNanoseconds,
         maxCrashBackoffNanoseconds: UInt64 = CodexCloudPauseClient.defaultMaxCrashBackoffNanoseconds,
@@ -362,8 +578,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         self.transport = transport
         self.executablePathProvider = executablePathProvider
         self.isEnabledProvider = isEnabledProvider
-        self.maxTurnsPerThread = max(1, maxTurnsPerThread)
-        self.maxIdleNanoseconds = UInt64(max(0, maxIdleSeconds) * 1_000_000_000)
+        self.codexHomeURL = codexHomeURL
+        self.codexCwdURL = codexCwdURL
+        self.authSourceURL = authSourceURL
         self.handshakeTimeoutNanoseconds = max(100_000_000, handshakeTimeoutNanoseconds)
         self.baseCrashBackoffNanoseconds = max(1_000_000, baseCrashBackoffNanoseconds)
         self.maxCrashBackoffNanoseconds = max(baseCrashBackoffNanoseconds, maxCrashBackoffNanoseconds)
@@ -374,22 +591,28 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     func availabilityStatus() async -> CloudPauseClientStatus {
         guard isEnabledProvider() else { return .off }
         if isBooting { return .starting }
-        if session != nil, session?.isRunning == true, initialized, currentThreadId != nil {
+        if session != nil, session?.isRunning == true, initialized {
             return .ready
         }
         guard executablePathProvider() != nil else { return .cliMissing }
+        guard authSourceExists() else { return .unavailable }
         if nowNanoseconds() < backoffUntilNanos { return .unavailable }
         return .ready
     }
 
     func prewarm() async {
-        guard isEnabledProvider() else { return }
+        guard isEnabledProvider() else {
+            await stop()
+            return
+        }
         guard executablePathProvider() != nil else { return }
+        guard authSourceExists() else { return }
         guard nowNanoseconds() >= backoffUntilNanos else { return }
-        _ = await ensureSessionAndThreadReady()
+        _ = await ensureSessionReady()
     }
 
     func stop() async {
+        lifecycleEpoch &+= 1
         latestGeneration &+= 1
         bootTask?.cancel()
         bootTask = nil
@@ -401,6 +624,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     func complete(prompt: String, timeoutNanoseconds: UInt64) async -> CloudPauseResult {
         let startedAtNanos = nowNanoseconds()
         guard isEnabledProvider() else {
+            await stop()
             return recordAndReturn(
                 text: nil,
                 outcome: .off,
@@ -413,6 +637,15 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             return recordAndReturn(
                 text: nil,
                 outcome: .cliMissing,
+                startedAtNanos: startedAtNanos,
+                firstTokenAtNanos: nil,
+                rotatedThread: false
+            )
+        }
+        guard authSourceExists() else {
+            return recordAndReturn(
+                text: nil,
+                outcome: .unavailable,
                 startedAtNanos: startedAtNanos,
                 firstTokenAtNanos: nil,
                 rotatedThread: false
@@ -469,6 +702,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
             }
             guard isEnabledProvider() else {
+                await stop()
                 return recordAndReturn(
                     text: nil,
                     outcome: .off,
@@ -487,7 +721,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
             }
 
-            let ready = await ensureSessionAndThreadReady()
+            let ready = await ensureSessionReady()
             if Task.isCancelled || abortedGenerations.contains(generation) {
                 return recordAndReturn(
                     text: nil,
@@ -506,6 +740,16 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                     rotatedThread: rotatedThread
                 )
             }
+            guard isEnabledProvider() else {
+                await stop()
+                return recordAndReturn(
+                    text: nil,
+                    outcome: .off,
+                    startedAtNanos: startedAtNanos,
+                    firstTokenAtNanos: nil,
+                    rotatedThread: rotatedThread
+                )
+            }
             guard ready else {
                 let outcome: CloudPauseOutcome = executablePathProvider() == nil ? .cliMissing : .unavailable
                 return recordAndReturn(
@@ -517,11 +761,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
             }
 
-            let rotationResult = await rotateThreadIfNeeded(deadlineNanos: deadlineNanos)
-            switch rotationResult {
-            case .ok(let didRotate):
-                if didRotate { rotatedThread = true }
-            case .timeout:
+            let remainingForThread = remainingNanoseconds(until: deadlineNanos)
+            guard remainingForThread > 0 else {
                 return recordAndReturn(
                     text: nil,
                     outcome: .timeout,
@@ -529,7 +770,23 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                     firstTokenAtNanos: nil,
                     rotatedThread: rotatedThread
                 )
-            case .cancelled:
+            }
+
+            // Always start a fresh ephemeral thread per completion turn to prevent
+            // cross-app bleed and eliminate turn-steering hazards.
+            let threadId: String
+            do {
+                threadId = try await startFreshThread(timeoutNanoseconds: remainingForThread)
+                rotatedThread = true
+            } catch ClientError.timeout {
+                return recordAndReturn(
+                    text: nil,
+                    outcome: .timeout,
+                    startedAtNanos: startedAtNanos,
+                    firstTokenAtNanos: nil,
+                    rotatedThread: rotatedThread
+                )
+            } catch ClientError.cancelled {
                 return recordAndReturn(
                     text: nil,
                     outcome: .cancelled,
@@ -537,7 +794,47 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                     firstTokenAtNanos: nil,
                     rotatedThread: rotatedThread
                 )
-            case .sessionBroken:
+            } catch ClientError.rpcError, ClientError.invalidResponse {
+                if generation != latestGeneration {
+                    return recordAndReturn(
+                        text: nil,
+                        outcome: .superseded,
+                        startedAtNanos: startedAtNanos,
+                        firstTokenAtNanos: nil,
+                        rotatedThread: rotatedThread
+                    )
+                }
+                if !didRetryThreadError, remainingNanoseconds(until: deadlineNanos) > 0 {
+                    didRetryThreadError = true
+                    continue
+                }
+                return recordAndReturn(
+                    text: nil,
+                    outcome: .unavailable,
+                    startedAtNanos: startedAtNanos,
+                    firstTokenAtNanos: nil,
+                    rotatedThread: rotatedThread
+                )
+            } catch {
+                if !isEnabledProvider() {
+                    await stop()
+                    return recordAndReturn(
+                        text: nil,
+                        outcome: .off,
+                        startedAtNanos: startedAtNanos,
+                        firstTokenAtNanos: nil,
+                        rotatedThread: rotatedThread
+                    )
+                }
+                if generation != latestGeneration {
+                    return recordAndReturn(
+                        text: nil,
+                        outcome: .superseded,
+                        startedAtNanos: startedAtNanos,
+                        firstTokenAtNanos: nil,
+                        rotatedThread: rotatedThread
+                    )
+                }
                 await tearDownSession(clearBackoff: false)
                 if !didRetryCrash, remainingNanoseconds(until: deadlineNanos) > 0 {
                     didRetryCrash = true
@@ -553,6 +850,15 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
             }
 
+            if Task.isCancelled || abortedGenerations.contains(generation) {
+                return recordAndReturn(
+                    text: nil,
+                    outcome: .cancelled,
+                    startedAtNanos: startedAtNanos,
+                    firstTokenAtNanos: nil,
+                    rotatedThread: rotatedThread
+                )
+            }
             if generation != latestGeneration {
                 return recordAndReturn(
                     text: nil,
@@ -562,11 +868,11 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                     rotatedThread: rotatedThread
                 )
             }
-            guard let threadId = currentThreadId else {
-                recordCrashFailure()
+            guard isEnabledProvider() else {
+                await stop()
                 return recordAndReturn(
                     text: nil,
-                    outcome: .unavailable,
+                    outcome: .off,
                     startedAtNanos: startedAtNanos,
                     firstTokenAtNanos: nil,
                     rotatedThread: rotatedThread
@@ -588,9 +894,10 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
 
             switch turnOutcome {
             case let .completed(rawText, firstTokenNanos):
+                // Reset exponential crash backoff ONLY when a turn actually
+                // finishes without crashing.
                 consecutiveCrashFailures = 0
                 backoffUntilNanos = 0
-                lastTurnCompletedAtNanos = nowNanoseconds()
                 let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     return recordAndReturn(
@@ -649,7 +956,6 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             case .rpcError, .failed:
                 if !didRetryThreadError, remainingNanoseconds(until: deadlineNanos) > 0 {
                     didRetryThreadError = true
-                    forceRotateThreadOnNextTurn = true
                     continue
                 }
                 return recordAndReturn(
@@ -661,6 +967,16 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 )
 
             case .sessionClosed:
+                if !isEnabledProvider() {
+                    await stop()
+                    return recordAndReturn(
+                        text: nil,
+                        outcome: .off,
+                        startedAtNanos: startedAtNanos,
+                        firstTokenAtNanos: nil,
+                        rotatedThread: rotatedThread
+                    )
+                }
                 await tearDownSession(clearBackoff: false)
                 if !didRetryCrash, remainingNanoseconds(until: deadlineNanos) > 0 {
                     didRetryCrash = true
@@ -678,11 +994,103 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         }
     }
 
-    // MARK: - Boot & Handshake
+    // MARK: - Isolated CODEX_HOME & Boot Handshake
 
-    private func ensureSessionAndThreadReady() async -> Bool {
+    private func authSourceExists() -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: authSourceURL.path, isDirectory: &isDirectory)
+            && !isDirectory.boolValue
+    }
+
+    private func prepareIsolatedEnvironment() throws -> [String: String] {
+        guard authSourceExists() else {
+            throw ClientError.authMissing
+        }
+
+        let fileManager = FileManager.default
+        do {
+            try ensureOwnerOnlyDirectory(at: codexHomeURL, fileManager: fileManager)
+            try ensureOwnerOnlyDirectory(at: codexCwdURL, fileManager: fileManager)
+            try ensureAuthSymlink(fileManager: fileManager)
+            try writeLockedDownConfigTOML()
+        } catch {
+            throw ClientError.environmentSetupFailed
+        }
+
+        var environment = ProcessInfo.processInfo.environment
+        environment["CODEX_HOME"] = codexHomeURL.path
+        return environment
+    }
+
+    private func ensureOwnerOnlyDirectory(at url: URL, fileManager: FileManager) throws {
+        try fileManager.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        guard Darwin.chmod(url.path, 0o700) == 0 else {
+            throw ClientError.environmentSetupFailed
+        }
+    }
+
+    private func ensureAuthSymlink(fileManager: FileManager) throws {
+        let authLinkURL = codexHomeURL.appendingPathComponent("auth.json", isDirectory: false)
+        if let existingDestination = try? fileManager.destinationOfSymbolicLink(atPath: authLinkURL.path),
+           existingDestination == authSourceURL.path {
+            return
+        }
+        var statBuf = stat()
+        if Darwin.lstat(authLinkURL.path, &statBuf) == 0 {
+            try fileManager.removeItem(at: authLinkURL)
+        }
+        try fileManager.createSymbolicLink(
+            atPath: authLinkURL.path,
+            withDestinationPath: authSourceURL.path
+        )
+    }
+
+    private func writeLockedDownConfigTOML() throws {
+        let configURL = codexHomeURL.appendingPathComponent("config.toml", isDirectory: false)
+        let tempURL = codexHomeURL.appendingPathComponent(".config.toml.tmp.\(UUID().uuidString)", isDirectory: false)
+        let configData = Data(Self.isolatedConfigTOML.utf8)
+
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw ClientError.environmentSetupFailed
+        }
+
+        var writeOK = Darwin.fchmod(fd, 0o600) == 0
+        if writeOK {
+            var writtenTotal = 0
+            configData.withUnsafeBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return }
+                while writtenTotal < configData.count {
+                    let n = Darwin.write(fd, base.advanced(by: writtenTotal), configData.count - writtenTotal)
+                    if n > 0 {
+                        writtenTotal += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        writeOK = false
+                        break
+                    }
+                }
+            }
+        }
+        let closed = Darwin.close(fd) == 0
+        guard writeOK, closed else {
+            _ = Darwin.unlink(tempURL.path)
+            throw ClientError.environmentSetupFailed
+        }
+        guard Darwin.rename(tempURL.path, configURL.path) == 0 else {
+            _ = Darwin.unlink(tempURL.path)
+            throw ClientError.environmentSetupFailed
+        }
+    }
+
+    private func ensureSessionReady() async -> Bool {
         guard isEnabledProvider() else { return false }
-        if session != nil, session?.isRunning == true, initialized, currentThreadId != nil {
+        if session != nil, session?.isRunning == true, initialized {
             return true
         }
         if let existingBoot = bootTask {
@@ -704,20 +1112,52 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     }
 
     private func performBoot() async -> Bool {
+        let bootEpoch = lifecycleEpoch
         guard isEnabledProvider() else { return false }
         guard let executablePath = executablePathProvider() else { return false }
+        guard authSourceExists() else { return false }
         guard nowNanoseconds() >= backoffUntilNanos else { return false }
 
         await tearDownSession(clearBackoff: false)
+
+        guard lifecycleEpoch == bootEpoch, !Task.isCancelled, isEnabledProvider() else {
+            return false
+        }
+
+        let environment: [String: String]
+        do {
+            environment = try prepareIsolatedEnvironment()
+        } catch ClientError.authMissing {
+            return false
+        } catch {
+            if lifecycleEpoch == bootEpoch, !Task.isCancelled, isEnabledProvider() {
+                recordCrashFailure()
+            }
+            return false
+        }
+
+        guard lifecycleEpoch == bootEpoch, !Task.isCancelled, isEnabledProvider() else {
+            return false
+        }
 
         let launched: any CodexProcessSession
         do {
             launched = try await transport.launch(
                 executablePath: executablePath,
-                arguments: Self.defaultLaunchArguments
+                arguments: Self.defaultLaunchArguments,
+                currentDirectoryURL: codexCwdURL,
+                environment: environment
             )
         } catch {
-            recordCrashFailure()
+            if lifecycleEpoch == bootEpoch, !Task.isCancelled, isEnabledProvider() {
+                recordCrashFailure()
+            }
+            return false
+        }
+
+        // Guard against boot/stop orphan races and duplicate concurrent sessions.
+        if lifecycleEpoch != bootEpoch || self.session != nil || Task.isCancelled || !isEnabledProvider() {
+            await launched.terminate()
             return false
         }
 
@@ -725,10 +1165,8 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         let activeSessionID = sessionID
         session = launched
         initialized = false
-        currentThreadId = nil
-        turnsOnCurrentThread = 0
-        lastTurnCompletedAtNanos = nil
-        forceRotateThreadOnNextTurn = false
+        abortedPendingTurnStarts.removeAll()
+        abortedPendingTurnStartOrder.removeAll()
 
         readerTask = Task { [weak self] in
             for await line in launched.incomingLines {
@@ -753,65 +1191,32 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 throw ClientError.rpcError
             }
 
-            try await sendNotification(method: "initialized")
-            initialized = true
+            guard lifecycleEpoch == bootEpoch, sessionID == activeSessionID, !Task.isCancelled, isEnabledProvider() else {
+                if sessionID == activeSessionID {
+                    await tearDownSession(clearBackoff: false)
+                }
+                return false
+            }
 
-            let threadId = try await startFreshThread(timeoutNanoseconds: handshakeTimeoutNanoseconds)
-            currentThreadId = threadId
-            turnsOnCurrentThread = 0
-            lastTurnCompletedAtNanos = nil
-            forceRotateThreadOnNextTurn = false
-            consecutiveCrashFailures = 0
-            backoffUntilNanos = 0
+            try await sendNotification(method: "initialized")
+
+            guard lifecycleEpoch == bootEpoch, sessionID == activeSessionID, !Task.isCancelled, isEnabledProvider() else {
+                if sessionID == activeSessionID {
+                    await tearDownSession(clearBackoff: false)
+                }
+                return false
+            }
+
+            initialized = true
             return true
         } catch {
-            await tearDownSession(clearBackoff: false)
-            recordCrashFailure()
+            if sessionID == activeSessionID {
+                await tearDownSession(clearBackoff: false)
+            }
+            if lifecycleEpoch == bootEpoch, !Task.isCancelled, isEnabledProvider() {
+                recordCrashFailure()
+            }
             return false
-        }
-    }
-
-    private enum ThreadRotationResult {
-        case ok(rotated: Bool)
-        case timeout
-        case cancelled
-        case sessionBroken
-    }
-
-    private func rotateThreadIfNeeded(deadlineNanos: UInt64) async -> ThreadRotationResult {
-        let now = nowNanoseconds()
-        let idleExpired: Bool
-        if let lastTurnCompletedAtNanos {
-            idleExpired = now >= lastTurnCompletedAtNanos
-                && (now - lastTurnCompletedAtNanos) >= maxIdleNanoseconds
-        } else {
-            idleExpired = false
-        }
-
-        let needsRotation = currentThreadId == nil
-            || forceRotateThreadOnNextTurn
-            || turnsOnCurrentThread >= maxTurnsPerThread
-            || idleExpired
-
-        guard needsRotation else { return .ok(rotated: false) }
-        let hadExistingThread = currentThreadId != nil
-
-        let remaining = remainingNanoseconds(until: deadlineNanos)
-        guard remaining > 0 else { return .timeout }
-
-        do {
-            let newThreadId = try await startFreshThread(timeoutNanoseconds: remaining)
-            currentThreadId = newThreadId
-            turnsOnCurrentThread = 0
-            lastTurnCompletedAtNanos = nil
-            forceRotateThreadOnNextTurn = false
-            return .ok(rotated: hadExistingThread)
-        } catch ClientError.timeout {
-            return .timeout
-        } catch ClientError.cancelled {
-            return .cancelled
-        } catch {
-            return .sessionBroken
         }
     }
 
@@ -820,15 +1225,19 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             method: "thread/start",
             params: [
                 "model": Self.defaultModel,
-                "cwd": "/tmp",
-                "approvalPolicy": "never",
+                "serviceTier": Self.defaultServiceTier,
+                "cwd": codexCwdURL.path,
+                "approvalPolicy": "on-request",
                 "sandbox": "read-only",
                 "ephemeral": true,
+                "baseInstructions": Self.defaultBaseInstructions,
             ],
             timeoutNanoseconds: timeoutNanoseconds
         )
-        guard !response.hasError,
-              let result = response.result,
+        guard !response.hasError else {
+            throw ClientError.rpcError
+        }
+        guard let result = response.result,
               let thread = result["thread"] as? [String: Any],
               let threadId = thread["id"] as? String,
               !threadId.isEmpty else {
@@ -858,7 +1267,6 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         guard remaining > 0 else { return .timeout }
 
         let requestId = allocateRequestId()
-        turnsOnCurrentThread += 1
 
         var turn = ActiveTurn(
             generation: generation,
@@ -979,10 +1387,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         if let turnId = turn.turnId {
             recordDiscardedTurnId(turnId)
         } else {
-            // If a turn aborted before its turnId was known, force a fresh
-            // thread on the next request so un-keyed late notifications from
-            // this thread can never leak into a newer turn.
-            forceRotateThreadOnNextTurn = true
+            recordAbortedPendingTurnStart(requestId: turn.startRequestId, threadId: turn.threadId)
         }
     }
 
@@ -997,6 +1402,22 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             "params": [
                 "threadId": threadId,
                 "turnId": turnId,
+            ],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return
+        }
+        try? await activeSession.sendLine(data)
+    }
+
+    private func sendServerRequestRejection(id: Any) async {
+        guard let activeSession = session, activeSession.isRunning else { return }
+        let payload: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": [
+                "code": -32601,
+                "message": "Server requests are disabled",
             ],
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
@@ -1078,15 +1499,24 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         continuation.resume(throwing: error)
     }
 
-    private func handleIncomingLine(_ line: Data, sessionID incomingSessionID: UInt64) {
+    private func handleIncomingLine(_ line: Data, sessionID incomingSessionID: UInt64) async {
         guard incomingSessionID == sessionID else { return }
         guard let json = try? JSONSerialization.jsonObject(with: line, options: []) as? [String: Any] else {
             return
         }
 
         let method = json["method"] as? String
-        if let responseId = extractRequestId(json["id"]), method == nil {
-            handleRPCResponse(id: responseId, json: json)
+        let rawId = json["id"]
+
+        // JSON-RPC server request (has BOTH id and method): immediately reject
+        // with -32601 preserving numeric vs string id; never route to handleNotification.
+        if method != nil, let serverRequestId = extractServerRequestId(rawId) {
+            await sendServerRequestRejection(id: serverRequestId)
+            return
+        }
+
+        if let responseId = extractRequestId(rawId), method == nil {
+            await handleRPCResponse(id: responseId, json: json)
             return
         }
 
@@ -1095,12 +1525,26 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         handleNotification(method: method, params: params)
     }
 
-    private func handleRPCResponse(id: Int64, json: [String: Any]) {
+    private func handleRPCResponse(id: Int64, json: [String: Any]) async {
         let hasError = json["error"] != nil && !(json["error"] is NSNull)
         let result = json["result"] as? [String: Any]
 
         if let continuation = pendingRPCs.removeValue(forKey: id) {
             continuation.resume(returning: RPCResponse(result: result, hasError: hasError))
+            return
+        }
+
+        // Late `turn/start` response for a turn that was already superseded,
+        // cancelled, or timed out before its `turnId` was known: discard the
+        // returned turnId and immediately interrupt it on the server.
+        if let abortedThreadId = abortedPendingTurnStarts.removeValue(forKey: id) {
+            if !hasError,
+               let turnObj = result?["turn"] as? [String: Any],
+               let turnId = turnObj["id"] as? String,
+               !turnId.isEmpty {
+                recordDiscardedTurnId(turnId)
+                await sendBestEffortTurnInterrupt(threadId: abortedThreadId, turnId: turnId)
+            }
             return
         }
 
@@ -1112,6 +1556,10 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             if let turnObj = result?["turn"] as? [String: Any],
                let turnId = turnObj["id"] as? String,
                !turnId.isEmpty {
+                if discardedTurnIds.contains(turnId) {
+                    finishActiveTurn(turn, with: .rpcError)
+                    return
+                }
                 turn.turnId = turnId
                 activeTurn = turn
             }
@@ -1200,15 +1648,13 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         return true
     }
 
-    private func handleSessionEnded(sessionID endedSessionID: UInt64) {
+    private func handleSessionEnded(sessionID endedSessionID: UInt64) async {
         guard endedSessionID == sessionID else { return }
-        session = nil
+        let endedSession = session
         readerTask = nil
         initialized = false
-        currentThreadId = nil
-        turnsOnCurrentThread = 0
-        lastTurnCompletedAtNanos = nil
-        forceRotateThreadOnNextTurn = false
+        abortedPendingTurnStarts.removeAll()
+        abortedPendingTurnStartOrder.removeAll()
 
         let rpcs = pendingRPCs
         pendingRPCs = [:]
@@ -1219,6 +1665,15 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         if let turn = activeTurn {
             finishActiveTurn(turn, with: .sessionClosed)
         }
+
+        // Terminate the child BEFORE clearing `session = nil` so a child that
+        // closes stdout without exiting can never be orphaned.
+        if let endedSession {
+            await endedSession.terminate()
+        }
+        if sessionID == endedSessionID {
+            session = nil
+        }
     }
 
     private func tearDownSession(clearBackoff: Bool) async {
@@ -1228,12 +1683,10 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         session = nil
         readerTask = nil
         initialized = false
-        currentThreadId = nil
-        turnsOnCurrentThread = 0
-        lastTurnCompletedAtNanos = nil
-        forceRotateThreadOnNextTurn = false
         discardedTurnIds.removeAll()
         discardedTurnIdOrder.removeAll()
+        abortedPendingTurnStarts.removeAll()
+        abortedPendingTurnStartOrder.removeAll()
 
         if clearBackoff {
             consecutiveCrashFailures = 0
@@ -1279,6 +1732,17 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         }
     }
 
+    private func recordAbortedPendingTurnStart(requestId: Int64, threadId: String) {
+        if abortedPendingTurnStarts[requestId] == nil {
+            abortedPendingTurnStartOrder.append(requestId)
+        }
+        abortedPendingTurnStarts[requestId] = threadId
+        if abortedPendingTurnStartOrder.count > 64 {
+            let evicted = abortedPendingTurnStartOrder.removeFirst()
+            abortedPendingTurnStarts.removeValue(forKey: evicted)
+        }
+    }
+
     private func trimAbortedGenerations() {
         let floor = latestGeneration.saturatingSubtract(32)
         if abortedGenerations.count > 64 {
@@ -1309,6 +1773,17 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         if let int = value as? Int { return Int64(int) }
         if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
             return number.int64Value
+        }
+        return nil
+    }
+
+    private func extractServerRequestId(_ value: Any?) -> Any? {
+        guard let value, !(value is NSNull) else { return nil }
+        if let string = value as? String {
+            return string
+        }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            return number
         }
         return nil
     }

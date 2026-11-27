@@ -457,4 +457,43 @@ struct SuggestionQuietGateTests {
         )
         #expect(!noisyDecision.allow)
     }
+
+    @Test("Chat register -0.65 allows realistic confident chat replies that legacy -1.85 provably rejected")
+    func chatRegisterCalibrationPinsNewVsLegacyPenalty() throws {
+        let realisticChatReply = SuggestionQuietGate.Features(
+            firstWordProbability: 0.36,
+            firstWordMargin: 0.28,
+            firstWordEntropy: 0.90,
+            firstWordRunnerUpRatio: 0.42,
+            secondWordProbability: 0.60,
+            meanWordProbability: 0.54,
+            minimumWordProbability: 0.36,
+            meanWordMargin: 0.35,
+            meanWordEntropy: 0.75,
+            wordCount: 2,
+            characterCount: 12,
+            sceneGrounded: false,
+            hasReplyCue: false,
+            register: .chat,
+            cursorBoundary: .wordBoundary
+        )
+
+        var calibratedConfig = SuggestionQuietGate.Configuration.production
+        calibratedConfig.weights.chatRegister = -0.65
+        let calibratedDecision = SuggestionQuietGate.evaluate(
+            features: realisticChatReply,
+            configuration: calibratedConfig
+        )
+        #expect(calibratedDecision.allow)
+        #expect(try #require(calibratedDecision.score) >= 0.50)
+
+        var legacyConfig = SuggestionQuietGate.Configuration.production
+        legacyConfig.weights.chatRegister = -1.85
+        let legacyDecision = SuggestionQuietGate.evaluate(
+            features: realisticChatReply,
+            configuration: legacyConfig
+        )
+        #expect(!legacyDecision.allow)
+        #expect(try #require(legacyDecision.score) < 0.50)
+    }
 }

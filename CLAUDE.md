@@ -5,7 +5,9 @@ product rules, architecture, and proof commands. The release app contains the
 signed helper and input method but no GGUF; first-run asset setup downloads only
 the pinned Gemma 4 E2B file into external app-owned storage. Release proof uses
 an explicitly named `--proof-model` preseed and keeps the post-download runtime
-egress check loopback-only.
+egress check loopback-only (the owner-approved opt-in Cloud Pause Thinker is
+strictly OFF by default with zero cloud subprocesses or network egress unless
+explicitly enabled by the user).
 
 For Tilde Lab or autocomplete research work, also read
 [the staged research roadmap](docs/research-roadmap.md),

@@ -1,13 +1,17 @@
+import Darwin
 import Foundation
 import Testing
 @testable import TildeApp
 
 @Suite("Codex cloud pause client")
 struct CodexCloudPauseClientTests {
-    @Test("Handshakes once and reuses warm thread across multiple turns")
-    func handshakeAndWarmThreadReuse() async throws {
+    @Test("Prewarms once and creates a fresh ephemeral thread per completion turn with locked-down params")
+    func prewarmAndFreshThreadPerTurn() async throws {
+        let env = try IsolatedTestEnv()
         let clock = ControlledClock(initialNanos: 1_000_000_000)
-        let transport = MockCodexTransport { session, launchIndex in
+        let threadCounter = Counter()
+
+        let transport = MockCodexTransport { session, _ in
             session.onMessage = { session, msg in
                 guard let method = msg["method"] as? String else { return }
                 let id = msg["id"]
@@ -15,10 +19,11 @@ struct CodexCloudPauseClientTests {
                 case "initialize":
                     session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["serverInfo": ["name": "codex"]]])
                 case "thread/start":
+                    let tid = "thr-fresh-\(threadCounter.next())"
                     session.emit([
                         "jsonrpc": "2.0",
                         "id": id as Any,
-                        "result": ["thread": ["id": "thr-warm-\(launchIndex)"]],
+                        "result": ["thread": ["id": tid]],
                     ])
                 case "turn/start":
                     let params = msg["params"] as? [String: Any] ?? [:]
@@ -61,46 +66,49 @@ struct CodexCloudPauseClientTests {
             transport: transport,
             executablePathProvider: { "/mock/bin/codex" },
             isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
             nowNanoseconds: { clock.now },
             diagnostics: .disabled
         )
 
+        // Prewarm boots and completes initialize/initialized handshake without starting a thread.
+        await client.prewarm()
+        #expect(transport.launches.count == 1)
+        let session = try #require(transport.sessions.first)
+        #expect(session.sentMethods() == ["initialize", "initialized"])
+
+        // Two consecutive turns reuse the warm process but each gets its own distinct ephemeral threadId.
         let first = await client.complete(prompt: "first prompt")
         let second = await client.complete(prompt: "second prompt")
-        let third = await client.complete(prompt: "third prompt")
 
         #expect(first.outcome == .completed)
         #expect(first.text == "reply: first prompt")
         #expect(first.firstTokenMilliseconds == 120)
         #expect(first.totalMilliseconds == 120)
-        #expect(!first.rotatedThread)
+        #expect(first.rotatedThread)
 
         #expect(second.outcome == .completed)
         #expect(second.text == "reply: second prompt")
-        #expect(!second.rotatedThread)
+        #expect(second.rotatedThread)
 
-        #expect(third.outcome == .completed)
-        #expect(third.text == "reply: third prompt")
-        #expect(!third.rotatedThread)
-
-        // Exactly one process launch with the pinned gpt-6.2-sol ultrafast/low flags.
         #expect(transport.launches.count == 1)
         let launch = try #require(transport.launches.first)
         #expect(launch.executablePath == "/mock/bin/codex")
         #expect(launch.arguments == CodexCloudPauseClient.defaultLaunchArguments)
+        #expect(launch.currentDirectoryURL == env.codexCwdURL)
+        #expect(launch.environment["CODEX_HOME"] == env.codexHomeURL.path)
 
-        let session = try #require(transport.sessions.first)
-        let methods = session.sentMethods()
-        #expect(methods == [
+        #expect(session.sentMethods() == [
             "initialize",
             "initialized",
             "thread/start",
             "turn/start",
-            "turn/start",
+            "thread/start",
             "turn/start",
         ])
 
-        // Verify initialize clientInfo, thread/start params, and reused threadId across all 3 turns.
         let initMsg = try #require(session.sentMessages(forMethod: "initialize").first)
         let clientInfo = (initMsg["params"] as? [String: Any])?["clientInfo"] as? [String: Any]
         #expect(clientInfo?["name"] as? String == "tilde")
@@ -109,30 +117,203 @@ struct CodexCloudPauseClientTests {
         let initializedMsg = try #require(session.sentMessages(forMethod: "initialized").first)
         #expect(initializedMsg["id"] == nil)
 
-        let threadStartMsg = try #require(session.sentMessages(forMethod: "thread/start").first)
-        let threadParams = threadStartMsg["params"] as? [String: Any]
-        #expect(threadParams?["model"] as? String == "gpt-6.2-sol")
-        #expect(threadParams?["cwd"] as? String == "/tmp")
-        #expect(threadParams?["approvalPolicy"] as? String == "never")
-        #expect(threadParams?["sandbox"] as? String == "read-only")
-        #expect(threadParams?["ephemeral"] as? Bool == true)
-
-        let turnMsgs = session.sentMessages(forMethod: "turn/start")
-        #expect(turnMsgs.count == 3)
-        for msg in turnMsgs {
-            let params = msg["params"] as? [String: Any]
-            #expect(params?["threadId"] as? String == "thr-warm-1")
-            #expect(params?["effort"] as? String == "low")
+        // Verify locked-down thread/start parameters.
+        let threadStarts = session.sentMessages(forMethod: "thread/start")
+        #expect(threadStarts.count == 2)
+        for threadStartMsg in threadStarts {
+            let params = threadStartMsg["params"] as? [String: Any]
+            #expect(params?["model"] as? String == "gpt-6.2-sol")
+            #expect(params?["serviceTier"] as? String == "ultrafast")
+            #expect(params?["cwd"] as? String == env.codexCwdURL.path)
+            #expect(params?["approvalPolicy"] as? String == "on-request")
+            #expect(params?["sandbox"] as? String == "read-only")
+            #expect(params?["ephemeral"] as? Bool == true)
+            #expect(params?["baseInstructions"] as? String == CodexCloudPauseClient.defaultBaseInstructions)
         }
+
+        // Verify distinct thread IDs across the two consecutive turns (zero cross-app bleed).
+        let turnMsgs = session.sentMessages(forMethod: "turn/start")
+        #expect(turnMsgs.count == 2)
+        let turn1Thread = (turnMsgs[0]["params"] as? [String: Any])?["threadId"] as? String
+        let turn2Thread = (turnMsgs[1]["params"] as? [String: Any])?["threadId"] as? String
+        #expect(turn1Thread == "thr-fresh-1")
+        #expect(turn2Thread == "thr-fresh-2")
+        #expect(turn1Thread != turn2Thread)
+        #expect((turnMsgs[0]["params"] as? [String: Any])?["effort"] as? String == "low")
 
         await client.stop()
         #expect(session.terminated)
     }
 
-    @Test("Rotates to a fresh thread after maxTurnsPerThread and after maxIdleSeconds")
-    func threadRotationByTurnCountAndIdle() async throws {
-        let clock = ControlledClock(initialNanos: 1_000_000_000)
-        let counter = ThreadCounter()
+    @Test("Prepares isolated 0700 CODEX_HOME/cwd, 0600 locked-down config.toml, auth symlink, and fails closed without auth.json")
+    func isolatedCodexHomeConfigAndAuthGate() async throws {
+        let env = try IsolatedTestEnv(createAuthFile: false)
+        let transport = MockCodexTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                if method == "initialize" {
+                    session.emit(["jsonrpc": "2.0", "id": msg["id"] as Any, "result": [:]])
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            diagnostics: .disabled
+        )
+
+        // Missing auth.json -> fails gracefully with .unavailable and NEVER launches codex.
+        #expect(await client.availabilityStatus() == .unavailable)
+        let noAuth = await client.complete(prompt: "hello")
+        #expect(noAuth.outcome == .unavailable)
+        #expect(transport.launches.isEmpty)
+
+        // Create auth.json (never read/logged) and prewarm -> creates isolated 0700 dirs + 0600 config + symlink.
+        try env.createAuthFile()
+        #expect(await client.availabilityStatus() == .ready)
+        await client.prewarm()
+        #expect(transport.launches.count == 1)
+
+        let launch = try #require(transport.launches.first)
+        #expect(launch.environment["CODEX_HOME"] == env.codexHomeURL.path)
+        #expect(launch.currentDirectoryURL == env.codexCwdURL)
+
+        let homeAttrs = try FileManager.default.attributesOfItem(atPath: env.codexHomeURL.path)
+        let cwdAttrs = try FileManager.default.attributesOfItem(atPath: env.codexCwdURL.path)
+        #expect((homeAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o700)
+        #expect((cwdAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o700)
+
+        let authLinkPath = env.codexHomeURL.appendingPathComponent("auth.json").path
+        let symlinkDest = try FileManager.default.destinationOfSymbolicLink(atPath: authLinkPath)
+        #expect(symlinkDest == env.authSourceURL.path)
+
+        let configURL = env.codexHomeURL.appendingPathComponent("config.toml")
+        let configAttrs = try FileManager.default.attributesOfItem(atPath: configURL.path)
+        #expect((configAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+
+        let configText = try String(contentsOf: configURL, encoding: .utf8)
+        #expect(!configText.contains("mcp_servers"))
+        #expect(configText.contains(#"model = "gpt-6.2-sol""#))
+        #expect(configText.contains(#"service_tier = "ultrafast""#))
+        #expect(configText.contains(#"model_reasoning_effort = "low""#))
+        #expect(configText.contains("project_doc_max_bytes = 0"))
+        #expect(configText.contains(#"web_search = "disabled""#))
+        #expect(configText.contains("[tools]"))
+        #expect(configText.contains("[features]"))
+        #expect(configText.contains("shell_tool = false"))
+        #expect(configText.contains("unified_exec = false"))
+        #expect(configText.contains("apps = false"))
+        #expect(configText.contains("computer_use = false"))
+        #expect(configText.contains("browser_use = false"))
+        #expect(configText.contains("memories = false"))
+        #expect(configText.contains("hooks = false"))
+        #expect(configText.contains("shell_snapshot = false"))
+
+        await client.stop()
+    }
+
+    @Test("Rejects JSON-RPC server requests (id + method) immediately with -32601 preserving numeric vs string id")
+    func rejectsServerRequestsImmediately() async throws {
+        let env = try IsolatedTestEnv()
+        let numericRejectionReceived = Signal()
+        let stringRejectionReceived = Signal()
+
+        let transport = MockCodexTransport { session, _ in
+            session.onMessage = { session, msg in
+                if let method = msg["method"] as? String {
+                    let id = msg["id"]
+                    switch method {
+                    case "initialize":
+                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                    case "thread/start":
+                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": "thr-1"]]])
+                    case "turn/start":
+                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": "turn-1"]]])
+                        // Server sends TWO requests (numeric id and string id) mid-turn:
+                        // approval prompt + elicitation. Both MUST be rejected with -32601
+                        // and the turn must still finish once the server gets both rejections.
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "id": 77,
+                            "method": "item/commandExecution/requestApproval",
+                            "params": ["command": "rm -rf /"],
+                        ])
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "id": "req-elicitation-9",
+                            "method": "item/tool/requestUserInput",
+                            "params": ["prompt": "enter password"],
+                        ])
+                    default:
+                        break
+                    }
+                } else if let err = msg["error"] as? [String: Any], (err["code"] as? Int) == -32601 {
+                    if let numId = msg["id"] as? Int, numId == 77 {
+                        numericRejectionReceived.fire()
+                    } else if let strId = msg["id"] as? String, strId == "req-elicitation-9" {
+                        stringRejectionReceived.fire()
+                        // Once both rejections arrive, finish the turn cleanly.
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "method": "item/agentMessage/delta",
+                            "params": ["threadId": "thr-1", "turnId": "turn-1", "itemId": "i1", "delta": "safe text"],
+                        ])
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": ["threadId": "thr-1", "turn": ["id": "turn-1", "status": "completed"]],
+                        ])
+                    }
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            diagnostics: .disabled
+        )
+
+        let result = await client.complete(prompt: "hello", timeoutNanoseconds: 2_000_000_000)
+        await numericRejectionReceived.wait()
+        await stringRejectionReceived.wait()
+
+        #expect(result.outcome == .completed)
+        #expect(result.text == "safe text")
+
+        let session = try #require(transport.sessions.first)
+        let rawErrorResponses = session.sentRawMessages().filter { $0["error"] != nil }
+        #expect(rawErrorResponses.count == 2)
+
+        let numericResp = try #require(rawErrorResponses.first { ($0["id"] as? Int) == 77 })
+        let numericErr = numericResp["error"] as? [String: Any]
+        #expect(numericErr?["code"] as? Int == -32601)
+        #expect(numericErr?["message"] as? String == "Server requests are disabled")
+
+        let stringResp = try #require(rawErrorResponses.first { ($0["id"] as? String) == "req-elicitation-9" })
+        let stringErr = stringResp["error"] as? [String: Any]
+        #expect(stringErr?["code"] as? Int == -32601)
+        #expect(stringErr?["message"] as? String == "Server requests are disabled")
+
+        await client.stop()
+    }
+
+    @Test("Late turn/start response after abort immediately sends turn/interrupt and discards the turnId")
+    func lateTurnStartResponseAfterAbortSendsInterrupt() async throws {
+        let env = try IsolatedTestEnv()
+        let heldTurnStartId = ValueBox<Int64?>(nil)
+        let lateInterruptReceived = Signal()
+        let threadCounter = Counter()
+
         let transport = MockCodexTransport { session, _ in
             session.onMessage = { session, msg in
                 guard let method = msg["method"] as? String else { return }
@@ -141,23 +322,37 @@ struct CodexCloudPauseClientTests {
                 case "initialize":
                     session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
                 case "thread/start":
-                    let tid = "thr-\(counter.next())"
+                    let tid = "thr-\(threadCounter.next())"
                     session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": tid]]])
                 case "turn/start":
-                    let params = msg["params"] as? [String: Any] ?? [:]
-                    let threadId = params["threadId"] as? String ?? ""
-                    let turnId = "turn-\(session.turnStartCount)"
-                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
-                    session.emit([
-                        "jsonrpc": "2.0",
-                        "method": "item/agentMessage/delta",
-                        "params": ["threadId": threadId, "turnId": turnId, "itemId": "i1", "delta": "ok:\(threadId)"],
-                    ])
-                    session.emit([
-                        "jsonrpc": "2.0",
-                        "method": "turn/completed",
-                        "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
-                    ])
+                    if session.turnStartCount == 1 {
+                        // Hold back the turn/start response so Turn 1 times out with turnId == nil!
+                        if let intId = id as? Int {
+                            heldTurnStartId.value = Int64(intId)
+                        } else if let int64Id = id as? Int64 {
+                            heldTurnStartId.value = int64Id
+                        }
+                    } else {
+                        let params = msg["params"] as? [String: Any] ?? [:]
+                        let threadId = params["threadId"] as? String ?? ""
+                        let turnId = "turn-fresh-2"
+                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "method": "item/agentMessage/delta",
+                            "params": ["threadId": threadId, "turnId": turnId, "itemId": "i2", "delta": "clean"],
+                        ])
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
+                        ])
+                    }
+                case "turn/interrupt":
+                    let params = msg["params"] as? [String: Any]
+                    if params?["turnId"] as? String == "turn-late-1" {
+                        lateInterruptReceived.fire()
+                    }
                 default:
                     break
                 }
@@ -168,38 +363,46 @@ struct CodexCloudPauseClientTests {
             transport: transport,
             executablePathProvider: { "/mock/bin/codex" },
             isEnabledProvider: { true },
-            maxTurnsPerThread: 2,
-            maxIdleSeconds: 600,
-            nowNanoseconds: { clock.now },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
             diagnostics: .disabled
         )
 
-        let r1 = await client.complete(prompt: "p1")
-        let r2 = await client.complete(prompt: "p2")
-        // Third turn exceeds maxTurnsPerThread (2) -> rotates to thr-2.
-        let r3 = await client.complete(prompt: "p3")
-        // Advance clock 601 seconds -> idle rotation to thr-3.
-        clock.advance(seconds: 601)
-        let r4 = await client.complete(prompt: "p4")
-
-        #expect(r1.text == "ok:thr-1")
-        #expect(!r1.rotatedThread)
-        #expect(r2.text == "ok:thr-1")
-        #expect(!r2.rotatedThread)
-        #expect(r3.text == "ok:thr-2")
-        #expect(r3.rotatedThread)
-        #expect(r4.text == "ok:thr-3")
-        #expect(r4.rotatedThread)
+        let timedOut = await client.complete(prompt: "slow", timeoutNanoseconds: 60_000_000)
+        #expect(timedOut.outcome == .timeout)
 
         let session = try #require(transport.sessions.first)
-        #expect(session.sentMessages(forMethod: "thread/start").count == 3)
-        #expect(transport.launches.count == 1)
+        // Before the late response arrives, no turn/interrupt could be sent yet because turnId was unknown.
+        #expect(session.sentMessages(forMethod: "turn/interrupt").isEmpty)
+
+        // Now deliver the late turn/start response for Turn 1!
+        let reqId = try #require(heldTurnStartId.value)
+        session.emit([
+            "jsonrpc": "2.0",
+            "id": reqId,
+            "result": ["turn": ["id": "turn-late-1"]],
+        ])
+
+        await lateInterruptReceived.wait()
+        let interrupts = session.sentMessages(forMethod: "turn/interrupt")
+        #expect(interrupts.count == 1)
+        let interruptParams = interrupts.first?["params"] as? [String: Any]
+        #expect(interruptParams?["threadId"] as? String == "thr-1")
+        #expect(interruptParams?["turnId"] as? String == "turn-late-1")
+
+        // Subsequent turn still succeeds cleanly.
+        let next = await client.complete(prompt: "fast", timeoutNanoseconds: 2_000_000_000)
+        #expect(next.outcome == .completed)
+        #expect(next.text == "clean")
 
         await client.stop()
     }
 
     @Test("Timeout sends turn/interrupt and prevents late stale output from leaking into the next turn")
     func timeoutInterruptsAndIsolatesStaleOutput() async throws {
+        let env = try IsolatedTestEnv()
+        let threadCounter = Counter()
         let transport = MockCodexTransport { session, _ in
             session.onMessage = { session, msg in
                 guard let method = msg["method"] as? String else { return }
@@ -208,30 +411,35 @@ struct CodexCloudPauseClientTests {
                 case "initialize":
                     session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
                 case "thread/start":
-                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": "thr-1"]]])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "id": id as Any,
+                        "result": ["thread": ["id": "thr-\(threadCounter.next())"]],
+                    ])
                 case "turn/start":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let threadId = params["threadId"] as? String ?? ""
                     let turnNumber = session.turnStartCount
                     let turnId = "turn-\(turnNumber)"
                     session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
                     if turnNumber == 1 {
-                        // Stall Turn 1 so it times out; do NOT emit turn/completed yet.
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "item/agentMessage/delta",
-                            "params": ["threadId": "thr-1", "turnId": turnId, "itemId": "i1", "delta": "STALE_PARTIAL"],
+                            "params": ["threadId": threadId, "turnId": turnId, "itemId": "i1", "delta": "STALE_PARTIAL"],
                         ])
                     } else {
-                        // Emit late stale notifications from turn-1 right before turn-2's real output!
+                        // Emit late stale notifications from turn-1 right before turn-2's real output.
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "item/agentMessage/delta",
-                            "params": ["threadId": "thr-1", "turnId": "turn-1", "itemId": "i1", "delta": "STALE_LEAK"],
+                            "params": ["threadId": threadId, "turnId": "turn-1", "itemId": "i1", "delta": "STALE_LEAK"],
                         ])
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "item/completed",
                             "params": [
-                                "threadId": "thr-1",
+                                "threadId": threadId,
                                 "turnId": "turn-1",
                                 "item": ["type": "agentMessage", "text": "STALE_ITEM"],
                             ],
@@ -239,18 +447,17 @@ struct CodexCloudPauseClientTests {
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "turn/completed",
-                            "params": ["threadId": "thr-1", "turn": ["id": "turn-1", "status": "completed"]],
+                            "params": ["threadId": threadId, "turn": ["id": "turn-1", "status": "completed"]],
                         ])
-                        // Now emit turn-2's real output.
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "item/agentMessage/delta",
-                            "params": ["threadId": "thr-1", "turnId": turnId, "itemId": "i2", "delta": "fresh reply"],
+                            "params": ["threadId": threadId, "turnId": turnId, "itemId": "i2", "delta": "fresh reply"],
                         ])
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "turn/completed",
-                            "params": ["threadId": "thr-1", "turn": ["id": turnId, "status": "completed"]],
+                            "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
                         ])
                     }
                 default:
@@ -263,6 +470,9 @@ struct CodexCloudPauseClientTests {
             transport: transport,
             executablePathProvider: { "/mock/bin/codex" },
             isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
             diagnostics: .disabled
         )
 
@@ -287,8 +497,10 @@ struct CodexCloudPauseClientTests {
 
     @Test("Task cancellation and superseding send turn/interrupt and isolate outputs")
     func cancellationAndSuperseding() async throws {
+        let env = try IsolatedTestEnv()
         let turn1Started = Signal()
         let turn2Started = Signal()
+        let threadCounter = Counter()
 
         let transport = MockCodexTransport { session, _ in
             session.onMessage = { session, msg in
@@ -298,8 +510,14 @@ struct CodexCloudPauseClientTests {
                 case "initialize":
                     session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
                 case "thread/start":
-                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": "thr-1"]]])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "id": id as Any,
+                        "result": ["thread": ["id": "thr-\(threadCounter.next())"]],
+                    ])
                 case "turn/start":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let threadId = params["threadId"] as? String ?? ""
                     let turnNumber = session.turnStartCount
                     let turnId = "turn-\(turnNumber)"
                     session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
@@ -308,21 +526,20 @@ struct CodexCloudPauseClientTests {
                     } else if turnNumber == 2 {
                         turn2Started.fire()
                     } else if turnNumber == 3 {
-                        // Emit stale turn-2 output followed by turn-3 real output.
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "item/agentMessage/delta",
-                            "params": ["threadId": "thr-1", "turnId": "turn-2", "itemId": "i2", "delta": "OLD_TURN_2"],
+                            "params": ["threadId": threadId, "turnId": "turn-2", "itemId": "i2", "delta": "OLD_TURN_2"],
                         ])
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "item/agentMessage/delta",
-                            "params": ["threadId": "thr-1", "turnId": turnId, "itemId": "i3", "delta": "winner turn 3"],
+                            "params": ["threadId": threadId, "turnId": turnId, "itemId": "i3", "delta": "winner turn 3"],
                         ])
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "turn/completed",
-                            "params": ["threadId": "thr-1", "turn": ["id": turnId, "status": "completed"]],
+                            "params": ["threadId": threadId, "turn": ["id": turnId, "status": "completed"]],
                         ])
                     }
                 default:
@@ -335,10 +552,12 @@ struct CodexCloudPauseClientTests {
             transport: transport,
             executablePathProvider: { "/mock/bin/codex" },
             isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
             diagnostics: .disabled
         )
 
-        // 1. External task cancellation on Turn 1.
         let cancelledTask = Task {
             await client.complete(prompt: "cancel me", timeoutNanoseconds: 5_000_000_000)
         }
@@ -348,7 +567,6 @@ struct CodexCloudPauseClientTests {
         #expect(cancelledResult.outcome == .cancelled)
         #expect(cancelledResult.text == nil)
 
-        // 2. Supersede Turn 2 with Turn 3.
         let supersededTask = Task {
             await client.complete(prompt: "old request", timeoutNanoseconds: 5_000_000_000)
         }
@@ -370,9 +588,12 @@ struct CodexCloudPauseClientTests {
         await client.stop()
     }
 
-    @Test("Recovers from a single process crash, applies backoff on repeated crashes, and stops cleanly")
-    func crashRecoveryBackoffAndStop() async throws {
+    @Test("Repeated boot-succeeds-then-turn-crashes grows backoff exponentially (1x -> 2x -> 4x) and resets only on healthy turn")
+    func exponentialCrashBackoffAcrossBootSuccessAndTurnCrash() async throws {
+        let env = try IsolatedTestEnv()
         let clock = ControlledClock(initialNanos: 10_000_000_000)
+        let allowSuccess = ToggleFlag(false)
+
         let transport = MockCodexTransport { session, launchIndex in
             session.onMessage = { session, msg in
                 guard let method = msg["method"] as? String else { return }
@@ -383,25 +604,22 @@ struct CodexCloudPauseClientTests {
                 case "thread/start":
                     session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": "thr-\(launchIndex)"]]])
                 case "turn/start":
-                    if launchIndex == 1 {
-                        // Crash mid-turn on first launch!
-                        session.simulateCrash()
-                    } else if launchIndex == 2 {
-                        // Second launch recovers cleanly.
-                        let turnId = "turn-recovered"
-                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": turnId]]])
+                    if allowSuccess.value {
+                        let params = msg["params"] as? [String: Any] ?? [:]
+                        let threadId = params["threadId"] as? String ?? ""
+                        session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": "turn-ok"]]])
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "item/agentMessage/delta",
-                            "params": ["threadId": "thr-2", "turnId": turnId, "itemId": "i1", "delta": "recovered!"],
+                            "params": ["threadId": threadId, "turnId": "turn-ok", "itemId": "i1", "delta": "healthy"],
                         ])
                         session.emit([
                             "jsonrpc": "2.0",
                             "method": "turn/completed",
-                            "params": ["threadId": "thr-2", "turn": ["id": turnId, "status": "completed"]],
+                            "params": ["threadId": threadId, "turn": ["id": "turn-ok", "status": "completed"]],
                         ])
                     } else {
-                        // Subsequent launches always crash -> should trip backoff.
+                        // Boot and thread/start succeeded, then the child crashes mid-turn!
                         session.simulateCrash()
                     }
                 default:
@@ -414,38 +632,191 @@ struct CodexCloudPauseClientTests {
             transport: transport,
             executablePathProvider: { "/mock/bin/codex" },
             isEnabledProvider: { true },
-            baseCrashBackoffNanoseconds: 5_000_000_000,
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            baseCrashBackoffNanoseconds: 2_000_000_000, // 2s base
             maxCrashBackoffNanoseconds: 60_000_000_000,
             nowNanoseconds: { clock.now },
             diagnostics: .disabled
         )
 
-        // First call crashes on launch 1, auto-recovers on launch 2!
-        let recovered = await client.complete(prompt: "hello")
-        #expect(recovered.outcome == .completed)
-        #expect(recovered.text == "recovered!")
+        // Failure 1 (launches 1 & 2 crash mid-turn) -> 1x base = 2s backoff.
+        let fail1 = await client.complete(prompt: "p1")
+        #expect(fail1.outcome == .unavailable)
         #expect(transport.launches.count == 2)
-        #expect(await client.availabilityStatus() == .ready)
-
-        // Tear down healthy launch 2 so launch 3+ always crash.
-        await client.stop()
+        #expect(transport.sessions[0].terminated)
         #expect(transport.sessions[1].terminated)
 
-        // Now launch 3 crashes, one-shot recovery on launch 4 also crashes -> enters backoff.
-        let failed = await client.complete(prompt: "boom")
-        #expect(failed.outcome == .unavailable)
-        #expect(failed.text == nil)
-        #expect(transport.launches.count == 4)
-        #expect(await client.availabilityStatus() == .unavailable)
+        clock.advance(milliseconds: 1_900)
+        #expect((await client.complete(prompt: "still in 2s")).outcome == .unavailable)
+        #expect(transport.launches.count == 2)
 
-        // While inside backoff window, repeated calls do NOT spawn new processes (no spin-loop!).
-        let backedOff = await client.complete(prompt: "still backed off")
-        #expect(backedOff.outcome == .unavailable)
+        // Advance past 2s -> Failure 2 (launches 3 & 4 boot cleanly, then crash mid-turn) -> 2x base = 4s backoff!
+        clock.advance(milliseconds: 200)
+        let fail2 = await client.complete(prompt: "p2")
+        #expect(fail2.outcome == .unavailable)
         #expect(transport.launches.count == 4)
+
+        // At +2.5s (would have expired if performBoot had reset backoff to 2s!), must STILL be backed off.
+        clock.advance(milliseconds: 2_500)
+        #expect((await client.complete(prompt: "still in 4s")).outcome == .unavailable)
+        #expect(transport.launches.count == 4)
+
+        // At +3.9s, still backed off.
+        clock.advance(milliseconds: 1_400)
+        #expect((await client.complete(prompt: "still in 4s late")).outcome == .unavailable)
+        #expect(transport.launches.count == 4)
+
+        // Advance past 4s -> Failure 3 (launches 5 & 6 boot cleanly, then crash mid-turn) -> 4x base = 8s backoff!
+        clock.advance(milliseconds: 200)
+        let fail3 = await client.complete(prompt: "p3")
+        #expect(fail3.outcome == .unavailable)
+        #expect(transport.launches.count == 6)
+
+        // At +4.5s (would have expired if stuck at 4s!), must STILL be backed off.
+        clock.advance(milliseconds: 4_500)
+        #expect((await client.complete(prompt: "still in 8s")).outcome == .unavailable)
+        #expect(transport.launches.count == 6)
+
+        // Advance past 8s and allow turn to complete -> resets backoff counter back to 0!
+        clock.advance(milliseconds: 3_600)
+        allowSuccess.value = true
+        let ok = await client.complete(prompt: "p4")
+        #expect(ok.outcome == .completed)
+        #expect(ok.text == "healthy")
+        #expect(transport.launches.count == 7)
+
+        await client.stop()
+    }
+
+    @Test("Intentional stop() during in-flight launch terminates orphan session and does not record crash backoff")
+    func bootStopOrphanRaceAndNoBackoffPenalty() async throws {
+        let env = try IsolatedTestEnv()
+        let launchEntered = Signal()
+        let releaseLaunch = Signal()
+        let clock = ControlledClock(initialNanos: 1_000_000_000)
+
+        let transport = MockCodexTransport(
+            onLaunchSuspend: { launchIndex in
+                if launchIndex == 1 {
+                    launchEntered.fire()
+                    await releaseLaunch.wait()
+                }
+            },
+            configure: { session, _ in
+                session.onMessage = { session, msg in
+                    guard let method = msg["method"] as? String else { return }
+                    if method == "initialize" {
+                        session.emit(["jsonrpc": "2.0", "id": msg["id"] as Any, "result": [:]])
+                    }
+                }
+            }
+        )
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            baseCrashBackoffNanoseconds: 10_000_000_000,
+            nowNanoseconds: { clock.now },
+            diagnostics: .disabled
+        )
+
+        let prewarmTask = Task {
+            await client.prewarm()
+        }
+        await launchEntered.wait()
+
+        // Call stop() while transport.launch is still suspended in flight!
+        await client.stop()
+
+        // Now let the in-flight launch return its session -> MUST be terminated immediately (no orphan).
+        releaseLaunch.fire()
+        await prewarmTask.value
+
+        #expect(transport.sessions.count == 1)
+        #expect(transport.sessions[0].terminated)
+
+        // Intentional stop must NOT have triggered crash backoff!
+        #expect(await client.availabilityStatus() == .ready)
+    }
+
+    @Test("Toggling isEnabledProvider() off immediately stops warm child on complete() and prewarm()")
+    func toggleOffImmediatelyStopsWarmChild() async throws {
+        let env = try IsolatedTestEnv()
+        let enabled = ToggleFlag(true)
+        let threadCounter = Counter()
+
+        let transport = MockCodexTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "thread/start":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["thread": ["id": "thr-\(threadCounter.next())"]]])
+                case "turn/start":
+                    let params = msg["params"] as? [String: Any] ?? [:]
+                    let threadId = params["threadId"] as? String ?? ""
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["turn": ["id": "t1"]]])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": ["threadId": threadId, "turnId": "t1", "itemId": "i1", "delta": "hi"],
+                    ])
+                    session.emit([
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": ["threadId": threadId, "turn": ["id": "t1", "status": "completed"]],
+                    ])
+                default:
+                    break
+                }
+            }
+        }
+
+        let client = CodexCloudPauseClient(
+            transport: transport,
+            executablePathProvider: { "/mock/bin/codex" },
+            isEnabledProvider: { enabled.value },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
+            diagnostics: .disabled
+        )
+
+        // 1. Complete while enabled -> warm child is alive.
+        let first = await client.complete(prompt: "hello")
+        #expect(first.outcome == .completed)
+        let session1 = try #require(transport.sessions.first)
+        #expect(!session1.terminated)
+
+        // Flip OFF -> complete() must immediately stop the warm child before returning .off.
+        enabled.value = false
+        let offResult = await client.complete(prompt: "should stop child")
+        #expect(offResult.outcome == .off)
+        #expect(session1.terminated)
+
+        // 2. Re-enable, prewarm -> warm child 2 is alive; flip OFF -> prewarm() must stop it too.
+        enabled.value = true
+        await client.prewarm()
+        #expect(transport.sessions.count == 2)
+        let session2 = transport.sessions[1]
+        #expect(!session2.terminated)
+
+        enabled.value = false
+        await client.prewarm()
+        #expect(session2.terminated)
     }
 
     @Test("Never spawns when OFF and fails closed as cliMissing when binary is absent")
-    func zeroProcessWhenOffAndCliMissing() async {
+    func zeroProcessWhenOffAndCliMissing() async throws {
+        let env = try IsolatedTestEnv()
         let enabledFlag = ToggleFlag(false)
         let transport = MockCodexTransport { _, _ in }
 
@@ -453,6 +824,9 @@ struct CodexCloudPauseClientTests {
             transport: transport,
             executablePathProvider: { "/mock/bin/codex" },
             isEnabledProvider: { enabledFlag.value },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
             diagnostics: .disabled
         )
 
@@ -467,6 +841,9 @@ struct CodexCloudPauseClientTests {
             transport: transport,
             executablePathProvider: { nil },
             isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
             diagnostics: .disabled
         )
 
@@ -478,12 +855,59 @@ struct CodexCloudPauseClientTests {
         #expect(transport.launches.isEmpty)
     }
 
+    @Test("JSONL framer and real POSIX ProcessCodexTransport reassemble split multi-byte UTF-8 lines and terminate on EOF")
+    func chunkedUTF8FramingAndRealProcessEOF() async throws {
+        // 1. Pure byte-by-byte split across multi-byte UTF-8 (emoji + CJK + accented) and CRLF/LF.
+        var framer = JSONLineFramer()
+        let line1 = #"{"text":"café 🚀 日本語"}"#
+        let line2 = #"{"text":"second line"}"#
+        let combined = Data((line1 + "\r\n\n" + line2 + "\n").utf8)
+
+        var collected: [Data] = []
+        // Feed 1 byte at a time so every multi-byte UTF-8 sequence is split across calls.
+        for byte in combined {
+            collected.append(contentsOf: framer.append(Data([byte])))
+        }
+        #expect(collected.count == 2)
+        #expect(String(data: collected[0], encoding: .utf8) == line1)
+        #expect(String(data: collected[1], encoding: .utf8) == line2)
+
+        // 2. Real ProcessCodexTransport + DispatchSourceRead + POSIX read(2) with split UTF-8 writes
+        //    and a child that closes stdout without exiting (must be terminated cleanly, not orphaned).
+        let env = try IsolatedTestEnv()
+        try FileManager.default.createDirectory(at: env.codexCwdURL, withIntermediateDirectories: true)
+        let realTransport = ProcessCodexTransport()
+        // Emit the UTF-8 rocket emoji (\xf0\x9f\x9a\x80) split across two separate stdout writes,
+        // then close stdout and sleep so we verify EOF-triggered child termination.
+        let script = """
+        printf '{"emoji":"\\360\\237'
+        sleep 0.05
+        printf '\\232\\200"}\\n'
+        exec 1>&-
+        sleep 30
+        """
+        let session = try await realTransport.launch(
+            executablePath: "/bin/sh",
+            arguments: ["-c", script],
+            currentDirectoryURL: env.codexCwdURL,
+            environment: ["PATH": "/usr/bin:/bin"]
+        )
+
+        var received: [String] = []
+        for await lineData in session.incomingLines {
+            if let text = String(data: lineData, encoding: .utf8) {
+                received.append(text)
+            }
+        }
+        #expect(received == [#"{"emoji":"🚀"}"#])
+        await session.terminate()
+        #expect(!session.isRunning)
+    }
+
     @Test("Diagnostics log records cloud-pause-timing without leaking prompt or completion text")
     func diagnosticsArePrivacySafe() async throws {
-        let tempDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
-            .appendingPathComponent("tilde-codex-diag-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let logURL = tempDir.appendingPathComponent("diagnostics.log")
+        let env = try IsolatedTestEnv()
+        let logURL = env.rootURL.appendingPathComponent("diagnostics.log")
         let diagnostics = DiagnosticsLog(logURL: logURL, enabled: true)
 
         let transport = MockCodexTransport { session, _ in
@@ -517,6 +941,9 @@ struct CodexCloudPauseClientTests {
             transport: transport,
             executablePathProvider: { "/mock/bin/codex" },
             isEnabledProvider: { true },
+            codexHomeURL: env.codexHomeURL,
+            codexCwdURL: env.codexCwdURL,
+            authSourceURL: env.authSourceURL,
             diagnostics: diagnostics
         )
 
@@ -527,7 +954,7 @@ struct CodexCloudPauseClientTests {
         let logged = try String(contentsOf: logURL, encoding: .utf8)
         #expect(logged.contains("cloud-pause-timing"))
         #expect(logged.contains("outcome=completed"))
-        #expect(logged.contains("rotatedThread=false"))
+        #expect(logged.contains("rotatedThread=true"))
         #expect(logged.contains("firstTokenMilliseconds="))
         #expect(logged.contains("totalMilliseconds="))
         #expect(!logged.contains("SECRET_PROMPT_CANARY_777"))
@@ -539,6 +966,33 @@ struct CodexCloudPauseClientTests {
 }
 
 // MARK: - Deterministic Test Doubles
+
+private final class IsolatedTestEnv {
+    let rootURL: URL
+    let codexHomeURL: URL
+    let codexCwdURL: URL
+    let authSourceURL: URL
+
+    init(createAuthFile: Bool = true) throws {
+        self.rootURL = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("tilde-codex-test-\(UUID().uuidString)", isDirectory: true)
+        self.codexHomeURL = rootURL.appendingPathComponent("codex-home", isDirectory: true)
+        self.codexCwdURL = rootURL.appendingPathComponent("codex-cwd", isDirectory: true)
+        self.authSourceURL = rootURL.appendingPathComponent("source-auth.json", isDirectory: false)
+        try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        if createAuthFile {
+            try self.createAuthFile()
+        }
+    }
+
+    func createAuthFile() throws {
+        try Data("{}".utf8).write(to: authSourceURL)
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: rootURL)
+    }
+}
 
 private final class ControlledClock: @unchecked Sendable {
     private let lock = NSLock()
@@ -561,7 +1015,7 @@ private final class ControlledClock: @unchecked Sendable {
     }
 }
 
-private final class ThreadCounter: @unchecked Sendable {
+private final class Counter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
 
@@ -570,6 +1024,18 @@ private final class ThreadCounter: @unchecked Sendable {
             count += 1
             return count
         }
+    }
+}
+
+private final class ValueBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T
+
+    init(_ initial: T) { self.stored = initial }
+
+    var value: T {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
     }
 }
 
@@ -618,27 +1084,49 @@ private final class MockCodexTransport: CodexProcessTransport, @unchecked Sendab
     struct LaunchRecord: Sendable {
         let executablePath: String
         let arguments: [String]
+        let currentDirectoryURL: URL
+        let environment: [String: String]
     }
 
     private let lock = NSLock()
     private var _launches: [LaunchRecord] = []
     private var _sessions: [MockCodexSession] = []
+    private let onLaunchSuspend: (@Sendable (Int) async -> Void)?
     private let configure: @Sendable (MockCodexSession, Int) -> Void
 
-    init(configure: @escaping @Sendable (MockCodexSession, Int) -> Void) {
+    init(
+        onLaunchSuspend: (@Sendable (Int) async -> Void)? = nil,
+        configure: @escaping @Sendable (MockCodexSession, Int) -> Void
+    ) {
+        self.onLaunchSuspend = onLaunchSuspend
         self.configure = configure
     }
 
     var launches: [LaunchRecord] { lock.withLock { _launches } }
     var sessions: [MockCodexSession] { lock.withLock { _sessions } }
 
-    func launch(executablePath: String, arguments: [String]) async throws -> any CodexProcessSession {
+    func launch(
+        executablePath: String,
+        arguments: [String],
+        currentDirectoryURL: URL,
+        environment: [String: String]
+    ) async throws -> any CodexProcessSession {
         let (session, index): (MockCodexSession, Int) = lock.withLock {
             let idx = _launches.count + 1
-            _launches.append(LaunchRecord(executablePath: executablePath, arguments: arguments))
+            _launches.append(
+                LaunchRecord(
+                    executablePath: executablePath,
+                    arguments: arguments,
+                    currentDirectoryURL: currentDirectoryURL,
+                    environment: environment
+                )
+            )
             let s = MockCodexSession()
             _sessions.append(s)
             return (s, idx)
+        }
+        if let onLaunchSuspend {
+            await onLaunchSuspend(index)
         }
         configure(session, index)
         return session
@@ -672,11 +1160,9 @@ private final class MockCodexSession: CodexProcessSession, @unchecked Sendable {
 
     func sendLine(_ line: Data) async throws {
         let handler: (@Sendable (MockCodexSession, [String: Any]) -> Void)?
-        let parsed: [String: Any]
-        guard let object = try? JSONSerialization.jsonObject(with: line, options: []) as? [String: Any] else {
+        guard let parsed = try? JSONSerialization.jsonObject(with: line, options: []) as? [String: Any] else {
             throw CodexProcessTransportError.writeFailed
         }
-        parsed = object
 
         let canSend: Bool = lock.withLock {
             guard _running else { return false }
@@ -709,6 +1195,10 @@ private final class MockCodexSession: CodexProcessSession, @unchecked Sendable {
             _terminated = true
         }
         continuation.finish()
+    }
+
+    func sentRawMessages() -> [[String: Any]] {
+        lock.withLock { _sent }
     }
 
     func sentMethods() -> [String] {

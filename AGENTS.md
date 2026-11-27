@@ -11,10 +11,20 @@ safer, or simpler.
 - Privacy is a hard requirement. Tilde may retain writing locally when it
   provides direct user benefit. Personal writing data remains on the user's
   device, is controlled by the user, and is never transmitted for inference,
-  analytics, or training. Setup-time network requests are limited to the
-  user-selected fixed, immutable Gemma 4 E2B or Qwen 3.5 9B model asset; they
-  carry no user-derived request data.
+  analytics, or training (except under the owner-approved opt-in Cloud Pause
+  Thinker exception below when explicitly enabled by the user). Setup-time
+  network requests are limited to the user-selected fixed, immutable Gemma 4
+  E2B or Qwen 3.5 9B model asset; they carry no user-derived request data.
   Never print personal writing data in logs or scripts.
+- Opt-in Cloud Pause Thinker exception (owner-approved): strictly OFF by
+  default, with zero cloud subprocesses and zero network egress when OFF
+  (preserving 100% local operation and loopback-only release proof). When
+  explicitly enabled by the user, scrubbed context may be sent through the
+  user's local authenticated `codex` subscription on empty-cursor/500ms-pause
+  fallbacks only, inside an isolated owner-only `CODEX_HOME` and private `cwd`
+  with all MCP servers, tools, and server requests disabled, fresh ephemeral
+  threads per turn, and strictly honoring local `SecretRules` scrubbing,
+  macOS Secure Event Input, and excluded-app fail-closed gates.
 - The product is the input method. Render with IMKit marked text in the focused
   app; do not add an Accessibility/overlay insertion path. Reading screen
   text through the Accessibility API is permitted under the same Screen
