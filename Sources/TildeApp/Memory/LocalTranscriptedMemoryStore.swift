@@ -165,19 +165,10 @@ actor LocalTranscriptedMemoryStore {
     ///   RAM and `index.bin`, and stops the embedding helper).
     func setEnabled(_ enabled: Bool) async {
         if enabled {
-            if isEnabled {
-                isCacheCleared = false
-                await embeddingClient?.resume()
-                if !isEnabled {
-                    await embeddingClient?.stop()
-                }
-                return
-            }
-            let epoch = mutationEpoch
             isEnabled = true
             isCacheCleared = false
             await embeddingClient?.resume()
-            if mutationEpoch != epoch || !isEnabled {
+            if !isEnabled {
                 await embeddingClient?.stop()
             }
         } else {

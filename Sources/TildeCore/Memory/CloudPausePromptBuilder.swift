@@ -61,7 +61,7 @@ public enum CloudPausePromptBuilder {
         options: [.caseInsensitive]
     )
     private static let localUserPathRegex = try! NSRegularExpression(
-        pattern: #"(?<![A-Za-z0-9._-])(?:/System/Volumes/Data|/Volumes/[^/\s"'<>()\[\]{},;|`\u27E8\u27E9]+)?/(?:Users|home)/[^\s"'<>()\[\]{},;|`\u27E8\u27E9]*[^\s"'<>()\[\]{},;|`\u27E8\u27E9.!?:]"#,
+        pattern: #"(?<![A-Za-z0-9._-])(?:/System/Volumes/Data|/Volumes/[^\s/"'<>()\[\]{},;|`\u27E8\u27E9:\\]+(?:(?:\\ | )[^\s/"'<>()\[\]{},;|`\u27E8\u27E9:\\]+){0,6})?/(?:Users|home)/[^\s"'<>()\[\]{},;|`\u27E8\u27E9]*[^\s"'<>()\[\]{},;|`\u27E8\u27E9.!?:]"#,
         options: [.caseInsensitive]
     )
     private static let attachedPunctuation: Set<Character> = [

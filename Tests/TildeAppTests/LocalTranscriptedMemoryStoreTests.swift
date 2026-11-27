@@ -1054,4 +1054,89 @@ struct LocalTranscriptedMemoryStoreTests {
 
         await client.stop()
     }
+
+    @Test("Fast on->off->on toggle race in setEnabled(true) does not stop the newly re-enabled embedder")
+    func setEnabledFastOnOffOnToggleRaceDoesNotStopReenabledEmbedder() async throws {
+        actor GatedResumeEmbedder: LocalEmbeddingProviding {
+            let embeddingModelIdentifier = "gated-resume-v1"
+            private(set) var resumeCalls = 0
+            private(set) var stopCalls = 0
+            private var firstResumeEntered = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            private var firstResumeRelease: CheckedContinuation<Void, Never>?
+
+            func waitForFirstResumeEntry() async {
+                if firstResumeEntered { return }
+                await withCheckedContinuation { continuation in
+                    enteredWaiter = continuation
+                }
+            }
+
+            func releaseFirstResume() {
+                if let release = firstResumeRelease {
+                    firstResumeRelease = nil
+                    release.resume()
+                }
+            }
+
+            func embed(_ text: String, timeout: Duration) async -> [Float]? {
+                [1.0, 0.0]
+            }
+
+            func embedBatch(_ texts: [String], timeout: Duration) async -> [[Float]?] {
+                texts.map { _ in [1.0, 0.0] }
+            }
+
+            func stop() async {
+                stopCalls += 1
+            }
+
+            func resume() async {
+                resumeCalls += 1
+                if resumeCalls == 1 {
+                    firstResumeEntered = true
+                    if let waiter = enteredWaiter {
+                        enteredWaiter = nil
+                        waiter.resume()
+                    }
+                    await withCheckedContinuation { continuation in
+                        firstResumeRelease = continuation
+                    }
+                }
+            }
+        }
+
+        let fixture = try TempMemoryFixture()
+        defer { fixture.remove() }
+
+        let embedder = GatedResumeEmbedder()
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: embedder,
+            nowProvider: { Self.fixedNow }
+        )
+
+        // Start disabled so the first setEnabled(true) takes the off->on transition path.
+        await store.setEnabled(false)
+        #expect(await embedder.stopCalls == 1)
+
+        // 1. Start first setEnabled(true) and suspend inside embedder.resume().
+        let firstEnableTask = Task { await store.setEnabled(true) }
+        await embedder.waitForFirstResumeEntry()
+
+        // 2. While first setEnabled(true) is suspended, perform fast off -> on (bumps mutationEpoch, ends enabled).
+        await store.setEnabled(false)
+        #expect(await embedder.stopCalls == 2)
+        await store.setEnabled(true)
+        #expect(await store.isEnabled == true)
+        #expect(await embedder.resumeCalls == 2)
+
+        // 3. Let the first setEnabled(true) resume; because store.isEnabled is true, it must NOT call stop().
+        await embedder.releaseFirstResume()
+        await firstEnableTask.value
+
+        #expect(await store.isEnabled == true)
+        #expect(await embedder.stopCalls == 2)
+    }
 }

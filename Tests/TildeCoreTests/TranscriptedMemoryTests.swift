@@ -832,6 +832,80 @@ struct TranscriptedMemoryTests {
         )
     }
 
+    @Test("Scrubs macOS /Volumes paths with spaces and escaped spaces without over-capturing or false-redacting URLs")
+    func scrubsMacOSVolumesWithSpacesWithoutFalsePositives() {
+        // 1. Prompt scrubbing: space-bearing /Volumes/Macintosh HD/... becomes a single ⟨redacted:path⟩.
+        let spacePrompt = CloudPausePromptBuilder.build(
+            requestKind: .pauseEscalation,
+            textBeforeCursor: "see /Volumes/Macintosh HD/Users/jane/notes.txt",
+            register: .prose
+        )
+        #expect(spacePrompt.userPrompt.contains(#"TextBeforeCursor: "see ⟨redacted:path⟩""#))
+        #expect(!spacePrompt.combinedPrompt.contains("/Volumes/Macintosh HD"))
+        #expect(!spacePrompt.combinedPrompt.contains("/Users/jane"))
+        #expect(!spacePrompt.combinedPrompt.contains("notes.txt"))
+
+        // 2. Prompt scrubbing: shell-escaped space /Volumes/Macintosh\ HD/Users/jane becomes ⟨redacted:path⟩.
+        let escapedSpacePrompt = CloudPausePromptBuilder.build(
+            requestKind: .pauseEscalation,
+            textBeforeCursor: "open /Volumes/Macintosh\\ HD/Users/jane and check /Volumes/Macintosh HD - Data/Users/jane/doc.md",
+            register: .prose
+        )
+        #expect(escapedSpacePrompt.userPrompt.contains(#"TextBeforeCursor: "open ⟨redacted:path⟩ and check ⟨redacted:path⟩""#))
+        #expect(!escapedSpacePrompt.combinedPrompt.contains("Macintosh"))
+        #expect(!escapedSpacePrompt.combinedPrompt.contains("jane"))
+
+        // 3. Prompt scrubbing: does NOT over-capture across prose between /Volumes/foo and /Users/jane.
+        let prosePrompt = CloudPausePromptBuilder.build(
+            requestKind: .pauseEscalation,
+            textBeforeCursor: "check /Volumes/foo and then /Users/jane",
+            register: .prose
+        )
+        #expect(prosePrompt.userPrompt.contains(#"TextBeforeCursor: "check /Volumes/foo and then ⟨redacted:path⟩""#))
+        #expect(!prosePrompt.combinedPrompt.contains("/Users/jane"))
+
+        // 4. Prompt scrubbing: HTTPS URL containing /Users/jane is NOT falsely redacted.
+        let urlPrompt = CloudPausePromptBuilder.build(
+            requestKind: .pauseEscalation,
+            textBeforeCursor: "visit https://example.com/Users/jane",
+            register: .prose
+        )
+        #expect(urlPrompt.userPrompt.contains(#"TextBeforeCursor: "visit https://example.com/Users/jane""#))
+        #expect(!urlPrompt.userPrompt.contains("\u{27E8}redacted:path\u{27E9}"))
+
+        // 5. Model output rejection: space-bearing and escaped-space /Volumes paths fail closed (`nil`).
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "see /Volumes/Macintosh HD/Users/jane/notes.txt",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "/Volumes/Macintosh\\ HD/Users/jane",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "open /Volumes/Macintosh\\ HD/Users/jane/notes.txt next",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == nil
+        )
+
+        // 6. Model output acceptance: HTTPS URL containing /Users/jane is NOT falsely rejected.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "visit https://example.com/Users/jane",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "visit https://example.com/Users/jane"
+        )
+    }
+
     @Test("Handles whitespace-only typed deltas without double space and mid-word continuations without bogus spaces")
     func whitespaceDeltaAndMidWordContinuations() {
         // Whitespace-only delta (" " and "  ") must consume leading space instead of emitting double space.
