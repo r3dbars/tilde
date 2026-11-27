@@ -474,27 +474,113 @@ struct HybridCloudPauseIntegrationTests {
         #expect(!sentPrompt.contains("/Users/alice/private/deploy.env"))
         #expect(!sentPrompt.contains("UNIQUE_PERSONAL_HISTORY_SENTINEL_NEVER_CLOUD"))
         #expect(!sentPrompt.contains("VoiceExamples (style only"))
+    }
 
-        // Privacy-safe SHA-256 scope keys isolate (app, window) without leaking raw window titles.
-        let keyA = CloudPauseCoordinator.makeScopeKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
-            scene: ScreenScene.Scene(mode: .replying, conversationTurns: [], referenceSnippets: [], windowTitle: "DM - Secret Project")
+    @Test("2b. makeScopeKey requires app, fieldSessionIdentifier, and windowTitle and hashes them via SHA-256")
+    func makeScopeKeyIsolatesConversationsWithoutLeakingRawMetadata() throws {
+        let dmScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [],
+            referenceSnippets: [],
+            windowTitle: "DM - Secret Project"
         )
-        let keyB = CloudPauseCoordinator.makeScopeKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
-            scene: ScreenScene.Scene(mode: .replying, conversationTurns: [], referenceSnippets: [], windowTitle: "#general")
+        let generalScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [],
+            referenceSnippets: [],
+            windowTitle: "#general"
         )
-        let keyOtherApp = CloudPauseCoordinator.makeScopeKey(
+        let emptyTitleScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [],
+            referenceSnippets: [],
+            windowTitle: "   "
+        )
+        let nilTitleScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [],
+            referenceSnippets: [],
+            windowTitle: nil
+        )
+
+        // Missing or empty scene/windowTitle -> nil (disables warm reuse, promotes clean standby).
+        #expect(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: "session-alpha",
+            scene: nil
+        ) == nil)
+        #expect(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: "session-alpha",
+            scene: nilTitleScene
+        ) == nil)
+        #expect(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: "session-alpha",
+            scene: emptyTitleScene
+        ) == nil)
+
+        // Missing or empty fieldSessionIdentifier -> nil.
+        #expect(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: nil,
+            scene: dmScene
+        ) == nil)
+        #expect(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: "   \n ",
+            scene: dmScene
+        ) == nil)
+
+        // Missing or empty appBundleIdentifier -> nil.
+        #expect(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: nil,
+            fieldSessionIdentifier: "session-alpha",
+            scene: dmScene
+        ) == nil)
+        #expect(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "",
+            fieldSessionIdentifier: "session-alpha",
+            scene: dmScene
+        ) == nil)
+
+        // Different fieldSessionIdentifiers with same app & title -> distinct non-nil keys.
+        let keySessionA = try #require(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: "session-alpha-secret",
+            scene: dmScene
+        ))
+        let keySessionB = try #require(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: "session-beta-secret",
+            scene: dmScene
+        ))
+        let keyOtherWindow = try #require(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: "session-alpha-secret",
+            scene: generalScene
+        ))
+        let keyOtherApp = try #require(CloudPauseCoordinator.makeScopeKey(
             appBundleIdentifier: "com.apple.MobileSMS",
-            scene: ScreenScene.Scene(mode: .replying, conversationTurns: [], referenceSnippets: [], windowTitle: "DM - Secret Project")
-        )
-        let unwrappedKeyA = try #require(keyA)
-        #expect(unwrappedKeyA.count == 64)
-        #expect(!unwrappedKeyA.contains("Secret Project"))
-        #expect(!unwrappedKeyA.contains("slackmacgap"))
-        #expect(keyA != keyB)
-        #expect(keyA != keyOtherApp)
-        #expect(CloudPauseCoordinator.makeScopeKey(appBundleIdentifier: nil, scene: scene) == nil)
+            fieldSessionIdentifier: "session-alpha-secret",
+            scene: dmScene
+        ))
+        let keySessionARepeat = try #require(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: "session-alpha-secret",
+            scene: dmScene
+        ))
+
+        #expect(keySessionA.count == 64)
+        #expect(keySessionA == keySessionARepeat)
+        #expect(keySessionA != keySessionB)
+        #expect(keySessionA != keyOtherWindow)
+        #expect(keySessionA != keyOtherApp)
+
+        // Raw window title, session ID, and app bundle ID never appear in the hashed key.
+        #expect(!keySessionA.contains("Secret Project"))
+        #expect(!keySessionA.contains("session-alpha-secret"))
+        #expect(!keySessionA.contains("slackmacgap"))
     }
 
     @Test("3. 500 ms pause escalation grounds Transcripted RAG fact and serves clean continuation")

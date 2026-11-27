@@ -176,6 +176,62 @@ struct GhostInputControllerTests {
         )
         #expect(controller.synchronizeFallbackDetectingOwnerChange(with: switchedAppClient).ownerChanged)
     }
+
+    @Test("Typing before 500 ms pause floor cancels pauseEscalation while typing after 500 ms and emptyCursor preserve prefix slicing")
+    func pauseEscalationTypingCancellationEnforces500msFloor() {
+        let pauseStarted = ContinuousClock.now
+        let revealNotBefore = pauseStarted + .milliseconds(500)
+
+        // Resuming typing at 350 ms (or 499 ms) during speculative 250 ms prefetch MUST cancel pauseEscalation.
+        #expect(GhostInputController.shouldCancelInFlightCloudPauseOnTyping(
+            kind: .pauseEscalation,
+            revealNotBefore: revealNotBefore,
+            now: pauseStarted + .milliseconds(350)
+        ))
+        #expect(GhostInputController.shouldCancelInFlightCloudPauseOnTyping(
+            kind: .pauseEscalation,
+            revealNotBefore: revealNotBefore,
+            now: pauseStarted + .milliseconds(499)
+        ))
+
+        // Typing at or after the 500 ms floor (e.g. 500 ms or 550 ms while cloud is completing) preserves prefix slicing.
+        #expect(!GhostInputController.shouldCancelInFlightCloudPauseOnTyping(
+            kind: .pauseEscalation,
+            revealNotBefore: revealNotBefore,
+            now: pauseStarted + .milliseconds(500)
+        ))
+        #expect(!GhostInputController.shouldCancelInFlightCloudPauseOnTyping(
+            kind: .pauseEscalation,
+            revealNotBefore: revealNotBefore,
+            now: pauseStarted + .milliseconds(550)
+        ))
+
+        // Missing revealNotBefore on pauseEscalation fails closed (cancels).
+        #expect(GhostInputController.shouldCancelInFlightCloudPauseOnTyping(
+            kind: .pauseEscalation,
+            revealNotBefore: nil,
+            now: pauseStarted + .milliseconds(600)
+        ))
+
+        // Empty-cursor focus prefetch MUST preserve first-keystroke prefix slicing.
+        #expect(!GhostInputController.shouldCancelInFlightCloudPauseOnTyping(
+            kind: .emptyCursor,
+            revealNotBefore: nil,
+            now: pauseStarted + .milliseconds(200)
+        ))
+        #expect(!GhostInputController.shouldCancelInFlightCloudPauseOnTyping(
+            kind: .emptyCursor,
+            revealNotBefore: revealNotBefore,
+            now: pauseStarted + .milliseconds(200)
+        ))
+
+        // No active cloud pause request -> nothing to cancel.
+        #expect(!GhostInputController.shouldCancelInFlightCloudPauseOnTyping(
+            kind: nil,
+            revealNotBefore: nil,
+            now: pauseStarted
+        ))
+    }
 }
 
 private final class FakeIMKTextInputClient: NSObject, IMKTextInput {

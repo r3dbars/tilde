@@ -215,10 +215,14 @@ final class GhostInputController: IMKInputController {
     /// timer). Cancelled immediately on any keystroke.
     private var cloudPauseTimerTask: Task<Void, Never>?
     /// In-flight Tier-2 Cloud Pause socket request (`emptyCursor` or
-    /// `pauseEscalation`). Survives printable typing so `CloudPausePolicy.sliceMatchingPrefix`
-    /// can salvage a matching prefix; cancelled immediately on Escape, Backspace,
-    /// navigation, accept, blur, Secure Event Input, or when Tier-1 shows a ghost.
+    /// `pauseEscalation`). Survives printable typing for speculative prefix
+    /// slicing once any pause reveal floor has elapsed; cancelled immediately
+    /// on Escape, Backspace, navigation, accept, blur, Secure Event Input,
+    /// when Tier-1 shows a ghost, or if the writer resumes typing before a
+    /// `.pauseEscalation` completes the 500 ms pause floor.
     private var inFlightCloudPauseTask: Task<Void, Never>?
+    private var activeCloudPauseKind: GhostBrainRequestKind?
+    private var activePauseRevealNotBefore: ContinuousClock.Instant?
     private var cloudPauseRevision = 0
     /// Focus timestamp preserved while the newly focused field remains empty
     /// and untouched so a `cloudPauseEnabled: false -> true` update from the
@@ -400,9 +404,14 @@ final class GhostInputController: IMKInputController {
         if let grapheme = typedGrapheme {
             let match = matchingVisibleState(for: client)
             let willTypeThrough = match != nil && state.visibleText.first.map(String.init) == grapheme
+            let shouldCancelCloudPause = Self.shouldCancelInFlightCloudPauseOnTyping(
+                kind: activeCloudPauseKind,
+                revealNotBefore: activePauseRevealNotBefore,
+                now: ContinuousClock.now
+            )
             cancelPendingWork(
                 preservingSpeculativeChain: willTypeThrough,
-                preservingInFlightCloudPause: true
+                preservingInFlightCloudPause: !shouldCancelCloudPause
             )
             let advanced = match.map { match in
                 match.ticket.advancing(
@@ -2131,6 +2140,33 @@ final class GhostInputController: IMKInputController {
         )
     }
 
+    /// Returns `true` when a printable keystroke arrives before an in-flight
+    /// `.pauseEscalation` prefetch has satisfied the 500 ms minimum pause floor.
+    ///
+    /// - `.pauseEscalation` before `revealNotBefore` (e.g. writer resumes typing
+    ///   at 350 ms): returns `true` so brief `<500 ms` hesitations never reveal
+    ///   a cloud ghost.
+    /// - `.pauseEscalation` at or after `revealNotBefore` (e.g. writer resumes
+    ///   typing at 550 ms while the cloud call is still completing): returns
+    ///   `false` to keep the in-flight request alive for speculative prefix
+    ///   slicing.
+    /// - `.emptyCursor` (or no in-flight cloud request): returns `false` so
+    ///   focus-prefetched empty-cursor starters preserve first-keystroke prefix
+    ///   slicing.
+    static func shouldCancelInFlightCloudPauseOnTyping(
+        kind: GhostBrainRequestKind?,
+        revealNotBefore: ContinuousClock.Instant?,
+        now: ContinuousClock.Instant = ContinuousClock.now
+    ) -> Bool {
+        guard kind == .pauseEscalation else {
+            return false
+        }
+        guard let revealNotBefore else {
+            return true
+        }
+        return now < revealNotBefore
+    }
+
     private func cancelCloudPauseWork(cancelInFlight: Bool) {
         cloudPauseTimerTask?.cancel()
         cloudPauseTimerTask = nil
@@ -2138,6 +2174,8 @@ final class GhostInputController: IMKInputController {
             cloudPauseRevision += 1
             inFlightCloudPauseTask?.cancel()
             inFlightCloudPauseTask = nil
+            activeCloudPauseKind = nil
+            activePauseRevealNotBefore = nil
         }
     }
 
@@ -2310,6 +2348,8 @@ final class GhostInputController: IMKInputController {
         revision: Int
     ) {
         inFlightCloudPauseTask?.cancel()
+        activeCloudPauseKind = kind
+        activePauseRevealNotBefore = pauseRevealNotBefore
         let tail = String(requestContext.suffix(Self.contextLimit))
         let fieldSessionIdentifier = suggestionSessionIdentifier
         inFlightCloudPauseTask = Task { [weak self] in
@@ -2344,12 +2384,18 @@ final class GhostInputController: IMKInputController {
         pauseRevealNotBefore: ContinuousClock.Instant?,
         revision: Int
     ) async {
+        defer {
+            if cloudPauseRevision == revision {
+                inFlightCloudPauseTask = nil
+                activeCloudPauseKind = nil
+                activePauseRevealNotBefore = nil
+            }
+        }
         guard !Task.isCancelled, cloudPauseRevision == revision else { return }
         ServedConfiguration.adopt(result)
         guard result.outcome == .suggestion,
               let rawSuggestion = result.suggestion,
               !rawSuggestion.isEmpty else {
-            if cloudPauseRevision == revision { inFlightCloudPauseTask = nil }
             return
         }
 
@@ -2373,10 +2419,6 @@ final class GhostInputController: IMKInputController {
                 try? await Task.sleep(for: remaining, clock: ContinuousClock())
                 guard !Task.isCancelled, cloudPauseRevision == revision else { return }
             }
-        }
-
-        defer {
-            if cloudPauseRevision == revision { inFlightCloudPauseTask = nil }
         }
 
         guard Self.suggestionsActiveInDefaults(),

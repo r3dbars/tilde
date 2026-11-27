@@ -389,9 +389,10 @@ private final class ProcessCodexSession: CodexProcessSession, @unchecked Sendabl
 /// - Rejects every JSON-RPC server request (`id` + `method`) immediately with
 ///   `-32601` so approvals, elicitations, and tool callbacks can never run.
 /// - Maintains one same-scope warm thread (`activeWarmThread`, capped at
-///   `warmThreadMaxTurns` = 8 turns and `warmThreadIdleTimeoutNanoseconds` = 300 s)
-///   plus one clean, zero-user-data pre-primed standby thread
-///   (`standbyPrimedThreadId`, primed with static `"Reply only with OK."`).
+///   `warmThreadMaxTurns` = 8 total turns including any standby prime turn and
+///   `warmThreadIdleTimeoutNanoseconds` = 300 s) plus one clean, zero-user-data
+///   pre-primed standby thread (`standbyPrimedThreadId`, primed with static
+///   `"Session warmup. Output only: <ready>"`).
 ///   Any scope change, `scopeKey == nil`, turn/idle expiry, or abort immediately
 ///   unsubscribes the old thread and promotes the clean standby thread (or
 ///   starts a fresh ephemeral thread) to prevent cross-app bleed and turn
@@ -419,8 +420,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     static let defaultWarmThreadMaxTurns = 8
     static let defaultWarmThreadIdleTimeoutNanoseconds: UInt64 = 300_000_000_000
     static let defaultStandbyPrimeTimeoutNanoseconds: UInt64 = 10_000_000_000
+    static let defaultStandbyPrimeFailureCooldownNanoseconds: UInt64 = 30_000_000_000
     /// Static zero-user-data prompt used to pre-prime a clean standby thread.
-    static let standbyPrimePrompt = "Reply only with OK."
+    static let standbyPrimePrompt = "Session warmup. Output only: <ready>"
 
     static let defaultBaseInstructions =
         "You are an inline text autocomplete engine. Output ONLY the exact raw continuation text with no commentary, markdown, or tool calls. Never execute commands, read files, browse, or call tools."
@@ -600,6 +602,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private let warmThreadIdleTimeoutNanoseconds: UInt64
     private let enableStandbyPriming: Bool
     private let standbyPrimeTimeoutNanoseconds: UInt64
+    private let standbyPrimeFailureCooldownNanoseconds: UInt64
     private let nowNanoseconds: @Sendable () -> UInt64
     private let diagnostics: DiagnosticsLog
 
@@ -617,6 +620,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private var standbyPrimedThreadId: String?
     private var standbyPrimeTask: Task<Void, Never>?
     private var standbyPrimeID: UInt64 = 0
+    private var standbyPrimeCooldownUntilNanos: UInt64 = 0
     private var activeUserCompletions = 0
 
     private var nextRequestId: Int64 = 1
@@ -653,6 +657,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         warmThreadIdleTimeoutNanoseconds: UInt64 = CodexCloudPauseClient.defaultWarmThreadIdleTimeoutNanoseconds,
         enableStandbyPriming: Bool = true,
         standbyPrimeTimeoutNanoseconds: UInt64 = CodexCloudPauseClient.defaultStandbyPrimeTimeoutNanoseconds,
+        standbyPrimeFailureCooldownNanoseconds: UInt64 = CodexCloudPauseClient.defaultStandbyPrimeFailureCooldownNanoseconds,
         nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
         diagnostics: DiagnosticsLog = .shared
     ) {
@@ -670,6 +675,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         self.warmThreadIdleTimeoutNanoseconds = max(1_000_000, warmThreadIdleTimeoutNanoseconds)
         self.enableStandbyPriming = enableStandbyPriming
         self.standbyPrimeTimeoutNanoseconds = max(10_000_000, standbyPrimeTimeoutNanoseconds)
+        self.standbyPrimeFailureCooldownNanoseconds = standbyPrimeFailureCooldownNanoseconds
         self.nowNanoseconds = nowNanoseconds
         self.diagnostics = diagnostics
     }
@@ -940,7 +946,9 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 if let promotedStandby = standbyPrimedThreadId {
                     standbyPrimedThreadId = nil
                     threadId = promotedStandby
-                    priorTurnsOnThread = 0
+                    // Count the standby prime turn already run on this thread so
+                    // total thread turns never exceed `warmThreadMaxTurns` (8).
+                    priorTurnsOnThread = 1
                     rotatedThread = true
                 } else {
                     if threadsStartedOnSession >= maxThreadsPerSession {
@@ -1652,6 +1660,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
     private func scheduleStandbyPrimeIfNeeded() {
         guard enableStandbyPriming,
               isEnabledProvider(),
+              nowNanoseconds() >= standbyPrimeCooldownUntilNanos,
               standbyPrimedThreadId == nil,
               standbyPrimeTask == nil,
               activeUserCompletions == 0,
@@ -1691,6 +1700,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
               lifecycleEpoch == expectedEpoch,
               !Task.isCancelled,
               isEnabledProvider(),
+              nowNanoseconds() >= standbyPrimeCooldownUntilNanos,
               standbyPrimedThreadId == nil,
               activeUserCompletions == 0,
               activeTurn == nil,
@@ -1713,7 +1723,14 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
                 timeoutNanoseconds: standbyPrimeTimeoutNanoseconds,
                 isStandbyPrime: true
             )
+        } catch ClientError.cancelled, ClientError.superseded {
+            return
         } catch {
+            if lifecycleEpoch == expectedEpoch,
+               isEnabledProvider(),
+               activeUserCompletions == 0 {
+                standbyPrimeCooldownUntilNanos = nowNanoseconds() &+ standbyPrimeFailureCooldownNanoseconds
+            }
             return
         }
 
@@ -1740,6 +1757,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
 
         switch outcome {
         case .completed:
+            standbyPrimeCooldownUntilNanos = 0
             if standbyPrimeID == primeID,
                sessionID == expectedSessionID,
                lifecycleEpoch == expectedEpoch,
@@ -1751,7 +1769,13 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
             } else if sessionID == expectedSessionID {
                 await sendBestEffortThreadUnsubscribe(threadId: threadId)
             }
-        case .failed, .interrupted, .rpcError, .timeout, .cancelled, .superseded, .sessionClosed:
+        case .failed, .rpcError, .timeout, .sessionClosed:
+            if lifecycleEpoch == expectedEpoch,
+               isEnabledProvider(),
+               activeUserCompletions == 0 {
+                standbyPrimeCooldownUntilNanos = nowNanoseconds() &+ standbyPrimeFailureCooldownNanoseconds
+            }
+        case .interrupted, .cancelled, .superseded:
             break
         }
     }
@@ -1907,8 +1931,10 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         turn.timeoutTask?.cancel()
         markTurnAborted(turn)
 
-        if reason != .stopped, let turnId = turn.turnId, !turnId.isEmpty {
+        if let turnId = turn.turnId, !turnId.isEmpty {
             await sendBestEffortTurnInterrupt(threadId: turn.threadId, turnId: turnId)
+            await sendBestEffortThreadUnsubscribe(threadId: turn.threadId)
+        } else if reason == .stopped {
             await sendBestEffortThreadUnsubscribe(threadId: turn.threadId)
         }
 
@@ -2314,6 +2340,7 @@ actor CodexCloudPauseClient: CloudPauseCompletionServing {
         if clearBackoff {
             consecutiveCrashFailures = 0
             backoffUntilNanos = 0
+            standbyPrimeCooldownUntilNanos = 0
         }
 
         let rpcs = pendingRPCs

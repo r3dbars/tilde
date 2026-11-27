@@ -27,7 +27,8 @@ safer, or simpler.
   egress proof). When explicitly enabled by the user
   (`CloudPauseThinkerEnabled == true`), only these three locally scrubbed
   context sources may be sent through the user's local authenticated `codex`
-  subscription on empty-cursor/500ms-pause fallbacks:
+  subscription on empty-cursor / 500ms-pause fallbacks (with owner-approved
+  250ms speculative pause prefetch behind a strict 500ms pause/reveal gate):
   1. locally scrubbed text before cursor in the focused field,
   2. locally scrubbed active screen scene/conversation context (only when
      Screen Memory is ON and neither sensitive nor excluded), and
@@ -60,7 +61,9 @@ safer, or simpler.
   Memory is ON and neither sensitive nor excluded — never raw screen captures
   and never Personal History) may be included alongside locally scrubbed text
   before cursor and top-K locally scrubbed on-device Transcripted memory
-  snippets on empty-cursor/500ms-pause fallbacks; while Cloud Pause Thinker is
+  snippets on empty-cursor / 500ms-pause fallbacks (with owner-approved 250ms
+  speculative pause prefetch behind a strict 500ms pause/reveal gate); while
+  Cloud Pause Thinker is
   OFF (the default, and the mode exercised by the loopback-only release egress
   proof), zero cloud subprocesses launch and zero user-derived network egress
   occurs. The release egress proof runs a packaged capture/redaction stimulus

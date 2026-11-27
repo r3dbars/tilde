@@ -28,19 +28,22 @@ struct CloudPauseRequest: Equatable, Sendable {
     let register: ContinuationRegister
     let scrubbedScene: ScreenScene.Scene?
     let appBundleIdentifier: String?
+    public let fieldSessionIdentifier: String?
 
     init(
         kind: GhostBrainRequestKind,
         scrubbedContext: String,
         register: ContinuationRegister,
         scrubbedScene: ScreenScene.Scene? = nil,
-        appBundleIdentifier: String? = nil
+        appBundleIdentifier: String? = nil,
+        fieldSessionIdentifier: String? = nil
     ) {
         self.kind = kind
         self.scrubbedContext = scrubbedContext
         self.register = register
         self.scrubbedScene = scrubbedScene
         self.appBundleIdentifier = appBundleIdentifier
+        self.fieldSessionIdentifier = fieldSessionIdentifier
     }
 }
 
@@ -954,7 +957,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
             scrubbedContext: scrubbedContext,
             register: register,
             scrubbedScene: scrubbedScene,
-            appBundleIdentifier: appBundle
+            appBundleIdentifier: appBundle,
+            fieldSessionIdentifier: completionRequest.fieldSessionIdentifier
         )
 
         let providerStartedAt = ProcessInfo.processInfo.systemUptime

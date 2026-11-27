@@ -10,7 +10,9 @@ egress check loopback-only. The owner-approved opt-in Cloud Pause Thinker
 cloud subprocesses and zero user-derived network egress while OFF (matching the
 Screen Memory covenant and loopback-only release egress proof). When explicitly
 enabled by the user, only three locally scrubbed context sources may be sent on
-empty-cursor/500ms-pause fallbacks: (1) locally scrubbed text before cursor in
+empty-cursor / 500ms-pause fallbacks (with owner-approved 250ms speculative
+pause prefetch behind a strict 500ms pause/reveal gate): (1) locally scrubbed
+text before cursor in
 the focused field, (2) locally scrubbed active screen scene/conversation
 context (only when Screen Memory is ON and neither sensitive nor excluded), and
 (3) top-K locally scrubbed relevant on-device Transcripted memory snippets.

@@ -163,6 +163,7 @@ actor CloudPauseCoordinator {
 
         let scopeKey = Self.makeScopeKey(
             appBundleIdentifier: request.appBundleIdentifier,
+            fieldSessionIdentifier: request.fieldSessionIdentifier,
             scene: request.scrubbedScene
         )
         let result = await codexClient.complete(
@@ -226,20 +227,28 @@ actor CloudPauseCoordinator {
         return String(joined.suffix(maxRetrievalQueryCharacters))
     }
 
-    /// Privacy-safe SHA-256 scope key built from `appBundleIdentifier` and
-    /// scrubbed `scene.windowTitle` so warm Codex threads stay strictly isolated
-    /// per `(app, window)` while raw window titles never leave as identifiers
-    /// or diagnostics.
+    /// Privacy-safe SHA-256 scope key built from `appBundleIdentifier`,
+    /// `fieldSessionIdentifier`, and scrubbed `scene.windowTitle` so warm Codex
+    /// threads stay strictly isolated per `(app, field session, window)` while
+    /// raw window titles and session IDs never appear in keys or diagnostics.
+    ///
+    /// Returns `nil` whenever any of the three components is missing or empty,
+    /// disabling warm reuse for that turn so the client promotes a clean
+    /// zero-data standby thread with zero risk of cross-conversation bleed.
     static func makeScopeKey(
         appBundleIdentifier: String?,
+        fieldSessionIdentifier: String?,
         scene: ScreenScene.Scene?
     ) -> String? {
         guard let app = appBundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !app.isEmpty else {
+              !app.isEmpty,
+              let session = fieldSessionIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !session.isEmpty,
+              let title = scene?.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty else {
             return nil
         }
-        let title = scene?.windowTitle ?? ""
-        let raw = "\(app)|\(title)"
+        let raw = "\(app)|\(session)|\(title)"
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

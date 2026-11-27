@@ -25,15 +25,22 @@ public enum CloudPausePolicy {
     /// Backward-compatible alias for the 500 ms pause-escalation reveal floor.
     public static let pauseEscalationDelayNanoseconds: UInt64 = pauseEscalationMinimumRevealAgeNanoseconds
 
-    /// Evaluates scene-level suppression for Tier-2 `.emptyCursor` starters.
+    /// Evaluates `SceneSuggestionPolicy` suppression checks for Tier-2
+    /// `.emptyCursor` starters.
     ///
     /// Unlike Tier-1's inline gate (which suppresses declarative incoming
-    /// messages until the writer types a reply cue), `.emptyCursor` intentionally
-    /// allows unanswered declarative `.other` turns (e.g. "Just pushed the build",
-    /// "Running 5 mins late") while still strictly rejecting prompt injections,
-    /// resolved conversations (including standalone closures when an earlier
-    /// self turn scrolled out of view), ambiguous choices/references, multiple
-    /// questions, and missing incoming turns.
+    /// messages via `.nonActionableScene` until the writer types a reply cue),
+    /// `.emptyCursor` intentionally allows unanswered declarative `.other` turns
+    /// (e.g. "Just pushed the build", "Running 5 mins late") while still
+    /// strictly rejecting prompt injections, resolved conversations (including
+    /// standalone short closures when an earlier self turn scrolled out of
+    /// view), ambiguous choices/references, multiple questions, and missing
+    /// incoming turns.
+    ///
+    /// Already-replied `[other, self]` threads, non-`.replying` scenes, `nil`
+    /// scenes, and sensitive scenes are gated separately by
+    /// `isActionableEmptyCursorScene(_:)`, which callers must enforce alongside
+    /// this check.
     public static func emptyCursorSuppressionReason(
         scene: ScreenScene.Scene?,
         options: SceneSuggestionPolicy.Options = .production

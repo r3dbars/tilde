@@ -504,6 +504,7 @@ struct HybridPauseEscalationTests {
             GhostBrainRequest(
                 context: "My SSN is 123-45-6789 and we are ",
                 app: "com.apple.MobileSMS",
+                fieldSessionIdentifier: validSessionID,
                 opportunityID: "op-pause-1",
                 requestKind: .pauseEscalation
             )
@@ -511,6 +512,7 @@ struct HybridPauseEscalationTests {
 
         #expect(recorder.requests.count == 1)
         #expect(!recorder.requests[0].scrubbedContext.contains("123-45-6789"))
+        #expect(recorder.requests[0].fieldSessionIdentifier == validSessionID)
         #expect(response.outcome == .suggestion)
         #expect(response.suggestion == "on track for Thursday")
         #expect(response.source == TextFreeCandidateSource.cloudPause.rawValue)
