@@ -32,31 +32,50 @@ extension ScreenScene {
     /// safely fall back to the unsplit single-column path rather than
     /// risking a false split.
     private static let gutterMinPosition = 0.12
-    private static let gutterMaxPosition = 0.5
+    private static let gutterMaxPosition = 0.45
     /// The narrowest empty vertical strip that counts as a gutter.
     private static let gutterMinWidth = 0.01
     /// The list column needs at least this many blocks spread over at least
     /// this fraction of the window height: a list fills its column.
     private static let listMinBlocks = 3
     private static let listMinVerticalExtent = 0.4
+    /// Maximum median line length (characters) for a sidebar list column.
+    private static let listMaxMedianLineLength = 80
+    /// Tolerance around the median vertical step when checking whether a list
+    /// column repeats on a regular row pitch.
+    private static let listPitchToleranceRatio = 0.30
+    /// Dense-sidebar threshold for allowing a split when the open transcript
+    /// pane currently shows only 1–2 body bubbles (e.g. a brand-new Messages
+    /// thread) and every pane body block shares a row with the list.
+    private static let sparsePaneDenseListMinBodyBlocks = 8
     /// Ignore rows in the top and bottom 10% of the window when counting
     /// side-by-side shared rows so a single-column chat's header (name left
     /// / action button right) and compose bar (placeholder left / "Send"
     /// right) never masquerade as two columns.
     private static let sharedRowMinY = 0.10
     private static let sharedRowMaxY = 0.90
-    /// How many pane blocks in the window body (y 0.10...0.90) must share a
-    /// row with some body-band list block: at least `sharedRowsMin` AND at
-    /// least 50% of body-band pane blocks. Measuring on the pane side keeps
-    /// full-height sidebars (40-52+ blocks) with a sparse 3-10 bubble
-    /// transcript splitting reliably, while single-column chats still fail
-    /// because their alternating bubbles do not share rows.
+    /// How many pane bubble blocks whose vertical center lies within the list
+    /// column's vertical extent must share a row with some body-band list
+    /// block: at least `sharedRowsMin` AND at least `sharedRowsMinPercent`%
+    /// of those overlapping pane blocks (or all 1–2 body pane blocks when the
+    /// sidebar is dense with a regular row pitch). Measuring only over the
+    /// vertical overlap band lets short channel sidebars (Slack, Discord)
+    /// split reliably without letting chance overlap in dense panes flip the
+    /// decision across scroll shifts.
     private static let sharedRowsMin = 3
-    private static let sharedRowsMinPercent = 50
+    private static let sharedRowsMinPercent = 33
     /// The pane must hold real message-shaped content, measured against the
     /// pane's own width (min) and window width (max), or there is nothing
     /// worth keeping on that side.
     private static let paneMinBubbles = 2
+    /// Minimum horizontal origin spread (as a fraction of pane width) that
+    /// counts as bubble-like alignment variety (e.g. left incoming bubbles vs
+    /// right outgoing bubbles or centered timestamps).
+    private static let paneAlignmentVarietyMinSpan = 0.18
+    /// Minimum width spread (as a fraction of pane width) for single-margin
+    /// chat panes (Slack, Discord) to distinguish message clusters from
+    /// uniform prose or compact single-column chats.
+    private static let paneClusterWidthVarietyMinSpan = 0.15
 
     struct TranscriptPaneSplit {
         let kept: [OCRBlock]
@@ -69,6 +88,10 @@ extension ScreenScene {
         let right: Double
         let top: Double
         let bottom: Double
+
+        var height: Double { bottom - top }
+        var width: Double { right - left }
+        var centerY: Double { (top + bottom) / 2 }
     }
 
     /// Drops the list column of a split-view window and attaches the pane's
@@ -77,26 +100,29 @@ extension ScreenScene {
     /// transcript pane while `bubbleMaxWidth` stays measured against the
     /// whole window. Blocks without a window frame, and windows with no
     /// detectable split, pass through unchanged. Input order is preserved.
+    ///
+    /// Note: the compose-field left-column guard requires typed text
+    /// (`normalizedField`) matching a lower-half compose block to know the
+    /// user is typing on the left; when the field is empty (e.g. an IDE with
+    /// a left-docked chat panel beside a code editor), the chat-pane and
+    /// list-column shape checks suppress false splits onto code/prose panes.
     static func transcriptPaneBlocks(
         of blocks: [OCRBlock],
-        normalizedField: String = "",
-        targetRegion: NormalizedRect? = nil
+        normalizedField: String = ""
     ) -> [OCRBlock] {
         transcriptPaneSplit(
             of: blocks,
-            normalizedField: normalizedField,
-            targetRegion: targetRegion
+            normalizedField: normalizedField
         ).kept
     }
 
     /// Same split-view isolation as `transcriptPaneBlocks(of:)`, returning
     /// both the kept pane blocks and any dropped list-column blocks so
-    /// callers can run fail-closed sensitivity checks strictly when blocks
-    /// were actually dropped.
+    /// callers can run base-equivalent fail-closed sensitivity checks strictly
+    /// when blocks were actually dropped.
     static func transcriptPaneSplit(
         of blocks: [OCRBlock],
-        normalizedField: String = "",
-        targetRegion: NormalizedRect? = nil
+        normalizedField: String = ""
     ) -> TranscriptPaneSplit {
         var frames: [NormalizedRect] = []
         for block in blocks {
@@ -112,8 +138,7 @@ extension ScreenScene {
             guard let gutter = listGutter(
                 in: windowBlocks,
                 frame: frame,
-                normalizedField: normalizedField,
-                targetRegion: targetRegion
+                normalizedField: normalizedField
             ) else { continue }
             let pane = NormalizedRect(
                 x: frame.x + gutter * frame.width,
@@ -154,15 +179,19 @@ extension ScreenScene {
     }
 
     /// The window-relative x of the list/pane gutter, or `nil` when the
-    /// window reads as a single column. The leftmost qualifying gap wins:
+    /// window reads as a single column or the right pane looks like code or
+    /// uniform prose rather than chat. The leftmost qualifying gap wins:
     /// inside a transcript pane, the space between short incoming bubbles
     /// and outgoing ones can look like a second gutter, and choosing it
     /// would throw the incoming side away.
+    ///
+    /// The left-column compose guard relies on typed text (`normalizedField`)
+    /// matching a visible compose block; empty-field left-docked IDE layouts
+    /// are guarded by `paneLooksLikeChat` and `listLooksLikeSidebar`.
     private static func listGutter(
         in blocks: [OCRBlock],
         frame: NormalizedRect,
-        normalizedField: String,
-        targetRegion: NormalizedRect?
+        normalizedField: String
     ) -> Double? {
         let relative = blocks.compactMap { block -> WindowRelativeBlock? in
             guard block.text.contains(where: { !$0.isWhitespace }) else { return nil }
@@ -179,7 +208,7 @@ extension ScreenScene {
                 bottom: top + block.boundingBox.height / frame.height
             )
         }
-        guard relative.count >= listMinBlocks + paneMinBubbles else { return nil }
+        guard relative.count >= listMinBlocks + 1 else { return nil }
 
         var gaps: [(lo: Double, hi: Double)] = []
         var coveredUpTo: Double?
@@ -196,12 +225,6 @@ extension ScreenScene {
         // full-window text normalization scan on unsplit windows.
         var computedComposeAnchor = false
         var composeAnchorLeft: Double?
-        let targetRegionCenter: Double? = targetRegion.flatMap { region in
-            let center = (region.centerX - frame.x) / frame.width
-            let centerY = (region.y + region.height / 2 - frame.y) / frame.height
-            guard center >= 0, center <= 1, centerY >= 0, centerY <= 1 else { return nil }
-            return center
-        }
 
         for gap in gaps {
             let gutter = (gap.lo + gap.hi) / 2
@@ -214,46 +237,263 @@ extension ScreenScene {
                 }
             }
             if let composeAnchorLeft, composeAnchorLeft < gutter { continue }
-            if let targetRegionCenter, targetRegionCenter < gutter { continue }
             let list = relative.filter { $0.right <= gap.lo }
             let pane = relative.filter { $0.left >= gap.hi }
             guard list.count >= listMinBlocks else { continue }
             guard let listTop = list.map(\.top).min(),
                   let listBottom = list.map(\.bottom).max(),
                   listBottom - listTop >= listMinVerticalExtent else { continue }
+            guard listLooksLikeSidebar(list) else { continue }
+
             let paneWidth = 1 - gutter
             let paneBubbles = pane.filter {
-                let windowWidth = $0.right - $0.left
+                let windowWidth = $0.width
                 let paneRelativeWidth = windowWidth / paneWidth
                 return paneRelativeWidth >= bubbleMinWidth && windowWidth <= bubbleMaxWidth
             }
-            guard paneBubbles.count >= paneMinBubbles else { continue }
+            guard !paneBubbles.isEmpty else { continue }
             let bodyList = list.filter(inSharedRowBodyBand)
             guard !bodyList.isEmpty else { continue }
             let bodyPane = pane.filter(inSharedRowBodyBand)
-            let requiredSharedRows = max(
-                sharedRowsMin,
-                (bodyPane.count * sharedRowsMinPercent + 99) / 100
-            )
-            guard bodyPane.count >= requiredSharedRows else { continue }
-            if hasSharedRows(
-                bodyPane: bodyPane,
-                bodyList: bodyList,
-                required: requiredSharedRows
-            ) {
+            let bodyPaneBubbles = paneBubbles.filter(inSharedRowBodyBand)
+            guard !bodyPaneBubbles.isEmpty else { continue }
+            guard paneLooksLikeChat(bodyPaneBubbles, paneWidth: paneWidth) else { continue }
+
+            let overlappingPane = bodyPaneBubbles.filter {
+                $0.centerY >= listTop && $0.centerY <= listBottom
+            }
+            let standardSplit: Bool
+            if paneBubbles.count >= paneMinBubbles, !overlappingPane.isEmpty {
+                let requiredSharedRows = max(
+                    sharedRowsMin,
+                    (overlappingPane.count * sharedRowsMinPercent + 99) / 100
+                )
+                standardSplit = overlappingPane.count >= requiredSharedRows
+                    && sharedRowCount(pane: overlappingPane, list: bodyList, stopAt: requiredSharedRows) >= requiredSharedRows
+            } else {
+                standardSplit = false
+            }
+            if standardSplit {
+                return gutter
+            }
+
+            // Sparse 1–2 bubble transcript (e.g. a brand-new Messages thread)
+            // beside a dense, regular-pitch sidebar: allow the split when
+            // every body-band pane block shares a row with the list.
+            if (1...2).contains(bodyPaneBubbles.count),
+               !bodyPane.isEmpty,
+               bodyPane.count <= 2,
+               bodyList.count >= sparsePaneDenseListMinBodyBlocks,
+               hasRegularRowPitch(in: bodyList),
+               sharedRowCount(pane: bodyPane, list: bodyList, stopAt: bodyPane.count) == bodyPane.count {
                 return gutter
             }
         }
         return nil
     }
 
-    private static func hasSharedRows(
-        bodyPane: [WindowRelativeBlock],
-        bodyList: [WindowRelativeBlock],
-        required: Int
+    /// Whether the left column has list-like shape: short lines and a
+    /// repeated vertical row pitch.
+    private static func listLooksLikeSidebar(_ list: [WindowRelativeBlock]) -> Bool {
+        let lengths = list.map { trimmedSubstring($0.block.text).count }.sorted()
+        guard !lengths.isEmpty else { return false }
+        let medianLength = lengths[lengths.count / 2]
+        guard medianLength <= listMaxMedianLineLength else { return false }
+        return hasRegularRowPitch(in: list)
+    }
+
+    /// Whether a list column repeats on a regular vertical row pitch — either
+    /// line-by-line (channel lists, history lists, tightly packed previews) or
+    /// item-by-item (multi-line rows separated by a row gap). Also checks the
+    /// dominant left-margin sub-column so a narrow icon/label rail beside the
+    /// list (e.g. Teams) does not disturb pitch measurement.
+    private static func hasRegularRowPitch(in listBlocks: [WindowRelativeBlock]) -> Bool {
+        if hasRegularRowPitchInColumn(listBlocks) {
+            return true
+        }
+        if let primary = dominantLeftColumn(in: listBlocks),
+           primary.count >= listMinBlocks,
+           primary.count < listBlocks.count {
+            return hasRegularRowPitchInColumn(primary)
+        }
+        return false
+    }
+
+    private static func dominantLeftColumn(in blocks: [WindowRelativeBlock]) -> [WindowRelativeBlock]? {
+        var bucketCounts: [Int: Int] = [:]
+        for block in blocks {
+            let bucket = Int((block.left / 0.03).rounded())
+            bucketCounts[bucket, default: 0] += 1
+        }
+        guard let bestBucket = bucketCounts.max(by: { lhs, rhs in
+            lhs.value < rhs.value || (lhs.value == rhs.value && lhs.key > rhs.key)
+        })?.key else { return nil }
+        let centerLeft = Double(bestBucket) * 0.03
+        return blocks.filter { abs($0.left - centerLeft) <= 0.03 }
+    }
+
+    private static func hasRegularRowPitchInColumn(_ blocks: [WindowRelativeBlock]) -> Bool {
+        let sorted = blocks.sorted { $0.top < $1.top }
+        guard sorted.count >= 3 else { return false }
+        var rowBands: [(top: Double, bottom: Double, height: Double)] = []
+        rowBands.reserveCapacity(sorted.count)
+        for item in sorted {
+            if let last = rowBands.last,
+               item.top - last.top < max(last.height, item.height) * 0.5 {
+                rowBands[rowBands.count - 1] = (
+                    top: last.top,
+                    bottom: max(last.bottom, item.bottom),
+                    height: max(last.height, item.height)
+                )
+            } else {
+                rowBands.append((top: item.top, bottom: item.bottom, height: item.height))
+            }
+        }
+        if deltasHaveRegularPitch(rowBands.map(\.top)) {
+            return true
+        }
+        guard let firstBand = rowBands.first else { return false }
+        var itemTops: [Double] = [firstBand.top]
+        var prev = firstBand
+        for band in rowBands.dropFirst() {
+            let gap = band.top - prev.bottom
+            let refHeight = max(prev.height, band.height)
+            if refHeight > 0, gap > refHeight * wrappedLineMaxGapRatio {
+                itemTops.append(band.top)
+            }
+            prev = band
+        }
+        return deltasHaveRegularPitch(itemTops)
+    }
+
+    private static func deltasHaveRegularPitch(_ tops: [Double]) -> Bool {
+        guard tops.count >= 3 else { return false }
+        var deltas: [Double] = []
+        deltas.reserveCapacity(tops.count - 1)
+        for index in 1..<tops.count {
+            let delta = tops[index] - tops[index - 1]
+            if delta > 0 { deltas.append(delta) }
+        }
+        guard deltas.count >= 2 else { return false }
+        let sorted = deltas.sorted()
+        let mid = sorted.count / 2
+        let median = sorted.count.isMultiple(of: 2)
+            ? (sorted[mid - 1] + sorted[mid]) / 2
+            : sorted[mid]
+        guard median > 0 else { return false }
+        let tolerance = median * listPitchToleranceRatio
+        let regularCount = deltas.filter { abs($0 - median) <= tolerance }.count
+        return regularCount * 5 >= deltas.count * 3
+    }
+
+    /// Rejects kept panes that look like source code or uniform prose/compact
+    /// single-column lines rather than a chat transcript. A chat pane either
+    /// shows bubble-like horizontal alignment variety (left/right bubbles or
+    /// centered timestamps) or, for single-margin clients (Slack, Discord),
+    /// groups lines into message clusters (both tight intra-message line gaps
+    /// and wider inter-message gaps, with varied line widths). Sparse 1–2
+    /// bubble panes only need to not look like code.
+    private static func paneLooksLikeChat(
+        _ bodyPaneBubbles: [WindowRelativeBlock],
+        paneWidth: Double
     ) -> Bool {
-        let sortedPane = bodyPane.sorted { $0.top < $1.top }
-        let sortedList = bodyList.sorted { $0.top < $1.top }
+        guard !bodyPaneBubbles.isEmpty, paneWidth > 0 else { return false }
+        let codeLines = bodyPaneBubbles.reduce(0) { count, item in
+            count + (looksLikeCodeLine(item.block.text) ? 1 : 0)
+        }
+        if codeLines * 2 >= bodyPaneBubbles.count {
+            return false
+        }
+        guard bodyPaneBubbles.count >= 3 else { return true }
+
+        // Branch 1: bubble-like alignment variety (at least two meaningfully
+        // distinct horizontal origins relative to the pane).
+        var minLeft = Double.infinity
+        var maxLeft = -Double.infinity
+        var minWidth = Double.infinity
+        var maxWidth = -Double.infinity
+        for item in bodyPaneBubbles {
+            if item.left < minLeft { minLeft = item.left }
+            if item.left > maxLeft { maxLeft = item.left }
+            if item.width < minWidth { minWidth = item.width }
+            if item.width > maxWidth { maxWidth = item.width }
+        }
+        if (maxLeft - minLeft) / paneWidth >= paneAlignmentVarietyMinSpan {
+            return true
+        }
+
+        // Branch 2: single-margin chat message clusters (Slack, Discord) —
+        // distinct line widths plus both tight intra-message gaps and wider
+        // inter-message separation.
+        guard (maxWidth - minWidth) / paneWidth >= paneClusterWidthVarietyMinSpan else {
+            return false
+        }
+        let sorted = bodyPaneBubbles.sorted { $0.top < $1.top }
+        var hasTightGap = false
+        var hasWideGap = false
+        for index in 1..<sorted.count {
+            let prev = sorted[index - 1]
+            let curr = sorted[index]
+            let refHeight = max(prev.height, curr.height)
+            guard refHeight > 0 else { continue }
+            let gap = curr.top - prev.bottom
+            if gap <= refHeight * wrappedLineMaxGapRatio {
+                hasTightGap = true
+            } else {
+                hasWideGap = true
+            }
+            if hasTightGap && hasWideGap {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static let codeLeadingKeywords: Set<Substring> = [
+        "func", "struct", "class", "enum", "import", "return", "const", "def", "public", "private", "internal", "fileprivate",
+    ]
+
+    private static func looksLikeCodeLine(_ text: String) -> Bool {
+        let trimmed = trimmedSubstring(text)
+        guard !trimmed.isEmpty else { return false }
+        if let last = trimmed.last, last == ";" || last == "{" || last == "}" {
+            return true
+        }
+        let firstWordEnd = trimmed.firstIndex(where: \.isWhitespace) ?? trimmed.endIndex
+        if firstWordEnd < trimmed.endIndex,
+           codeLeadingKeywords.contains(trimmed[..<firstWordEnd]) {
+            return true
+        }
+        // Single-pass UTF-8 check for common code operator/comment digraphs:
+        // ->, =>, ::, !=, ==, &&, ||, //, /*
+        var prev: UInt8 = 0
+        for byte in trimmed.utf8 {
+            switch (prev, byte) {
+            case (UInt8(ascii: "-"), UInt8(ascii: ">")),
+                 (UInt8(ascii: "="), UInt8(ascii: ">")),
+                 (UInt8(ascii: ":"), UInt8(ascii: ":")),
+                 (UInt8(ascii: "!"), UInt8(ascii: "=")),
+                 (UInt8(ascii: "="), UInt8(ascii: "=")),
+                 (UInt8(ascii: "&"), UInt8(ascii: "&")),
+                 (UInt8(ascii: "|"), UInt8(ascii: "|")),
+                 (UInt8(ascii: "/"), UInt8(ascii: "/")),
+                 (UInt8(ascii: "/"), UInt8(ascii: "*")):
+                return true
+            default:
+                prev = byte
+            }
+        }
+        return false
+    }
+
+    private static func sharedRowCount(
+        pane: [WindowRelativeBlock],
+        list: [WindowRelativeBlock],
+        stopAt: Int
+    ) -> Int {
+        guard !pane.isEmpty, !list.isEmpty, stopAt > 0 else { return 0 }
+        let sortedPane = pane.sorted { $0.top < $1.top }
+        let sortedList = list.sorted { $0.top < $1.top }
         var runningMaxBottom: [Double] = []
         runningMaxBottom.reserveCapacity(sortedList.count)
         var maxBottom = -Double.infinity
@@ -272,13 +512,13 @@ extension ScreenScene {
             while listIndex < sortedList.count && sortedList[listIndex].top < paneItem.bottom {
                 if sharesRow(paneItem, sortedList[listIndex]) {
                     sharedRows += 1
-                    if sharedRows >= required { return true }
+                    if sharedRows >= stopAt { return sharedRows }
                     break
                 }
                 listIndex += 1
             }
         }
-        return false
+        return sharedRows
     }
 
     private static func inSharedRowBodyBand(_ block: WindowRelativeBlock) -> Bool {
@@ -495,7 +735,9 @@ extension ScreenScene {
         // line.
         let firstWordEnd = trimmed.firstIndex(where: { $0.isWhitespace || $0 == "," }) ?? trimmed.endIndex
         let firstWord = trimmed[..<firstWordEnd]
-        if firstWord.allSatisfy(\.isLetter) && !chromeLeadingLetterWords.contains(firstWord.lowercased()) {
+        if !firstWord.isEmpty,
+           firstWord.allSatisfy(\.isLetter),
+           !chromeLeadingLetterWords.contains(firstWord.lowercased()) {
             return .message
         }
 

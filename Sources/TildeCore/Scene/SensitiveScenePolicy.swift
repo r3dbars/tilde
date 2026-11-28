@@ -135,17 +135,12 @@ public enum SensitiveScenePolicy {
         return nil
     }
 
-    static func matchedCategory(in text: String) -> Category? {
-        firstMatch(in: text)?.category
-    }
-
-    static func firstMatch(in text: String) -> (category: Category, range: Range<String.Index>)? {
+    private static func matchedCategory(in text: String) -> Category? {
         let range = NSRange(text.startIndex..., in: text)
         for category in Category.allCases {
             guard let pattern = compiledCategoryPatterns[category],
-                  let match = pattern.firstMatch(in: text, range: range),
-                  let swiftRange = Range(match.range, in: text) else { continue }
-            return (category, swiftRange)
+                  pattern.firstMatch(in: text, range: range) != nil else { continue }
+            return category
         }
         return nil
     }
@@ -159,11 +154,10 @@ public enum SensitiveScenePolicy {
     /// One combined alternation pattern per category, compiled once at type
     /// load.
     ///
-    /// `isSensitive` runs against conversation turns, reference snippets, and
-    /// dropped split-view columns; compiling once and combining each
-    /// category's phrases into a single alternation avoids both per-call
-    /// compilation and per-phrase ICU fanout while preserving exact
-    /// case-insensitive boundary semantics.
+    /// `isSensitive` runs against conversation turns and reference snippets;
+    /// compiling once and combining each category's phrases into a single
+    /// alternation avoids both per-call compilation and per-phrase ICU fanout
+    /// while preserving exact case-insensitive boundary semantics.
     ///
     /// A cheap substring pre-filter was tried here first and deliberately
     /// reverted: Swift's `range(of:options:.caseInsensitive)` folds case by a

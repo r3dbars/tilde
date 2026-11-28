@@ -229,6 +229,7 @@ struct ScreenSceneSplitViewTests {
             at("Read Yesterday", x: 0.05, width: 0.15),
             at("Seen 10:02 PM", x: 0.80, width: 0.15),
             at("Today 9:41 AM", x: 0.42, width: 0.16),
+            at(", Today 9:41 AM", x: 0.42, width: 0.16),
             at("Yesterday", x: 0.45, width: 0.10),
             at("Tue, Nov 24 at 3:10 PM", x: 0.40, width: 0.20),
             at("Liked “see you at 6”", x: 0.05),
@@ -681,22 +682,8 @@ struct ScreenSceneSplitViewTests {
         #expect(SensitiveScenePolicy.matchedCategory(scene: scene) == .bereavement)
     }
 
-    @Test("preservedSensitiveText caps long text to a bounded slice around the match")
-    func preservedSensitiveTextCapsLongTextAroundMatch() {
-        let padding = String(repeating: "ordinary context words ", count: 120)
-        let longText = padding + "the funeral is on friday" + " " + padding
-        #expect(longText.count > ScreenScene.maxTurnsCharacterBudget)
-
-        let preserved = ScreenScene.preservedSensitiveText(
-            from: longText,
-            cap: ScreenScene.maxTurnsCharacterBudget
-        )
-        #expect(preserved.count <= ScreenScene.maxTurnsCharacterBudget)
-        #expect(SensitiveScenePolicy.matchedCategory(in: preserved) == .bereavement)
-    }
-
-    @Test("Left-docked chat panel does not split when compose field or target region lies left of gutter")
-    func leftDockedChatPanelDoesNotSplitWhenTypingInLeftColumn() {
+    @Test("Left-docked chat panel does not split in typed or empty-field IDE layouts")
+    func leftDockedChatPanelDoesNotSplitInIDE() {
         let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
         let ideApp = "com.example.codeeditor"
         func at(_ text: String, x: Double, y: Double, width: Double) -> ScreenScene.OCRBlock {
@@ -704,8 +691,7 @@ struct ScreenSceneSplitViewTests {
         }
 
         // Dense left-docked chat column (0.02...0.28) beside a wider editor
-        // column (0.33...0.83) so shared-row geometry alone would qualify as
-        // a split if the active compose location were ignored.
+        // column (0.33...0.83).
         var leftChat: [ScreenScene.OCRBlock] = []
         let chatLines = [
             "Assistant",
@@ -730,57 +716,388 @@ struct ScreenSceneSplitViewTests {
         }
         let allBlocks = leftChat + editorLines
 
-        // Without compose-field or target signal, geometry splits; with the
-        // user typing in the left column, the split is suppressed so the left
-        // chat column is never dropped.
+        // Typed compose text in the left column suppresses splitting.
         let withComposeInLeft = ScreenScene.transcriptPaneBlocks(
             of: allBlocks,
             normalizedField: "please make sure it handles escapes"
         )
         #expect(withComposeInLeft.count == allBlocks.count)
 
-        let scene = ScreenScene.classify(
+        let typedScene = ScreenScene.classify(
             blocks: allBlocks,
             frontmostBundleID: ideApp,
             targetWindowIdentifier: 42,
             fieldText: "please make sure it handles escapes"
         )
-        #expect(scene.conversationTurns.contains { $0.text.contains("What should we change next?") })
+        #expect(typedScene.conversationTurns.contains { $0.text.contains("What should we change next?") })
 
-        // Explicit targetRegion in the left column also prevents splitting,
-        // while a targetRegion in the right column still allows splitting.
-        let leftRegion = ScreenScene.NormalizedRect(x: 0.02, y: 0.80, width: 0.26, height: 0.05)
-        let rightRegion = ScreenScene.NormalizedRect(x: 0.33, y: 0.80, width: 0.50, height: 0.05)
-        #expect(ScreenScene.transcriptPaneBlocks(of: allBlocks, targetRegion: leftRegion).count == allBlocks.count)
-        #expect(ScreenScene.transcriptPaneBlocks(of: allBlocks, targetRegion: rightRegion).count == editorLines.count)
+        // Empty-field IDE probe (and typed-but-not-yet-OCR'd field): must not
+        // split onto the code editor or misclassify code as `.other`.
+        let emptyFieldKept = ScreenScene.transcriptPaneBlocks(of: allBlocks)
+        #expect(emptyFieldKept.count == allBlocks.count)
+        let emptyFieldScene = ScreenScene.classify(
+            blocks: allBlocks,
+            frontmostBundleID: ideApp,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(emptyFieldScene.conversationTurns.last?.speaker != .other)
+
+        let unocrdTypedScene = ScreenScene.classify(
+            blocks: allBlocks,
+            frontmostBundleID: ideApp,
+            targetWindowIdentifier: 42,
+            fieldText: "can you refactor this"
+        )
+        #expect(unocrdTypedScene.conversationTurns.last?.speaker != .other)
     }
 
-    @Test("Performance guard: one combined sensitivity regex per category and fast 1,000-block classification")
+    // MARK: - Review round 3 regressions
+
+    @Test("Reaction notice quoting sensitive text stays sensitive when original message is off-screen")
+    func reactionNoticeQuotingSensitiveTextStaysSensitive() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        let sidebarBlocks = fullHeightMessagesSidebar(rows: 13, frame: fullWindow)
+        var pane: [ScreenScene.OCRBlock] = []
+        for i in 0..<8 {
+            let y = 0.20 + Double(i) * 0.07
+            if i.isMultiple(of: 2) {
+                pane.append(line("incoming message number \(i) here", x: 0.35, y: y, width: 0.26, frame: fullWindow))
+            } else {
+                pane.append(line("my reply number \(i) ok", x: 0.72, y: y, width: 0.24, frame: fullWindow))
+            }
+        }
+        pane.append(line("Loved “so sorry, the funeral is friday”", x: 0.35, y: 0.85, width: 0.30, frame: fullWindow))
+        pane.append(line("iMessage", x: 0.36, y: 0.95, width: 0.10, frame: fullWindow))
+
+        // Split-view Messages window
+        let splitScene = ScreenScene.classify(
+            blocks: sidebarBlocks + pane,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(SensitiveScenePolicy.isSensitive(scene: splitScene))
+        #expect(SensitiveScenePolicy.matchedCategory(scene: splitScene) == .bereavement)
+
+        // Single-column (collapsed sidebar) window with the same reaction notice
+        let singleColumn = [
+            line("hey checking in on you", x: 0.04, y: 0.30, width: 0.30, frame: fullWindow),
+            line("thanks for reaching out", x: 0.65, y: 0.45, width: 0.30, frame: fullWindow),
+            line("Loved “so sorry, the funeral is friday”", x: 0.04, y: 0.60, width: 0.40, frame: fullWindow),
+        ]
+        let singleScene = ScreenScene.classify(
+            blocks: singleColumn,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(SensitiveScenePolicy.isSensitive(scene: singleScene))
+        #expect(SensitiveScenePolicy.matchedCategory(scene: singleScene) == .bereavement)
+    }
+
+    @Test("Sensitive sidebar fails closed even when split pane has mostly chrome and no message list")
+    func paneWithoutMessageListAndSensitiveSidebarFailsClosed() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        let sensitiveSidebar = fullHeightMessagesSidebar(rows: 13, sensitiveRow: 4, frame: fullWindow)
+        let compose = line("iMessage", x: 0.36, y: 0.95, width: 0.10, frame: fullWindow)
+
+        // Pane with a timestamp, two reaction notices, and one bubble
+        let paneWithOneBubble = [
+            line("Today 9:41 AM", x: 0.55, y: 0.30, width: 0.15, frame: fullWindow),
+            line("Loved “see you soon”", x: 0.35, y: 0.50, width: 0.22, frame: fullWindow),
+            line("Liked “ok then”", x: 0.35, y: 0.60, width: 0.22, frame: fullWindow),
+            line("are you coming tonight?", x: 0.35, y: 0.70, width: 0.24, frame: fullWindow),
+            compose,
+        ]
+        let sceneWithOneBubble = ScreenScene.classify(
+            blocks: sensitiveSidebar + paneWithOneBubble,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(SensitiveScenePolicy.isSensitive(scene: sceneWithOneBubble))
+        #expect(SensitiveScenePolicy.matchedCategory(scene: sceneWithOneBubble) == .bereavement)
+
+        // Pane with chrome only (no surviving bubbles after chrome filtering)
+        let chromeOnlyPane = [
+            line("Today 9:41 AM", x: 0.55, y: 0.30, width: 0.15, frame: fullWindow),
+            line("Loved “see you soon”", x: 0.35, y: 0.50, width: 0.22, frame: fullWindow),
+            line("Liked “ok then”", x: 0.35, y: 0.60, width: 0.22, frame: fullWindow),
+            compose,
+        ]
+        let chromeOnlyScene = ScreenScene.classify(
+            blocks: sensitiveSidebar + chromeOnlyPane,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(SensitiveScenePolicy.isSensitive(scene: chromeOnlyScene))
+        #expect(SensitiveScenePolicy.matchedCategory(scene: chromeOnlyScene) == .bereavement)
+    }
+
+    @Test("Bottom sidebar row sensitivity with empty vs typed compose field matches base behavior")
+    func bottomSidebarRowSensitivityMatchesBase() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        var sidebarBlocks: [ScreenScene.OCRBlock] = []
+        for i in 0..<13 {
+            let y = 0.10 + Double(i) * 0.065
+            sidebarBlocks.append(line("Contact \(i)", x: 0.06, y: y, width: 0.12, height: 0.018, frame: fullWindow))
+            sidebarBlocks.append(line("9:0\(i % 10) AM", x: 0.25, y: y, width: 0.05, height: 0.018, frame: fullWindow))
+            let preview = (i == 12) ? "my dad passed away" : "see you later \(i)"
+            sidebarBlocks.append(line(preview, x: 0.06, y: y + 0.02, width: 0.24, height: 0.018, frame: fullWindow))
+            sidebarBlocks.append(line("ok sounds good to me then", x: 0.06, y: y + 0.04, width: 0.22, height: 0.018, frame: fullWindow))
+        }
+        var paneBubbles: [ScreenScene.OCRBlock] = []
+        for i in 0..<6 {
+            let y = 0.30 + Double(i) * 0.07
+            if i.isMultiple(of: 2) {
+                paneBubbles.append(line("incoming message number \(i) here", x: 0.35, y: y, width: 0.26, height: 0.022, frame: fullWindow))
+            } else {
+                paneBubbles.append(line("my reply number \(i) ok", x: 0.72, y: y, width: 0.24, height: 0.022, frame: fullWindow))
+            }
+        }
+
+        // Empty compose field: bottom sidebar row is visible above any floor → sensitive (matches base).
+        let emptyScene = ScreenScene.classify(
+            blocks: sidebarBlocks + paneBubbles + [line("iMessage", x: 0.36, y: 0.95, width: 0.10, height: 0.022, frame: fullWindow)],
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(SensitiveScenePolicy.isSensitive(scene: emptyScene))
+
+        // Typed compose field above row 12's preview (y = 0.89 < 0.90): matches base (not sensitive),
+        // and returns the clean split transcript.
+        let typed = "heading out now see ya"
+        let typedScene = ScreenScene.classify(
+            blocks: sidebarBlocks + paneBubbles + [line(typed, x: 0.36, y: 0.89, width: 0.20, height: 0.022, frame: fullWindow)],
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: typed
+        )
+        #expect(!SensitiveScenePolicy.isSensitive(scene: typedScene))
+        #expect(typedScene.mode == .replying)
+        #expect(typedScene.conversationTurns.last?.text == "my reply number 5 ok")
+    }
+
+    @Test("Messages thread with 1 or 2 visible bubbles splits and reads the real bubble as newest incoming")
+    func sparseOneAndTwoBubbleMessagesThreadsSplitCleanly() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        let sidebarBlocks = fullHeightMessagesSidebar(rows: 13, frame: fullWindow)
+        let compose = line("iMessage", x: 0.36, y: 0.95, width: 0.10, frame: fullWindow)
+
+        // 1 visible incoming bubble
+        let oneBubblePane = [
+            line("are you still coming over at 7?", x: 0.35, y: 0.75, width: 0.28, frame: fullWindow),
+            compose,
+        ]
+        #expect(ScreenScene.transcriptPaneBlocks(of: sidebarBlocks + oneBubblePane).count == oneBubblePane.count)
+        let oneBubbleScene = ScreenScene.classify(
+            blocks: sidebarBlocks + oneBubblePane,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(oneBubbleScene.mode == .replying)
+        let newestOne = oneBubbleScene.conversationTurns.last { $0.speaker != .selfSpeaker }
+        #expect(newestOne?.speaker == .other)
+        #expect(newestOne?.text == "are you still coming over at 7?")
+
+        // 2 visible bubbles (incoming + outgoing)
+        let twoBubblePane = [
+            line("hey did you grab the tickets?", x: 0.35, y: 0.75, width: 0.26, frame: fullWindow),
+            line("yep got two seats in row 5", x: 0.72, y: 0.82, width: 0.24, frame: fullWindow),
+            compose,
+        ]
+        #expect(ScreenScene.transcriptPaneBlocks(of: sidebarBlocks + twoBubblePane).count == twoBubblePane.count)
+        let twoBubbleScene = ScreenScene.classify(
+            blocks: sidebarBlocks + twoBubblePane,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(twoBubbleScene.mode == .replying)
+        #expect(twoBubbleScene.conversationTurns.map(\.text) == [
+            "hey did you grab the tickets?",
+            "yep got two seats in row 5",
+        ])
+        let newestTwo = twoBubbleScene.conversationTurns.last { $0.speaker != .selfSpeaker }
+        #expect(newestTwo?.speaker == .other)
+        #expect(newestTwo?.text == "hey did you grab the tickets?")
+    }
+
+    @Test("Discord-like and Slack-like short-channel-list layouts split cleanly across scroll shifts")
+    func discordAndSlackShortChannelListsSplitAcrossScrollShifts() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+
+        func slackShortLayout(paneShift: Double) -> (sidebar: [ScreenScene.OCRBlock], pane: [ScreenScene.OCRBlock]) {
+            let app = "com.example.teamchat"
+            let side = (0..<16).map { i in
+                line("# channel-\(i)", x: 0.03, y: 0.10 + Double(i) * 0.03, width: 0.12, height: 0.018, app: app, frame: fullWindow)
+            }
+            var pane: [ScreenScene.OCRBlock] = []
+            for i in 0..<9 {
+                let y = 0.12 + paneShift + Double(i) * 0.085
+                pane.append(line("Person \(i)  10:\(10 + i) AM", x: 0.25, y: y, width: 0.18, height: 0.018, app: app, frame: fullWindow))
+                pane.append(line("here is a fairly long paragraph line of message \(i) text", x: 0.25, y: y + 0.022, width: 0.55, height: 0.018, app: app, frame: fullWindow))
+                pane.append(line("and its wrapped continuation onto the next line", x: 0.25, y: y + 0.044, width: 0.45, height: 0.018, app: app, frame: fullWindow))
+            }
+            pane.append(line("Message #general", x: 0.25, y: 0.93, width: 0.20, height: 0.022, app: app, frame: fullWindow))
+            return (side, pane)
+        }
+
+        func discordLayout(paneShift: Double) -> (sidebar: [ScreenScene.OCRBlock], pane: [ScreenScene.OCRBlock]) {
+            let app = "com.example.guildchat"
+            let side = (0..<12).map { i in
+                line("general-\(i)", x: 0.07, y: 0.10 + Double(i) * 0.035, width: 0.12, height: 0.018, app: app, frame: fullWindow)
+            }
+            var pane: [ScreenScene.OCRBlock] = []
+            for i in 0..<10 {
+                let y = 0.12 + paneShift + Double(i) * 0.075
+                pane.append(line("User\(i) Today at 9:\(10 + i) AM", x: 0.27, y: y, width: 0.20, height: 0.018, app: app, frame: fullWindow))
+                pane.append(line("message body number \(i) talking about stuff", x: 0.27, y: y + 0.024, width: 0.40, height: 0.018, app: app, frame: fullWindow))
+            }
+            return (side, pane)
+        }
+
+        for shift in [0.0, 0.005, 0.010, 0.015, 0.020, 0.025] {
+            let slack = slackShortLayout(paneShift: shift)
+            let slackKept = ScreenScene.transcriptPaneBlocks(of: slack.sidebar + slack.pane)
+            #expect(slackKept.count == slack.pane.count, "Slack shift \(shift) failed to split")
+            let slackScene = ScreenScene.classify(
+                blocks: slack.sidebar + slack.pane,
+                frontmostBundleID: "com.example.teamchat",
+                targetWindowIdentifier: 42,
+                fieldText: ""
+            )
+            #expect(slackScene.mode == .replying)
+            #expect(!slackScene.conversationTurns.contains { $0.text.contains("# channel-") })
+
+            let discord = discordLayout(paneShift: shift)
+            let discordKept = ScreenScene.transcriptPaneBlocks(of: discord.sidebar + discord.pane)
+            #expect(discordKept.count == discord.pane.count, "Discord shift \(shift) failed to split")
+            let discordScene = ScreenScene.classify(
+                blocks: discord.sidebar + discord.pane,
+                frontmostBundleID: "com.example.guildchat",
+                targetWindowIdentifier: 42,
+                fieldText: ""
+            )
+            #expect(discordScene.mode == .replying)
+            #expect(!discordScene.conversationTurns.contains { $0.text.contains("general-") })
+            #expect(discordScene.conversationTurns.last?.text.contains("message body number 9") == true)
+        }
+    }
+
+    @Test("Single-column chats including timed, compact, and group layouts never false-split")
+    func singleColumnTimedCompactAndGroupChatsNeverSplit() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+
+        // Incoming bubbles with a right-hand time column + outgoing replies
+        var timed: [ScreenScene.OCRBlock] = []
+        for i in 0..<10 {
+            let y = 0.12 + Double(i) * 0.075
+            if i % 3 != 2 {
+                timed.append(line("incoming text \(i) ok", x: 0.03, y: y, width: 0.24, height: 0.022, frame: fullWindow))
+                timed.append(line("9:4\(i) AM", x: 0.30, y: y, width: 0.06, height: 0.022, frame: fullWindow))
+            } else {
+                timed.append(line("my outgoing reply \(i) here", x: 0.65, y: y, width: 0.30, height: 0.022, frame: fullWindow))
+            }
+        }
+        #expect(ScreenScene.transcriptPaneBlocks(of: timed) == timed)
+        let timedScene = ScreenScene.classify(blocks: timed, frontmostBundleID: messages, targetWindowIdentifier: 42, fieldText: "")
+        #expect(timedScene.conversationTurns.last?.text == "incoming text 9 ok")
+        #expect(timedScene.conversationTurns.last?.speaker == .other)
+
+        // Compact IRC-style sender-name column + messages
+        var compact: [ScreenScene.OCRBlock] = []
+        for i in 0..<14 {
+            let y = 0.08 + Double(i) * 0.055
+            compact.append(line("Name\(i % 3)", x: 0.02, y: y, width: 0.10, height: 0.022, frame: fullWindow))
+            compact.append(line("compact mode message number \(i) with some words", x: 0.16, y: y, width: 0.50, height: 0.022, frame: fullWindow))
+        }
+        #expect(ScreenScene.transcriptPaneBlocks(of: compact) == compact)
+
+        // Group chat with avatar initials left and sender names above
+        var group: [ScreenScene.OCRBlock] = []
+        for i in 0..<8 {
+            let y = 0.10 + Double(i) * 0.10
+            if i.isMultiple(of: 2) {
+                group.append(line("Sam", x: 0.08, y: y, width: 0.05, height: 0.015, frame: fullWindow))
+                group.append(line("AB", x: 0.02, y: y + 0.02, width: 0.03, height: 0.022, frame: fullWindow))
+                group.append(line("group incoming \(i) text here", x: 0.08, y: y + 0.02, width: 0.30, height: 0.022, frame: fullWindow))
+            } else {
+                group.append(line("my group reply \(i)", x: 0.70, y: y + 0.02, width: 0.25, height: 0.022, frame: fullWindow))
+            }
+        }
+        #expect(ScreenScene.transcriptPaneBlocks(of: group) == group)
+    }
+
+    @Test("Performance guard: combined sensitivity regexes and split classify stays within 4x of same-size baseline")
     func performanceGuardForLargeWindowAndCombinedPatterns() {
         #expect(SensitiveScenePolicy.compiledPatternCount == SensitiveScenePolicy.Category.allCases.count)
 
         let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
-        let blocks = (0..<1_000).map { i in
+        let singleColumnBlocks = (0..<1_000).map { i in
             line(
                 "line \(i) of some long document text that goes on for a while",
                 x: 0.05 + Double(i % 3) * 0.01,
                 y: Double(i) / 1_000.0,
-                width: 0.5,
+                width: 0.50,
                 height: 0.0008,
                 frame: fullWindow
             )
         }
-        let start = ContinuousClock.now
-        let scene = ScreenScene.classify(
-            blocks: blocks,
+        var splitBlocks: [ScreenScene.OCRBlock] = []
+        splitBlocks.reserveCapacity(1_000)
+        for i in 0..<500 {
+            splitBlocks.append(line("list entry \(i) text", x: 0.02, y: 0.05 + Double(i) / 560.0, width: 0.24, height: 0.0012, frame: fullWindow))
+        }
+        for i in 0..<500 {
+            splitBlocks.append(line("transcript line \(i) with words", x: i.isMultiple(of: 2) ? 0.35 : 0.68, y: 0.05 + Double(i) / 560.0, width: 0.26, height: 0.0012, frame: fullWindow))
+        }
+
+        // Warm up both paths once before timing.
+        let baselineWarm = ScreenScene.classify(
+            blocks: singleColumnBlocks,
             frontmostBundleID: messages,
             targetWindowIdentifier: 42,
             fieldText: "hello there"
         )
-        let elapsed = ContinuousClock.now - start
-        #expect(scene.mode == .replying)
-        // Generous debug-build ceiling (release is ~10-12ms) to catch O(N^2)
-        // or per-phrase regex fanout regressions without CI flakiness.
-        #expect(elapsed < .seconds(2))
+        let splitWarm = ScreenScene.classify(
+            blocks: splitBlocks,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: "hello there"
+        )
+        #expect(baselineWarm.mode == .replying)
+        #expect(splitWarm.mode == .replying)
+
+        // Interleave iterations to cancel transient scheduling jitter.
+        let iterations = 5
+        var baselineTotal = Duration.zero
+        var splitTotal = Duration.zero
+        for _ in 0..<iterations {
+            let t0 = ContinuousClock.now
+            _ = ScreenScene.classify(
+                blocks: singleColumnBlocks,
+                frontmostBundleID: messages,
+                targetWindowIdentifier: 42,
+                fieldText: "hello there"
+            )
+            let t1 = ContinuousClock.now
+            _ = ScreenScene.classify(
+                blocks: splitBlocks,
+                frontmostBundleID: messages,
+                targetWindowIdentifier: 42,
+                fieldText: "hello there"
+            )
+            let t2 = ContinuousClock.now
+            baselineTotal += (t1 - t0)
+            splitTotal += (t2 - t1)
+        }
+
+        #expect(splitTotal < baselineTotal * 4)
+        #expect(splitTotal < .seconds(2))
     }
 }
