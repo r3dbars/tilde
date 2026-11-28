@@ -83,6 +83,7 @@ final class TildeSettingsViewModel: ObservableObject {
     @Published private(set) var personalizationEnabled = false
     @Published private(set) var cloudPauseThinkerEnabled = false
     @Published private(set) var cloudPauseBackend: CloudPauseBackendChoice = .antigravityHydrogen
+    @Published private(set) var instructedReplySoundsEnabled = true
     @Published private(set) var selectedProductionModel: TildeModelChoice?
     @Published private(set) var selectedPreviewModel: PreviewModelChoice?
     @Published private(set) var hasLocalOCREvaluationSamples = false
@@ -188,6 +189,7 @@ final class TildeSettingsViewModel: ObservableObject {
         personalizationEnabled = personalHistory.isEnabled
         cloudPauseThinkerEnabled = settings.cloudPauseThinkerEnabled
         cloudPauseBackend = settings.cloudPauseBackend
+        instructedReplySoundsEnabled = settings.instructedReplySoundsEnabled
         selectedProductionModel = appDelegate?.selectedProductionModel()
         selectedPreviewModel = appDelegate?.selectedPreviewModel()
         Task { [weak self] in
@@ -366,6 +368,13 @@ final class TildeSettingsViewModel: ObservableObject {
             object: self,
             userInfo: ["backend": backend.rawValue]
         )
+    }
+
+    /// Sound effects for the `@@` workflow only (the keyboard plays them
+    /// while Cloud Pause is on). Ghost-suggestion accept sounds stay banned.
+    func setInstructedReplySoundsEnabled(_ enabled: Bool) {
+        settings.instructedReplySoundsEnabled = enabled
+        instructedReplySoundsEnabled = enabled
     }
 
     var cloudPauseThinkerExplanation: String {

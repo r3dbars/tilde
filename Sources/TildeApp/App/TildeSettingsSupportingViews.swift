@@ -26,6 +26,11 @@ struct CloudPauseThinkerToggleRow: View {
                         Text(choice.displayName).tag(choice)
                     }
                 }
+
+                Toggle("Sounds for @@", isOn: Binding(
+                    get: { model.instructedReplySoundsEnabled },
+                    set: { model.setInstructedReplySoundsEnabled($0) }
+                ))
             }
 
             Text(model.cloudPauseThinkerExplanation)

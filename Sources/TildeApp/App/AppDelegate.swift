@@ -241,6 +241,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cloudPauseRichContextGate: launchMode == .production
             ? Self.cloudPauseRichContextGate
             : nil,
+        instructedReplySoundsGate: launchMode == .production
+            ? Self.instructedReplySoundsGate
+            : nil,
+        instructedReplyEventHandler: launchMode == .production
+            ? Self.instructedReplyEventHandler(for: self)
+            : nil,
         excludedAppsProvider: { TildeSettings().personalHistoryExcludedApps },
         configuration: effectiveConfiguration,
         productProfile: completionProductProfile
@@ -309,6 +315,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @Sendable private nonisolated static func cloudPauseRichContextGate() -> Bool {
         let settings = TildeSettings()
         return settings.cloudPauseThinkerEnabled && settings.cloudPauseSendsRichContext
+    }
+
+    /// The `InstructedReplySoundsEnabled` setting (default on); the host ANDs
+    /// it with Cloud Pause before stamping it.
+    @Sendable private nonisolated static func instructedReplySoundsGate() -> Bool {
+        TildeSettings().instructedReplySoundsEnabled
+    }
+
+    /// Text-free `@@` outcomes go to the menu bar (check / red dot /
+    /// explainer) on the main actor. Nothing is persisted.
+    private nonisolated static func instructedReplyEventHandler(
+        for appDelegate: AppDelegate
+    ) -> @Sendable (InstructedReplyEvent) -> Void {
+        { [weak appDelegate] event in
+            Task { @MainActor [weak appDelegate] in
+                appDelegate?.statusMenuHost.recordInstructedReplyEvent(event)
+            }
+        }
     }
 
     private nonisolated static func cloudPauseBackend() -> CloudPauseBackendChoice {

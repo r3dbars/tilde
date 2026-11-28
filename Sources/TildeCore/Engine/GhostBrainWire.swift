@@ -23,6 +23,9 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     /// draft text already typed before it (sent as `context`).
     public static let maximumInstructionCharacters = 1_000
     public static let maximumContextCharacters = 3_000
+    /// Bound for `.instructedReply`'s `refineText`: the previous fresh `@@`
+    /// reply the writer is steering with a follow-up like `@@ shorter`.
+    public static let maximumRefineCharacters = 1_000
 
     public let v: Int
     public let context: String
@@ -58,6 +61,15 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     /// (memory-only; scrubbed by the app before any cloud prompt). Every
     /// other request kind must omit it.
     public let instruction: String?
+    /// `.instructedReply` only: the previous fresh `@@` reply the writer is
+    /// steering with a follow-up instruction (memory-only; scrubbed by the
+    /// app with the instruction's scrub config before any cloud prompt).
+    /// Every other request kind must omit it.
+    public let refineText: String?
+    /// Text-free `@@` lifecycle pulse for the menu bar (sent or failed, with
+    /// a fixed reason token and a duration). Local IPC only; the app drops it
+    /// unless Cloud Pause is on. `nil` for every other request.
+    public let instructedReplyEvent: InstructedReplyEvent?
 
     public var supportsStreamingResponses: Bool { streamResponses == true }
     public var effectiveKind: GhostBrainRequestKind { requestKind ?? .standard }
@@ -69,20 +81,28 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         experimentArm: String? = nil,
         opportunityID: String? = nil,
         requestKind: GhostBrainRequestKind? = nil,
-        instruction: String? = nil
+        instruction: String? = nil,
+        refineText: String? = nil,
+        streamResponses: Bool? = nil
     ) {
         self.v = Self.version
         self.context = context
         self.app = app
         self.personalHistoryEvents = nil
         self.screenMemoryEvent = nil
-        self.streamResponses = (requestKind == nil || requestKind == .standard)
+        // Standard completions stream by default. Tier-2 kinds stay
+        // final-only unless the caller opts in; an `.instructedReply` that
+        // passes `streamResponses: true` receives text-free progress lines
+        // before its terminal line.
+        self.streamResponses = streamResponses ?? (requestKind == nil || requestKind == .standard)
         self.fieldSessionIdentifier = fieldSessionIdentifier
         self.experimentArm = experimentArm
         self.opportunityID = opportunityID
         self.requestKind = requestKind
         self.replyOutcomeEvent = nil
         self.instruction = instruction
+        self.refineText = refineText
+        self.instructedReplyEvent = nil
     }
 
     /// Wire validity of the `instruction` field: present, non-blank, and at
@@ -98,17 +118,34 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         return true
     }
 
+    /// Wire validity of the `refineText` field: absent for every kind other
+    /// than `.instructedReply`; when present, non-blank and at most
+    /// `maximumRefineCharacters`.
+    public var hasValidRefineTextForKind: Bool {
+        guard let refineText else { return true }
+        guard effectiveKind == .instructedReply,
+              !refineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              refineText.count <= Self.maximumRefineCharacters else {
+            return false
+        }
+        return true
+    }
+
     /// Caps the draft context sent with an `.instructedReply` so both the
     /// character limit (`maximumContextCharacters`) and the JSON wire frame
     /// (`maximumWireBytes`, including the trailing newline) stay within bounds
     /// even for multibyte text. Trims from the front at a word boundary when
-    /// one exists in the remaining suffix.
+    /// one exists in the remaining suffix. `refineText` (a steering
+    /// follow-up's previous reply) and `streamResponses` are counted in the
+    /// frame exactly as they will be sent, so the draft gives way first.
     public static func fittedInstructedReplyDraft(
         _ draft: String,
         instruction: String,
         app: String?,
         fieldSessionIdentifier: String? = nil,
-        opportunityID: String? = nil
+        opportunityID: String? = nil,
+        refineText: String? = nil,
+        streamResponses: Bool? = nil
     ) -> String {
         func fits(_ candidate: String) -> Bool {
             guard candidate.count <= maximumContextCharacters else { return false }
@@ -118,7 +155,9 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
                 fieldSessionIdentifier: fieldSessionIdentifier,
                 opportunityID: opportunityID,
                 requestKind: .instructedReply,
-                instruction: instruction
+                instruction: instruction,
+                refineText: refineText,
+                streamResponses: streamResponses
             )
             guard let data = try? JSONEncoder().encode(request) else { return false }
             return data.count + 1 <= maximumWireBytes
@@ -172,6 +211,8 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.requestKind = nil
         self.replyOutcomeEvent = nil
         self.instruction = nil
+        self.refineText = nil
+        self.instructedReplyEvent = nil
     }
 
     public init(replyOutcomeEvent: ReplyOutcomeEvent) {
@@ -187,6 +228,25 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.requestKind = nil
         self.replyOutcomeEvent = replyOutcomeEvent
         self.instruction = nil
+        self.refineText = nil
+        self.instructedReplyEvent = nil
+    }
+
+    public init(instructedReplyEvent: InstructedReplyEvent) {
+        self.v = Self.version
+        self.context = ""
+        self.app = nil
+        self.personalHistoryEvents = nil
+        self.screenMemoryEvent = nil
+        self.streamResponses = nil
+        self.fieldSessionIdentifier = nil
+        self.experimentArm = nil
+        self.opportunityID = nil
+        self.requestKind = nil
+        self.replyOutcomeEvent = nil
+        self.instruction = nil
+        self.refineText = nil
+        self.instructedReplyEvent = instructedReplyEvent
     }
 
     public init(screenMemoryEvent: ScreenMemoryInputEvent) {
@@ -202,6 +262,79 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.requestKind = nil
         self.replyOutcomeEvent = nil
         self.instruction = nil
+        self.refineText = nil
+        self.instructedReplyEvent = nil
+    }
+}
+
+/// What became of one `@@` instructed reply, as a text-free pulse from the
+/// input method to the app's menu bar: `.sent` when the finished message
+/// replaced the command, `.failed` with a fixed reason token otherwise.
+/// Carries no message, instruction, or draft text, and the app writes none
+/// of it to disk.
+public struct InstructedReplyEvent: Codable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable {
+        case sent
+        case failed
+    }
+
+    public enum Reason: String, Codable, Sendable {
+        case timeout
+        case declined
+        case unreachable
+        case lost
+        case replacementIgnored = "replacement-ignored"
+    }
+
+    public static let maximumElapsedMilliseconds = 600_000
+
+    public let kind: Kind
+    /// `.failed` only (required there): why nothing was inserted.
+    public let reason: Reason?
+    /// `.failed` only (optional): how long the writer waited, in
+    /// 0...`maximumElapsedMilliseconds`.
+    public let elapsedMilliseconds: Int?
+
+    public init(kind: Kind, reason: Reason? = nil, elapsedMilliseconds: Int? = nil) {
+        self.kind = kind
+        self.reason = reason
+        self.elapsedMilliseconds = elapsedMilliseconds.map {
+            min(max(0, $0), Self.maximumElapsedMilliseconds)
+        }
+    }
+
+    /// Wire validity: `.sent` carries neither a reason nor a duration;
+    /// `.failed` carries a reason and, optionally, a duration within
+    /// 0...`maximumElapsedMilliseconds`.
+    public var isValid: Bool {
+        switch kind {
+        case .sent:
+            return reason == nil && elapsedMilliseconds == nil
+        case .failed:
+            guard reason != nil else { return false }
+            guard let elapsedMilliseconds else { return true }
+            return elapsedMilliseconds >= 0 && elapsedMilliseconds <= Self.maximumElapsedMilliseconds
+        }
+    }
+}
+
+/// The fixed, text-free progress tokens a streaming `.instructedReply` may
+/// receive on non-final lines, in the only order the app emits them. Each is
+/// sent only when true: `reading` when a conversation will be in the prompt,
+/// `notes` when on-device memory snippets will be, and `drafting` when the
+/// cloud turn actually starts.
+public enum InstructedReplyProgress: String, Codable, Equatable, Sendable, CaseIterable {
+    case reading
+    case notes
+    case drafting
+
+    /// Position in the emission order (`reading` < `notes` < `drafting`).
+    public var order: Int {
+        switch self {
+        case .reading: 0
+        case .notes: 1
+        case .drafting: 2
+        }
     }
 }
 
@@ -401,6 +534,26 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
     /// sends zero reply-outcome IPC when Reply Lab is OFF. Absent from older
     /// apps (`nil`, treated as off).
     public let replyLabEnabled: Bool?
+    /// Terminal `.instructedReply` suggestion lines only: at most
+    /// `maximumAlternates` extra take of the same message (the A/B flip),
+    /// already through every filter the primary passed. Absent otherwise.
+    public let alternates: [String]?
+    /// Non-final `.instructedReply` lines only: an `InstructedReplyProgress`
+    /// raw value. A progress line carries no text (`outcome == .silence`,
+    /// `suggestion == nil`, `final == false`).
+    public let progress: String?
+    /// Whether the keyboard should play the `@@` workflow's sound effects:
+    /// true only while both the `InstructedReplySoundsEnabled` setting and
+    /// Cloud Pause are on. Stamped on every line like `cloudPauseEnabled`.
+    /// Absent from older apps (`nil`, treated as off). Ghost-suggestion
+    /// accept sounds remain banned; this covers only `@@`.
+    public let instructedReplySounds: Bool?
+
+    /// At most one alternate take rides on a terminal instructed reply.
+    public static let maximumAlternates = 1
+    /// The longest response line (including its newline) the input method
+    /// reads. The app drops an alternate rather than exceed it.
+    public static let maximumLineBytes = 8_192
 
     public init(
         outcome: Outcome,
@@ -416,7 +569,10 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         configurationDigest: String? = nil,
         interaction: InteractionPolicy? = nil,
         cloudPauseEnabled: Bool? = nil,
-        replyLabEnabled: Bool? = nil
+        replyLabEnabled: Bool? = nil,
+        alternates: [String]? = nil,
+        progress: String? = nil,
+        instructedReplySounds: Bool? = nil
     ) {
         self.outcome = outcome
         self.suggestion = suggestion
@@ -432,12 +588,16 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         self.interaction = interaction
         self.cloudPauseEnabled = cloudPauseEnabled
         self.replyLabEnabled = replyLabEnabled
+        self.alternates = alternates
+        self.progress = progress
+        self.instructedReplySounds = instructedReplySounds
     }
 
     private enum CodingKeys: String, CodingKey {
         case outcome, suggestion, final, register, source
         case opportunityID, reason, generated, generatorMilliseconds, firstStableWordMilliseconds
         case configurationDigest, interaction, cloudPauseEnabled, replyLabEnabled
+        case alternates, progress, instructedReplySounds
     }
 
     public init(from decoder: Decoder) throws {
@@ -459,6 +619,68 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         interaction = try? container.decodeIfPresent(InteractionPolicy.self, forKey: .interaction)
         cloudPauseEnabled = try? container.decodeIfPresent(Bool.self, forKey: .cloudPauseEnabled)
         replyLabEnabled = try? container.decodeIfPresent(Bool.self, forKey: .replyLabEnabled)
+        alternates = try? container.decodeIfPresent([String].self, forKey: .alternates)
+        progress = try? container.decodeIfPresent(String.self, forKey: .progress)
+        instructedReplySounds = try? container.decodeIfPresent(Bool.self, forKey: .instructedReplySounds)
+    }
+
+    /// The progress token on a non-final, text-free line; `nil` for every
+    /// other line, including an unknown token from a newer app.
+    public var instructedReplyProgress: InstructedReplyProgress? {
+        guard !final, suggestion == nil, let progress else { return nil }
+        return InstructedReplyProgress(rawValue: progress)
+    }
+
+    /// The one alternate take worth offering: a terminal suggestion line's
+    /// first non-blank alternate that differs from the primary (ignoring
+    /// surrounding whitespace and case). `nil` otherwise.
+    public var usableAlternate: String? {
+        guard final, outcome == .suggestion,
+              let primary = suggestion,
+              let alternates, alternates.count <= Self.maximumAlternates,
+              let alternate = alternates.first else { return nil }
+        let folded: (String) -> String = {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .folding(options: [.caseInsensitive], locale: nil)
+        }
+        guard !folded(alternate).isEmpty, folded(alternate) != folded(primary) else { return nil }
+        return alternate
+    }
+
+    /// One copy of this line with any subset of fields replaced; every
+    /// stamping and factory below goes through it so no field is dropped.
+    private func with(
+        opportunityID: String?? = nil,
+        reason: String?? = nil,
+        generated: Bool?? = nil,
+        generatorMilliseconds: Int?? = nil,
+        firstStableWordMilliseconds: Int?? = nil,
+        configurationDigest: String?? = nil,
+        interaction: InteractionPolicy?? = nil,
+        cloudPauseEnabled: Bool?? = nil,
+        replyLabEnabled: Bool?? = nil,
+        alternates: [String]?? = nil,
+        instructedReplySounds: Bool?? = nil
+    ) -> Self {
+        Self(
+            outcome: outcome,
+            suggestion: suggestion,
+            final: final,
+            register: register,
+            source: source,
+            opportunityID: opportunityID ?? self.opportunityID,
+            reason: reason ?? self.reason,
+            generated: generated ?? self.generated,
+            generatorMilliseconds: generatorMilliseconds ?? self.generatorMilliseconds,
+            firstStableWordMilliseconds: firstStableWordMilliseconds ?? self.firstStableWordMilliseconds,
+            configurationDigest: configurationDigest ?? self.configurationDigest,
+            interaction: interaction ?? self.interaction,
+            cloudPauseEnabled: cloudPauseEnabled ?? self.cloudPauseEnabled,
+            replyLabEnabled: replyLabEnabled ?? self.replyLabEnabled,
+            alternates: alternates ?? self.alternates,
+            progress: progress,
+            instructedReplySounds: instructedReplySounds ?? self.instructedReplySounds
+        )
     }
 
     /// The same line naming the configuration that produced it. Applied by
@@ -466,47 +688,29 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
     public func stamped(
         configuration: TildeEffectiveConfiguration,
         cloudPauseEnabled: Bool? = nil,
-        replyLabEnabled: Bool? = nil
+        replyLabEnabled: Bool? = nil,
+        instructedReplySounds: Bool? = nil
     ) -> Self {
-        Self(
-            outcome: outcome,
-            suggestion: suggestion,
-            final: final,
-            register: register,
-            source: source,
-            opportunityID: opportunityID,
-            reason: reason,
-            generated: generated,
-            generatorMilliseconds: generatorMilliseconds,
-            firstStableWordMilliseconds: firstStableWordMilliseconds,
-            configurationDigest: configuration.digestSHA256,
-            interaction: configuration.interaction,
-            cloudPauseEnabled: cloudPauseEnabled ?? self.cloudPauseEnabled,
-            replyLabEnabled: replyLabEnabled ?? self.replyLabEnabled
+        with(
+            configurationDigest: .some(configuration.digestSHA256),
+            interaction: .some(configuration.interaction),
+            cloudPauseEnabled: cloudPauseEnabled.map { .some($0) },
+            replyLabEnabled: replyLabEnabled.map { .some($0) },
+            instructedReplySounds: instructedReplySounds.map { .some($0) }
         )
     }
 
     /// The same line stamped with whether Tier-2 Cloud Pause (and optionally
-    /// Reply Lab capture) is active.
+    /// Reply Lab capture and the `@@` sounds) is active.
     public func stamped(
         cloudPauseEnabled: Bool,
-        replyLabEnabled: Bool? = nil
+        replyLabEnabled: Bool? = nil,
+        instructedReplySounds: Bool? = nil
     ) -> Self {
-        Self(
-            outcome: outcome,
-            suggestion: suggestion,
-            final: final,
-            register: register,
-            source: source,
-            opportunityID: opportunityID,
-            reason: reason,
-            generated: generated,
-            generatorMilliseconds: generatorMilliseconds,
-            firstStableWordMilliseconds: firstStableWordMilliseconds,
-            configurationDigest: configurationDigest,
-            interaction: interaction,
-            cloudPauseEnabled: cloudPauseEnabled,
-            replyLabEnabled: replyLabEnabled ?? self.replyLabEnabled
+        with(
+            cloudPauseEnabled: .some(cloudPauseEnabled),
+            replyLabEnabled: replyLabEnabled.map { .some($0) },
+            instructedReplySounds: instructedReplySounds.map { .some($0) }
         )
     }
 
@@ -519,22 +723,19 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         generatorMilliseconds: Int? = nil,
         firstStableWordMilliseconds: Int? = nil
     ) -> Self {
-        Self(
-            outcome: outcome,
-            suggestion: suggestion,
-            final: final,
-            register: register,
-            source: source,
-            opportunityID: opportunityID,
-            reason: reason.rawValue,
-            generated: generated,
-            generatorMilliseconds: generatorMilliseconds,
-            firstStableWordMilliseconds: firstStableWordMilliseconds,
-            configurationDigest: configurationDigest,
-            interaction: interaction,
-            cloudPauseEnabled: cloudPauseEnabled,
-            replyLabEnabled: replyLabEnabled
+        with(
+            opportunityID: .some(opportunityID),
+            reason: .some(reason.rawValue),
+            generated: .some(generated),
+            generatorMilliseconds: .some(generatorMilliseconds),
+            firstStableWordMilliseconds: .some(firstStableWordMilliseconds)
         )
+    }
+
+    /// The same line carrying `alternates` (`nil` or empty removes them).
+    public func withAlternates(_ alternates: [String]?) -> Self {
+        let kept = alternates.flatMap { $0.isEmpty ? nil : Array($0.prefix(Self.maximumAlternates)) }
+        return with(alternates: .some(kept))
     }
 
     /// Silence with its reason, for the app's pre- and post-inference gates.
@@ -561,7 +762,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
     public static func suggestion(
         _ text: String,
         register: ContinuationRegister? = nil,
-        source: TextFreeCandidateSource? = nil
+        source: TextFreeCandidateSource? = nil,
+        alternates: [String]? = nil
     ) -> Self {
         text.isEmpty
             ? .silence
@@ -570,7 +772,21 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
                 suggestion: text,
                 register: register?.rawValue,
                 source: source?.rawValue
-            )
+            ).withAlternates(alternates)
+    }
+
+    /// A text-free, non-final `.instructedReply` progress line.
+    public static func progress(
+        _ step: InstructedReplyProgress,
+        opportunityID: String? = nil
+    ) -> Self {
+        Self(
+            outcome: .silence,
+            suggestion: nil,
+            final: false,
+            opportunityID: opportunityID,
+            progress: step.rawValue
+        )
     }
 
     /// Streamed prefixes precede personal arbitration, and a stream is only

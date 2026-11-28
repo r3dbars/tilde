@@ -22,6 +22,18 @@ enum CloudPauseBackendChoice: String, CaseIterable, Identifiable, Sendable {
         case .codexSol: "GPT-6.2 Sol (OpenAI Codex)"
         }
     }
+
+    /// The model alone, for one-line menu text where `displayName`'s own
+    /// parenthetical would nest inside another.
+    var shortName: String {
+        switch self {
+        case .antigravityHydrogen: "Gemini 4 Hydrogen"
+        case .antigravityNeon: "Gemini 4 Neon"
+        case .antigravityFlash: "Gemini 3.8 Flash"
+        case .antigravitySonnet: "Claude Sonnet 5.5"
+        case .codexSol: "GPT-6.2 Sol"
+        }
+    }
 }
 
 /// Every menu setting, the process that owns it, and its default.
@@ -40,6 +52,7 @@ struct TildeSettings {
         case replyLabCaptureEnabled = "ReplyLabCaptureEnabled"
         case cloudPauseSendsPersonalVoice = "CloudPauseSendsPersonalVoice"
         case cloudPauseSendsRichContext = "CloudPauseSendsRichContext"
+        case instructedReplySoundsEnabled = "InstructedReplySoundsEnabled"
     }
 
     static let currentSetupVersion = 2
@@ -138,6 +151,15 @@ struct TildeSettings {
     var cloudPauseSendsRichContext: Bool {
         get { app.object(forKey: AppKey.cloudPauseSendsRichContext.rawValue) as? Bool ?? false }
         nonmutating set { app.set(newValue, forKey: AppKey.cloudPauseSendsRichContext.rawValue) }
+    }
+
+    /// Owner-requested sound effects for the `@@` instructed-reply workflow
+    /// (played by the keyboard). ON by default, but stamped to the keyboard
+    /// as on only while Cloud Pause Thinker is also on. Ghost-suggestion
+    /// accept sounds remain banned; this covers only `@@`.
+    var instructedReplySoundsEnabled: Bool {
+        get { app.object(forKey: AppKey.instructedReplySoundsEnabled.rawValue) as? Bool ?? true }
+        nonmutating set { app.set(newValue, forKey: AppKey.instructedReplySoundsEnabled.rawValue) }
     }
 
     /// Selected Tier-2 Cloud Pause Thinker backend when opt-in Cloud Pause

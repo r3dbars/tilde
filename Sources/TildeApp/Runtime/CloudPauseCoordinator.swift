@@ -725,8 +725,10 @@ actor CloudPauseCoordinator {
             }
         }
 
+        // A steering follow-up ("shorter") says little on its own; the
+        // message it rewrites is what the relevant memories are about.
         let retrievalQuery = Self.buildRetrievalQuery(
-            context: [request.instruction, request.scrubbedContext]
+            context: [request.instruction, request.refineText, request.scrubbedContext]
                 .compactMap { $0 }
                 .joined(separator: " "),
             scene: request.scrubbedScene
@@ -789,6 +791,7 @@ actor CloudPauseCoordinator {
             retrievedMemories: memories,
             personalVoiceScaffold: voiceScaffoldProvider?(request.register, request.appBundleIdentifier),
             instruction: request.instruction,
+            refineText: promptKind == .instructedReply ? request.refineText : nil,
             richContext: request.richContext
         )
         let prompt = builtPrompt.combinedPrompt
@@ -803,6 +806,20 @@ actor CloudPauseCoordinator {
         if promptKind == .instructedReply,
            builtPrompt.userPrompt.contains("Instruction: \"\"") {
             return (nil, .incomplete)
+        }
+        // So does a steering follow-up whose previous message scrubbed to
+        // nothing: rewriting an empty message would be a different request.
+        if promptKind == .instructedReply,
+           request.refineText != nil,
+           builtPrompt.userPrompt.contains("PreviousMessage (the message you just wrote for the writer): \"\"") {
+            return (nil, .incomplete)
+        }
+        // Text-free `@@` progress: "notes" only once the built prompt really
+        // carries on-device memory snippets (before the CLI client is
+        // resolved, which can take a moment). Read-ahead and other kinds
+        // never carry a sink.
+        if promptKind == .instructedReply, builtPrompt.includedMemoryCount > 0 {
+            InstructedReplyProgressSink.current?.emit(.notes)
         }
 
         let scopeKey: String? = (useStandbyScope || promptKind == .instructedReply)
@@ -841,6 +858,10 @@ actor CloudPauseCoordinator {
                 }
                 return (nil, .incomplete)
             }
+        }
+        // "drafting" only now that the cloud turn is actually starting.
+        if promptKind == .instructedReply {
+            InstructedReplyProgressSink.current?.emit(.drafting)
         }
         let result = await client.complete(
             prompt: prompt,
@@ -889,10 +910,16 @@ actor CloudPauseCoordinator {
             return (nil, .declined)
         }
 
+        // An instructed reply keeps every take that cleans, one per line
+        // group with the delimiter between them, so a two-take answer is
+        // never joined into one paragraph or cut to the first take; the host
+        // re-splits and runs each take through every serving filter.
         let cleanedOutput = promptKind == .instructedReply
-            ? CloudPausePromptBuilder.cleanInstructedReplyOutput(
-                raw: raw,
-                richContext: request.richContext
+            ? Self.joinedInstructedReplyTakes(
+                CloudPausePromptBuilder.cleanInstructedReplyTakes(
+                    raw: raw,
+                    richContext: request.richContext
+                )
             )
             : CloudPausePromptBuilder.cleanAndSliceCloudOutput(
                 raw: raw,
@@ -912,6 +939,13 @@ actor CloudPauseCoordinator {
             origin: .live,
             turn: turn
         ), .incomplete)
+    }
+
+    /// Cleaned instructed-reply takes as one provider text: `nil` when none
+    /// survived, otherwise the takes separated by the delimiter line.
+    static func joinedInstructedReplyTakes(_ takes: [String]) -> String? {
+        guard !takes.isEmpty else { return nil }
+        return takes.joined(separator: "\n\(CloudPausePromptBuilder.instructedReplyTakeDelimiter)\n")
     }
 
     static func buildRetrievalQuery(

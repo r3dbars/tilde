@@ -96,6 +96,11 @@ public enum DiagnosticsMetadataRedactor {
         // `instructed-reply` IME ghost-note stages (`GhostInputController`):
         // genuine model decline/filter rejection vs infrastructure/timeout failure.
         "declined-note", "unreachable-note",
+        // `instructed-reply-event`'s `kind` and `reason` (`InstructedReplyEvent`,
+        // the text-free `@@` lifecycle pulse; "failed", "timeout", and
+        // "declined" are allowlisted above), and the `refine-empty` skip
+        // reason for a steering follow-up whose previous reply scrubbed away.
+        "sent", "unreachable", "lost", "replacement-ignored", "refine-empty",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {

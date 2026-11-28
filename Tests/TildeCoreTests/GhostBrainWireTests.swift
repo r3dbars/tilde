@@ -254,3 +254,220 @@ extension GhostBrainWireTests {
         #expect(unspacedBytes <= GhostBrainRequest.maximumWireBytes)
     }
 }
+
+/// The `@@` feel's wire additions: steering (`refineText`), the text-free
+/// lifecycle event, two takes (`alternates`), progress lines, and the sounds
+/// stamp. All optional and backward-compatible in both directions.
+@Suite("Ghost brain wire: @@ feel")
+struct GhostBrainWireInstructedReplyFeelTests {
+    private let app = "com.apple.MobileSMS"
+
+    private func roundTrip<T: Codable>(_ value: T) throws -> T {
+        try JSONDecoder().decode(T.self, from: JSONEncoder().encode(value))
+    }
+
+    @Test("refineText round-trips and is valid only on a non-blank, bounded instructed reply")
+    func refineTextValidity() throws {
+        let refine = GhostBrainRequest(
+            context: "Hey Maya, ",
+            app: app,
+            requestKind: .instructedReply,
+            instruction: "shorter",
+            refineText: "Thursday works, but I'll be a little late."
+        )
+        let decoded = try roundTrip(refine)
+        #expect(decoded == refine)
+        #expect(decoded.refineText == "Thursday works, but I'll be a little late.")
+        #expect(decoded.hasValidRefineTextForKind)
+        #expect(decoded.hasValidInstructionForKind)
+
+        let fresh = GhostBrainRequest(context: "", app: app, requestKind: .instructedReply, instruction: "say yes")
+        #expect(fresh.refineText == nil)
+        #expect(fresh.hasValidRefineTextForKind)
+
+        let blank = GhostBrainRequest(
+            context: "", app: app, requestKind: .instructedReply, instruction: "shorter", refineText: "  \n"
+        )
+        #expect(!blank.hasValidRefineTextForKind)
+        let bounded = GhostBrainRequest(
+            context: "", app: app, requestKind: .instructedReply, instruction: "shorter",
+            refineText: String(repeating: "a", count: GhostBrainRequest.maximumRefineCharacters)
+        )
+        #expect(bounded.hasValidRefineTextForKind)
+        let long = GhostBrainRequest(
+            context: "", app: app, requestKind: .instructedReply, instruction: "shorter",
+            refineText: String(repeating: "a", count: GhostBrainRequest.maximumRefineCharacters + 1)
+        )
+        #expect(!long.hasValidRefineTextForKind)
+        for kind in [GhostBrainRequestKind.standard, .emptyCursor, .pauseEscalation] {
+            let other = GhostBrainRequest(context: "hi ", app: app, requestKind: kind, refineText: "hello")
+            #expect(!other.hasValidRefineTextForKind, "\(kind)")
+        }
+        // An older peer's request has no refineText at all.
+        let legacy = try JSONDecoder().decode(
+            GhostBrainRequest.self,
+            from: Data(#"{"v":1,"context":"","app":"com.apple.MobileSMS","requestKind":"instructed-reply","instruction":"say yes"}"#.utf8)
+        )
+        #expect(legacy.refineText == nil)
+        #expect(legacy.instructedReplyEvent == nil)
+    }
+
+    @Test("An instructed reply streams only when the caller opts in; standard defaults are unchanged")
+    func instructedReplyStreamingOptIn() {
+        #expect(GhostBrainRequest(context: "hi ", app: app).supportsStreamingResponses)
+        #expect(!GhostBrainRequest(context: "", app: app, requestKind: .instructedReply, instruction: "x").supportsStreamingResponses)
+        #expect(GhostBrainRequest(
+            context: "", app: app, requestKind: .instructedReply, instruction: "x", streamResponses: true
+        ).supportsStreamingResponses)
+        #expect(!GhostBrainRequest(context: "", app: app, requestKind: .emptyCursor).supportsStreamingResponses)
+    }
+
+    @Test("The fitted draft leaves room for refineText and the stream flag")
+    func fittedDraftCountsRefineText() throws {
+        let refine = String(repeating: "👍🏽", count: GhostBrainRequest.maximumRefineCharacters)
+        let instruction = String(repeating: "😀", count: GhostBrainRequest.maximumInstructionCharacters)
+        let draft = String(repeating: "😀 ", count: 1_500)
+        let fitted = GhostBrainRequest.fittedInstructedReplyDraft(
+            draft,
+            instruction: instruction,
+            app: app,
+            fieldSessionIdentifier: UUID().uuidString,
+            opportunityID: UUID().uuidString,
+            refineText: refine,
+            streamResponses: true
+        )
+        let withoutRefine = GhostBrainRequest.fittedInstructedReplyDraft(
+            draft,
+            instruction: instruction,
+            app: app,
+            fieldSessionIdentifier: UUID().uuidString,
+            opportunityID: UUID().uuidString
+        )
+        #expect(fitted.count < withoutRefine.count)
+        #expect(draft.hasSuffix(fitted))
+        let request = GhostBrainRequest(
+            context: fitted,
+            app: app,
+            fieldSessionIdentifier: UUID().uuidString,
+            opportunityID: UUID().uuidString,
+            requestKind: .instructedReply,
+            instruction: instruction,
+            refineText: refine,
+            streamResponses: true
+        )
+        #expect(try JSONEncoder().encode(request).count + 1 <= GhostBrainRequest.maximumWireBytes)
+    }
+
+    @Test("Instructed-reply events are text-free, round-trip, and validate their shape")
+    func instructedReplyEventValidity() throws {
+        let sent = InstructedReplyEvent(kind: .sent)
+        let failed = InstructedReplyEvent(kind: .failed, reason: .replacementIgnored, elapsedMilliseconds: 4_200)
+        for event in [sent, failed] {
+            let request = GhostBrainRequest(instructedReplyEvent: event)
+            let decoded = try roundTrip(request)
+            #expect(decoded == request)
+            #expect(decoded.instructedReplyEvent == event)
+            #expect(decoded.context.isEmpty)
+            #expect(decoded.app == nil)
+            #expect(decoded.instruction == nil)
+            #expect(decoded.refineText == nil)
+            #expect(decoded.streamResponses == nil)
+            #expect(event.isValid)
+        }
+        let json = String(decoding: try JSONEncoder().encode(failed), as: UTF8.self)
+        #expect(json.contains("\"replacement-ignored\""))
+
+        #expect(!InstructedReplyEvent(kind: .sent, reason: .timeout).isValid)
+        #expect(!InstructedReplyEvent(kind: .sent, elapsedMilliseconds: 10).isValid)
+        #expect(!InstructedReplyEvent(kind: .failed).isValid)
+        #expect(InstructedReplyEvent(kind: .failed, reason: .lost).isValid)
+        // The initializer clamps; a decoded out-of-range value is invalid.
+        #expect(InstructedReplyEvent(kind: .failed, reason: .timeout, elapsedMilliseconds: 9_999_999)
+            .elapsedMilliseconds == InstructedReplyEvent.maximumElapsedMilliseconds)
+        let outOfRange = try JSONDecoder().decode(
+            InstructedReplyEvent.self,
+            from: Data(#"{"kind":"failed","reason":"timeout","elapsedMilliseconds":600001}"#.utf8)
+        )
+        #expect(!outOfRange.isValid)
+        let negative = try JSONDecoder().decode(
+            InstructedReplyEvent.self,
+            from: Data(#"{"kind":"failed","reason":"timeout","elapsedMilliseconds":-1}"#.utf8)
+        )
+        #expect(!negative.isValid)
+    }
+
+    @Test("Progress lines are text-free, non-final, and carry a fixed token")
+    func progressLines() throws {
+        for step in InstructedReplyProgress.allCases {
+            let line = GhostBrainResponse.progress(step, opportunityID: "id")
+            let decoded = try roundTrip(line)
+            #expect(decoded == line)
+            #expect(decoded.outcome == .silence)
+            #expect(decoded.suggestion == nil)
+            #expect(!decoded.final)
+            #expect(decoded.progress == step.rawValue)
+            #expect(decoded.instructedReplyProgress == step)
+            #expect(decoded.opportunityID == "id")
+        }
+        #expect(InstructedReplyProgress.reading.order < InstructedReplyProgress.notes.order)
+        #expect(InstructedReplyProgress.notes.order < InstructedReplyProgress.drafting.order)
+        // A token this keyboard does not know is no progress at all, and a
+        // terminal or text-bearing line is never read as progress.
+        let unknown = GhostBrainResponse.decode(Data(#"{"outcome":"silence","final":false,"progress":"pondering"}"#.utf8))
+        #expect(unknown.instructedReplyProgress == nil)
+        let terminal = GhostBrainResponse.decode(Data(#"{"outcome":"silence","final":true,"progress":"reading"}"#.utf8))
+        #expect(terminal.instructedReplyProgress == nil)
+    }
+
+    @Test("Alternates round-trip on a terminal suggestion, bounded to one usable distinct take")
+    func alternatesRoundTrip() throws {
+        let line = GhostBrainResponse.suggestion(
+            "Thursday works, I'll be late.",
+            register: .chat,
+            source: .cloudPause,
+            alternates: ["Yes to Thursday! Running a bit behind though.", "A third take"]
+        ).stamped(opportunityID: "id", reason: .shown, generated: true)
+        #expect(line.alternates == ["Yes to Thursday! Running a bit behind though."])
+        let decoded = try roundTrip(line)
+        #expect(decoded == line)
+        #expect(decoded.usableAlternate == "Yes to Thursday! Running a bit behind though.")
+
+        #expect(GhostBrainResponse.suggestion("Hi", alternates: []).alternates == nil)
+        #expect(GhostBrainResponse.suggestion("Hi").alternates == nil)
+        #expect(GhostBrainResponse.suggestion("Hi", alternates: [" hi "]).usableAlternate == nil)
+        #expect(GhostBrainResponse.suggestion("Hi", alternates: ["   "]).usableAlternate == nil)
+        #expect(GhostBrainResponse.suggestion("Hi", alternates: ["Hey"]).withAlternates(nil).alternates == nil)
+        // A malformed alternates field never costs the suggestion itself.
+        let malformed = GhostBrainResponse.decode(Data(#"{"outcome":"suggestion","suggestion":"Hi","alternates":"oops","instructedReplySounds":"yes"}"#.utf8))
+        #expect(malformed.suggestion == "Hi")
+        #expect(malformed.alternates == nil)
+        #expect(malformed.instructedReplySounds == nil)
+    }
+
+    @Test("Every stamping keeps the new fields, and the sounds stamp rides like cloudPauseEnabled")
+    func stampingPreservesNewFields() throws {
+        let configuration = TildeEffectiveConfiguration.resolve(
+            build: .production, completionProfile: .production, modelIdentifier: "gemma-4-e2b-q4km"
+        )
+        let line = GhostBrainResponse.suggestion("Hi", alternates: ["Hey"])
+            .stamped(opportunityID: "id", reason: .shown, generated: true, generatorMilliseconds: 12)
+            .stamped(configuration: configuration, cloudPauseEnabled: true, replyLabEnabled: false, instructedReplySounds: true)
+        #expect(line.alternates == ["Hey"])
+        #expect(line.instructedReplySounds == true)
+        #expect(line.cloudPauseEnabled == true)
+        #expect(line.configurationDigest == configuration.digestSHA256)
+        #expect(line.generatorMilliseconds == 12)
+        // A later stamp without the flag keeps it.
+        #expect(line.stamped(cloudPauseEnabled: true).instructedReplySounds == true)
+        #expect(line.stamped(cloudPauseEnabled: false, instructedReplySounds: false).instructedReplySounds == false)
+        let progress = GhostBrainResponse.progress(.drafting)
+            .stamped(configuration: configuration, cloudPauseEnabled: true, instructedReplySounds: true)
+        #expect(progress.progress == "drafting")
+        #expect(!progress.final)
+        #expect(progress.instructedReplySounds == true)
+        let decoded = try roundTrip(line)
+        #expect(decoded == line)
+        // Absent from older apps: off.
+        #expect(GhostBrainResponse.decode(Data(#"{"outcome":"recorded"}"#.utf8)).instructedReplySounds == nil)
+    }
+}

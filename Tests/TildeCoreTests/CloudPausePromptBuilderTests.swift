@@ -170,3 +170,147 @@ struct CloudPausePromptBuilderTests {
         ) == " theo@example.com works")
     }
 }
+
+/// `@@` feel: a fresh instructed reply asks for two takes, a steering
+/// follow-up rewrites one message, and the take splitter never costs the
+/// writer a message because the delimiter was missing.
+@Suite("Cloud pause prompt builder: @@ takes and steering")
+struct CloudPausePromptBuilderTakesTests {
+    private let scene = ScreenScene.Scene(
+        mode: .replying,
+        conversationTurns: [
+            ScreenScene.ConversationTurn(speaker: .other, text: "Are you still up for Thursday?"),
+        ],
+        referenceSnippets: [],
+        windowTitle: "Maya"
+    )
+
+    @Test("A fresh instructed reply asks for two clearly different takes around the delimiter, still best-attempt")
+    func freshAsksForTwoTakes() {
+        let prompt = CloudPausePromptBuilder.build(
+            requestKind: .instructedReply,
+            textBeforeCursor: "",
+            register: .chat,
+            scene: scene,
+            instruction: "tell her thursday works"
+        )
+        #expect(prompt.systemInstructions.contains("Write TWO clearly different versions of the message"))
+        #expect(prompt.systemInstructions.contains("a line containing only ==="))
+        #expect(prompt.systemInstructions.contains("Always write your best message following the Instruction"))
+        #expect(!prompt.systemInstructions.contains("<no_suggestion>"))
+        #expect(prompt.userPrompt.hasSuffix("Return ONLY two clearly different versions of the message text to insert after Draft, with a line containing only === between them:"))
+        #expect(!prompt.userPrompt.contains("PreviousMessage"))
+        #expect(CloudPausePromptBuilder.instructedReplyTakeDelimiter == "===")
+    }
+
+    @Test("A steering follow-up rewrites the scrubbed previous message as one take, after the draft")
+    func refineRewritesOneMessage() throws {
+        for rich in [false, true] {
+            let prompt = CloudPausePromptBuilder.build(
+                requestKind: .instructedReply,
+                textBeforeCursor: "Hey Maya, ",
+                register: .chat,
+                scene: scene,
+                instruction: "shorter",
+                refineText: "Thursday works, mail me at maya@example.com, key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+                richContext: rich
+            )
+            let system = prompt.systemInstructions
+            #expect(system.contains("You rewrite the exact message the user will send."))
+            #expect(system.contains("PreviousMessage is the message you just wrote for the writer."))
+            #expect(system.contains("Always write your best rewrite following the Instruction"))
+            #expect(!system.contains("TWO clearly different versions"))
+            #expect(!system.contains("<no_suggestion>"))
+            let user = prompt.userPrompt
+            let draft = try #require(user.range(of: "Draft: \"Hey Maya, \""))
+            let previous = try #require(user.range(of: "PreviousMessage (the message you just wrote for the writer): \""))
+            let instruction = try #require(user.range(of: "Instruction: \"shorter\""))
+            #expect(draft.lowerBound < previous.lowerBound)
+            #expect(previous.lowerBound < instruction.lowerBound)
+            #expect(user.hasSuffix("Rewrite the whole PreviousMessage following Instruction. Return ONLY the rewritten message text to insert after Draft:"))
+            #expect(!user.contains("==="))
+            // Scrubbed exactly like the instruction: secrets always gone,
+            // the email only kept under rich context.
+            #expect(!user.contains("sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"))
+            #expect(user.contains("maya@example.com") == rich)
+            #expect(user.contains("Conversation:"))
+        }
+    }
+
+    @Test("Takes split on a line of only === and keep their order; a missing delimiter is one take")
+    func splitTakes() {
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "Thursday works, I'll be late.\n===\nYes to Thursday! Running behind though."
+        ) == ["Thursday works, I'll be late.", "Yes to Thursday! Running behind though."])
+        // Tolerant forms: surrounding blank lines, spaces, longer rules.
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "First take.\n\n  =====  \n\nSecond take.\n"
+        ) == ["First take.", "Second take."])
+        // No delimiter, or a blank-line paragraph break: exactly one take.
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes("Just one message.") == ["Just one message."])
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes("Line one.\n\nLine two.") == ["Line one.\n\nLine two."])
+        // "==" inline or as part of text is not a delimiter.
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes("a == b\n==") == ["a == b\n=="])
+        // Blank segments are skipped; labels go only when there really are takes.
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "===\nVersion 1: Sounds good.\n===\n\n===\nOption B: Works for me."
+        ) == ["Sounds good.", "Works for me."])
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes("Option A: we go Thursday.") == ["Option A: we go Thursday."])
+        // At most four segments are considered.
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            (1...6).map { "Take \($0) text" }.joined(separator: "\n===\n")
+        ).count == CloudPausePromptBuilder.maxInstructedReplyTakeSegments)
+    }
+
+    @Test("Reasoning and an outer code fence are removed before splitting, so a delimiter inside reasoning never becomes a take")
+    func splitStripsReasoningAndFence() {
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "<think>plan\n===\nmore plan</think>Sounds good.\n===\nWorks for me."
+        ) == ["Sounds good.", "Works for me."])
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "```\nSounds good.\n===\nWorks for me.\n```"
+        ) == ["Sounds good.", "Works for me."])
+    }
+
+    @Test("Each take is cleaned on its own; a failing take is dropped, not joined")
+    func cleanTakes() {
+        #expect(CloudPausePromptBuilder.cleanInstructedReplyTakes(
+            raw: "\"Thursday works.\"\n===\nMessage: Yes,\nThursday!"
+        ) == ["Thursday works.", "Yes, Thursday!"])
+        #expect(CloudPausePromptBuilder.cleanInstructedReplyTakes(
+            raw: "<no_suggestion>\n===\nThursday works."
+        ) == ["Thursday works."])
+        #expect(CloudPausePromptBuilder.cleanInstructedReplyTakes(
+            raw: "Sure, ⟨redacted:email⟩ works\n===\nThursday works."
+        ) == ["Thursday works."])
+        #expect(CloudPausePromptBuilder.cleanInstructedReplyTakes(raw: "<no_suggestion>").isEmpty)
+        // The single-reply cleaner still joins lines (and would join takes).
+        #expect(CloudPausePromptBuilder.cleanInstructedReplyOutput(raw: "One.\n===\nTwo.") == "One. === Two.")
+    }
+
+    @Test("Conversation inclusion matches what the prompt really carries")
+    func includesConversation() {
+        #expect(CloudPausePromptBuilder.includesConversation(scene: scene))
+        #expect(!CloudPausePromptBuilder.includesConversation(scene: nil))
+        #expect(!CloudPausePromptBuilder.includesConversation(scene: ScreenScene.Scene(
+            mode: .composing, conversationTurns: [], referenceSnippets: [], windowTitle: "New Message"
+        )))
+        #expect(!CloudPausePromptBuilder.includesConversation(scene: ScreenScene.Scene(
+            mode: .replying, conversationTurns: [], referenceSnippets: [], windowTitle: "Maya"
+        )))
+        #expect(!CloudPausePromptBuilder.includesConversation(scene: ScreenScene.Scene(
+            mode: .referencing, conversationTurns: [], referenceSnippets: ["Release notes"], windowTitle: nil
+        )))
+        // A turn that scrubs to nothing is not a conversation in the prompt.
+        let onlySecret = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: "maya@example.com")],
+            referenceSnippets: [],
+            windowTitle: nil
+        )
+        let built = CloudPausePromptBuilder.build(
+            requestKind: .instructedReply, textBeforeCursor: "", register: .chat, scene: onlySecret, instruction: "x"
+        )
+        #expect(CloudPausePromptBuilder.includesConversation(scene: onlySecret) == built.userPrompt.contains("Conversation:"))
+    }
+}
