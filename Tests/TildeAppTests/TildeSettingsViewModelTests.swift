@@ -170,6 +170,8 @@ struct TildeSettingsViewModelTests {
         #expect(model.cloudPauseThinkerExplanation.contains("Codex"))
         #expect(model.cloudPauseThinkerExplanation.contains("Transcripted"))
         #expect(model.cloudPauseThinkerExplanation.contains("500 ms"))
+        #expect(model.cloudPauseThinkerExplanation.contains("background reply preparation"))
+        #expect(model.cloudPauseThinkerExplanation.contains("unanswered incoming message"))
         #expect(model.cloudPauseThinkerExplanation.contains("Secure Input"))
 
         model.setCloudPauseThinkerEnabled(true)
@@ -177,6 +179,8 @@ struct TildeSettingsViewModelTests {
         #expect(settings.cloudPauseThinkerEnabled)
         #expect(model.privacySummaryText.contains("Cloud Pause Thinker"))
         #expect(model.privacySummaryText.contains("Gemini 4 Hydrogen"))
+        #expect(model.privacySummaryText.contains("background reply preparation"))
+        #expect(model.privacySummaryText.contains("unanswered incoming message"))
         #expect(observedCallbacks == [true])
         #expect(observedNotifications == [true])
 

@@ -332,6 +332,36 @@ struct CompletionOutputCleanerTests {
                 == " Check with Dr. Smith at 3.5pm about e.g. the Redis port. Let's hold until Tuesday."
         )
 
+        // "no." is a real sentence ending, not an abbreviation, so sentence 3 never leaks.
+        let noEndingReply = "Not yet, no. Let's hold until Tuesday. Extra third sentence drops."
+        let noEndingOutcome = emptyCursorCleaner.clean(noEndingReply, after: nil)
+        #expect(
+            noEndingOutcome.result.suggestion?.visibleText
+                == " Not yet, no. Let's hold until Tuesday."
+        )
+        #expect(noEndingOutcome.visibleTextIsSettled)
+
+        // When 2 sentences exceed the 32-word cap, cleanly fall back to sentence 1 instead of
+        // cutting sentence 2 mid-clause.
+        let tooManyWordsTwoSentences = "Staging Redis moved to port 6380 in us-west yesterday afternoon. Let's hold the production release until Tuesday morning after QA finishes all the integration checks and confirms every single staging service is completely green across every region today."
+        let wordFallbackOutcome = emptyCursorCleaner.clean(tooManyWordsTwoSentences, after: nil)
+        #expect(
+            wordFallbackOutcome.result.suggestion?.visibleText
+                == " Staging Redis moved to port 6380 in us-west yesterday afternoon."
+        )
+        #expect(wordFallbackOutcome.visibleTextIsSettled)
+
+        // When 2 sentences fit in <=32 words but exceed the 240-char cap, cleanly fall back to sentence 1.
+        let tooManyCharsTwoSentences = "Staging infrastructure configuration completed successfully yesterday afternoon. Verification documentation extraordinarily comprehensive internationalization benchmarking synchronization characterization responsibilities observability troubleshooting."
+        #expect(tooManyCharsTwoSentences.split(whereSeparator: \.isWhitespace).count <= 32)
+        #expect(tooManyCharsTwoSentences.count > CloudPausePolicy.emptyCursorMaximumVisibleCharacters)
+        let charFallbackOutcome = emptyCursorCleaner.clean(tooManyCharsTwoSentences, after: nil)
+        #expect(
+            charFallbackOutcome.result.suggestion?.visibleText
+                == " Staging infrastructure configuration completed successfully yesterday afternoon."
+        )
+        #expect(charFallbackOutcome.visibleTextIsSettled)
+
         // Explicit 1-sentence cap clips after the first sentence.
         let oneSentenceCleaner = CompletionOutputCleaner(maxVisibleWords: 20, maxSentences: 1)
         #expect(

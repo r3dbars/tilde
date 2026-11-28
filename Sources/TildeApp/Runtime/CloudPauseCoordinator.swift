@@ -30,6 +30,7 @@ actor CloudPauseCoordinator {
     static let maxRetrievalQueryCharacters = 600
 
     private let isEnabled: @Sendable () -> Bool
+    private let screenMemoryEnabled: @Sendable () -> Bool
     private let backendProvider: (@Sendable () -> CloudPauseBackendChoice)?
     private let memoryStore: LocalTranscriptedMemoryStore
     private let clientFactory: @Sendable (CloudPauseBackendChoice) -> any CloudPauseCompletionServing
@@ -44,6 +45,9 @@ actor CloudPauseCoordinator {
     private var backendSwitchGeneration: UInt64 = 0
     private var retiringTask: Task<Void, Never>?
     private var retiringTaskID: UInt64 = 0
+    private var activeLiveTurnCount = 0
+    private var activeJoinedReadAheadCount = 0
+    private var readAheadEpoch: UInt64 = 0
 
     // Strictly memory-only read-ahead state (never persisted to disk).
     private var cachedReadAhead: (
@@ -62,6 +66,7 @@ actor CloudPauseCoordinator {
 
     init(
         isEnabled: @escaping @Sendable () -> Bool,
+        screenMemoryEnabled: @escaping @Sendable () -> Bool = { true },
         backendProvider: (@Sendable () -> CloudPauseBackendChoice)? = nil,
         memoryStore: LocalTranscriptedMemoryStore,
         clientFactory: @escaping @Sendable (CloudPauseBackendChoice) -> any CloudPauseCompletionServing,
@@ -71,6 +76,7 @@ actor CloudPauseCoordinator {
         diagnostics: DiagnosticsLog = .shared
     ) {
         self.isEnabled = isEnabled
+        self.screenMemoryEnabled = screenMemoryEnabled
         self.backendProvider = backendProvider
         self.memoryStore = memoryStore
         self.clientFactory = clientFactory
@@ -85,6 +91,7 @@ actor CloudPauseCoordinator {
 
     init(
         isEnabled: @escaping @Sendable () -> Bool,
+        screenMemoryEnabled: @escaping @Sendable () -> Bool = { true },
         memoryStore: LocalTranscriptedMemoryStore,
         codexClient: any CloudPauseCompletionServing,
         turnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultTurnTimeoutNanoseconds,
@@ -93,6 +100,7 @@ actor CloudPauseCoordinator {
         diagnostics: DiagnosticsLog = .shared
     ) {
         self.isEnabled = isEnabled
+        self.screenMemoryEnabled = screenMemoryEnabled
         self.backendProvider = { .codexSol }
         self.memoryStore = memoryStore
         self.clientFactory = { _ in codexClient }
@@ -119,6 +127,7 @@ actor CloudPauseCoordinator {
     }
 
     private func clearReadAheadState() {
+        readAheadEpoch &+= 1
         inFlightReadAhead?.task.cancel()
         inFlightReadAhead = nil
         cachedReadAhead = nil
@@ -271,13 +280,16 @@ actor CloudPauseCoordinator {
             await waitForRetiringTasks()
         }
 
+        clearReadAheadState()
         guard backendSwitchGeneration == switchGen else { return }
         guard isEnabled() else {
             await retireActiveClient()
+            clearReadAheadState()
             return
         }
 
         await startIfEnabled()
+        clearReadAheadState()
     }
 
     func stop() async {
@@ -285,6 +297,7 @@ actor CloudPauseCoordinator {
         _ = enqueueRetireActiveClient()
         await memoryStore.stopAndClearMemoryCache()
         await retireActiveClient()
+        clearReadAheadState()
     }
 
     /// Bounded synchronous quit-time teardown used by `AppDelegate.applicationWillTerminate`.
@@ -302,6 +315,7 @@ actor CloudPauseCoordinator {
         _ = enqueueRetireActiveClient()
         await memoryStore.deleteIndex()
         await retireActiveClient()
+        clearReadAheadState()
     }
 
     /// Speculatively prefetches an empty-cursor reply for an actionable
@@ -311,6 +325,15 @@ actor CloudPauseCoordinator {
     func prefetchEmptyCursorIfNeeded(_ request: CloudPauseRequest) async {
         guard isEnabled() else {
             clearReadAheadState()
+            return
+        }
+        guard screenMemoryEnabled() else {
+            clearReadAheadState()
+            recordReadAheadOutcome("skipped")
+            return
+        }
+        guard activeLiveTurnCount == 0, activeJoinedReadAheadCount == 0 else {
+            recordReadAheadOutcome("skipped")
             return
         }
         guard request.kind == .emptyCursor,
@@ -357,6 +380,7 @@ actor CloudPauseCoordinator {
         }
 
         let token = UUID()
+        let epoch = readAheadEpoch
         lastPrefetchedSceneKey = (key: sceneKey, atNanos: now)
         recordReadAheadOutcome("started")
 
@@ -375,7 +399,8 @@ actor CloudPauseCoordinator {
                 prefetchRequest,
                 expectedBackend: backend,
                 sceneKey: sceneKey,
-                token: token
+                token: token,
+                epoch: epoch
             )
         }
         inFlightReadAhead = (
@@ -390,13 +415,15 @@ actor CloudPauseCoordinator {
         _ request: CloudPauseRequest,
         expectedBackend: CloudPauseBackendChoice,
         sceneKey: String,
-        token: UUID
+        token: UUID,
+        epoch: UInt64
     ) async -> CloudPauseProviderResponse? {
         let response = await executeCloudTurn(
             request,
             promptKind: .emptyCursor,
             useStandbyScope: true,
-            requiredBackend: expectedBackend
+            requiredBackend: expectedBackend,
+            expectedReadAheadEpoch: epoch
         )
 
         let tokenMatches = (inFlightReadAhead?.token == token)
@@ -405,6 +432,8 @@ actor CloudPauseCoordinator {
         }
 
         guard isEnabled(),
+              screenMemoryEnabled(),
+              readAheadEpoch == epoch,
               !Task.isCancelled,
               activeBackend == expectedBackend,
               tokenMatches,
@@ -428,6 +457,7 @@ actor CloudPauseCoordinator {
         }
 
         let promptKind: CloudPauseRequestKind
+        var emptyCursorSceneKey: String?
         switch request.kind {
         case .emptyCursor:
             promptKind = .emptyCursor
@@ -441,8 +471,9 @@ actor CloudPauseCoordinator {
                 }
                 return Self.makeReadAheadSceneKey(appBundleIdentifier: app, scene: scene)
             }()
+            emptyCursorSceneKey = sceneKey
 
-            if let sceneKey {
+            if screenMemoryEnabled(), let sceneKey {
                 // 1. Instant cache hit (~0 ms).
                 if let cached = cachedReadAhead,
                    cached.sceneKey == sceneKey,
@@ -457,6 +488,8 @@ actor CloudPauseCoordinator {
                 if let inFlight = inFlightReadAhead,
                    inFlight.sceneKey == sceneKey,
                    inFlight.backend == backend {
+                    activeJoinedReadAheadCount += 1
+                    defer { activeJoinedReadAheadCount -= 1 }
                     recordReadAheadOutcome("joined")
                     let joinedTask = inFlight.task
                     let joinedResponse = await withTaskCancellationHandler {
@@ -464,8 +497,9 @@ actor CloudPauseCoordinator {
                     } onCancel: {
                         joinedTask.cancel()
                     }
-                    guard isEnabled(), !Task.isCancelled, desiredBackend() == backend else {
+                    guard isEnabled(), screenMemoryEnabled(), !Task.isCancelled, desiredBackend() == backend else {
                         if !isEnabled() { await stop() }
+                        if !screenMemoryEnabled() { clearReadAheadState() }
                         return nil
                     }
                     if cachedReadAhead?.sceneKey == sceneKey,
@@ -476,31 +510,32 @@ actor CloudPauseCoordinator {
                 }
             }
 
-            // 3. Cache miss: cancel any stale read-ahead for a different scene/backend.
-            if let staleInFlight = inFlightReadAhead {
-                staleInFlight.task.cancel()
-                inFlightReadAhead = nil
-            }
-            if let cached = cachedReadAhead,
-               cached.sceneKey != sceneKey
-                   || cached.backend != backend
-                   || !isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
-                cachedReadAhead = nil
-            }
-
         case .pauseEscalation:
             guard !request.scrubbedContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return nil
-            }
-            // Cancel any in-flight read-ahead immediately so active mid-sentence pause has full priority.
-            if let staleInFlight = inFlightReadAhead {
-                staleInFlight.task.cancel()
-                inFlightReadAhead = nil
             }
             promptKind = .pauseEscalation
 
         case .standard:
             return nil
+        }
+
+        // Guard active live turns BEFORE cancelling/superseding read-ahead or touching
+        // `activeClient` so background read-ahead can never abort an active user turn.
+        activeLiveTurnCount += 1
+        defer { activeLiveTurnCount -= 1 }
+
+        if let staleInFlight = inFlightReadAhead {
+            staleInFlight.task.cancel()
+            inFlightReadAhead = nil
+        }
+        if promptKind == .emptyCursor,
+           let cached = cachedReadAhead,
+           !screenMemoryEnabled()
+               || cached.sceneKey != emptyCursorSceneKey
+               || cached.backend != desiredBackend()
+               || !isWithinReadAheadTTL(cached.createdAtNanos, now: nowNanoseconds()) {
+            cachedReadAhead = nil
         }
 
         return await executeCloudTurn(
@@ -515,8 +550,17 @@ actor CloudPauseCoordinator {
         _ request: CloudPauseRequest,
         promptKind: CloudPauseRequestKind,
         useStandbyScope: Bool,
-        requiredBackend: CloudPauseBackendChoice?
+        requiredBackend: CloudPauseBackendChoice?,
+        expectedReadAheadEpoch: UInt64? = nil
     ) async -> CloudPauseProviderResponse? {
+        if let expectedReadAheadEpoch {
+            guard activeLiveTurnCount == 0,
+                  screenMemoryEnabled(),
+                  readAheadEpoch == expectedReadAheadEpoch else {
+                return nil
+            }
+        }
+
         let retrievalQuery = Self.buildRetrievalQuery(
             context: request.scrubbedContext,
             scene: request.scrubbedScene
@@ -528,6 +572,13 @@ actor CloudPauseCoordinator {
         guard isEnabled(), !Task.isCancelled else {
             if !isEnabled() { await stop() }
             return nil
+        }
+        if let expectedReadAheadEpoch {
+            guard activeLiveTurnCount == 0,
+                  screenMemoryEnabled(),
+                  readAheadEpoch == expectedReadAheadEpoch else {
+                return nil
+            }
         }
 
         let memories: [RetrievedMemorySnippet]
@@ -543,6 +594,13 @@ actor CloudPauseCoordinator {
         guard isEnabled(), !Task.isCancelled else {
             if !isEnabled() { await stop() }
             return nil
+        }
+        if let expectedReadAheadEpoch {
+            guard activeLiveTurnCount == 0,
+                  screenMemoryEnabled(),
+                  readAheadEpoch == expectedReadAheadEpoch else {
+                return nil
+            }
         }
 
         // Keep the local Transcripted index fresh opportunistically without
@@ -598,6 +656,16 @@ actor CloudPauseCoordinator {
             }
             return nil
         }
+        if let expectedReadAheadEpoch {
+            guard activeLiveTurnCount == 0,
+                  screenMemoryEnabled(),
+                  readAheadEpoch == expectedReadAheadEpoch else {
+                if client !== activeClient {
+                    await client.stop()
+                }
+                return nil
+            }
+        }
         let result = await client.complete(
             prompt: prompt,
             timeoutNanoseconds: turnTimeoutNanoseconds,
@@ -615,6 +683,12 @@ actor CloudPauseCoordinator {
               activeBackend == usedBackend else {
             await client.stop()
             return nil
+        }
+        if let expectedReadAheadEpoch {
+            guard screenMemoryEnabled(),
+                  readAheadEpoch == expectedReadAheadEpoch else {
+                return nil
+            }
         }
         guard !Task.isCancelled,
               result.outcome == .completed,

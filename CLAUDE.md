@@ -14,8 +14,8 @@ through the user's selected local authenticated CLI subscription
 (`antigravity`/`agy acp` for Google Gemini 4 Hydrogen [default] / Neon, or
 `codex app-server` for OpenAI GPT-6.2 Sol) on empty-cursor / 500ms-pause
 fallbacks (with owner-approved 250ms speculative pause prefetch behind a strict
-500ms pause/reveal gate, and opt-in memory-only empty-cursor read-ahead
-prefetch when Screen Memory detects an actionable unanswered incoming thread —
+500ms pause/reveal gate, and memory-only empty-cursor read-ahead prefetch when
+Screen Memory is ON and detects an actionable unanswered incoming thread —
 never persisted to disk and cleared immediately on toggle-off, backend switch,
 Screen Memory off, or memory-index delete): (1) locally scrubbed text before
 cursor in

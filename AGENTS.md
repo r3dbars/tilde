@@ -30,11 +30,11 @@ safer, or simpler.
   CLI subscription (`antigravity`/`agy acp` for Google Gemini 4 Hydrogen
   [default] or Gemini 4 Neon, or `codex app-server` for OpenAI GPT-6.2 Sol) on
   empty-cursor / 500ms-pause fallbacks (with owner-approved 250ms speculative
-  pause prefetch behind a strict 500ms pause/reveal gate, and opt-in
-  empty-cursor read-ahead prefetch in the background when Screen Memory detects
-  an actionable unanswered incoming thread — stored strictly in a memory-only
-  cache, never persisted to disk, and cleared immediately on toggle-off,
-  backend switch, Screen Memory off, or memory-index delete):
+  pause prefetch behind a strict 500ms pause/reveal gate, and
+  empty-cursor read-ahead prefetch in the background when Screen Memory is ON
+  and detects an actionable unanswered incoming thread — stored strictly in a
+  memory-only cache, never persisted to disk, and cleared immediately on
+  toggle-off, backend switch, Screen Memory off, or memory-index delete):
   1. locally scrubbed text before cursor in the focused field,
   2. locally scrubbed active screen scene/conversation context (only when
      Screen Memory is ON and neither sensitive nor excluded), and
@@ -86,9 +86,9 @@ safer, or simpler.
   before cursor and top-K locally scrubbed on-device Transcripted memory
   snippets on empty-cursor / 500ms-pause fallbacks (with owner-approved 250ms
   speculative pause prefetch behind a strict 500ms pause/reveal gate, and
-  opt-in memory-only empty-cursor read-ahead prefetch on actionable unanswered
-  incoming threads, strictly subject to all Secure Input, excluded-app,
-  `SecretRules`, and Personal-History-never-sent gates); while
+  memory-only empty-cursor read-ahead prefetch on actionable unanswered
+  incoming threads, strictly subject to Screen Memory ON and all Secure Input,
+  excluded-app, `SecretRules`, and Personal-History-never-sent gates); while
   Cloud Pause Thinker is
   OFF (the default, and the mode exercised by the loopback-only release egress
   proof), zero cloud subprocesses launch and zero user-derived network egress

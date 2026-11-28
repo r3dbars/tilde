@@ -257,10 +257,11 @@ public enum CloudPausePolicy {
     /// Deterministic SHA-256 scene fingerprint for memory-only empty-cursor
     /// read-ahead caching.
     ///
-    /// Hashes `appBundleIdentifier`, normalized `windowTitle`, and the last 4
-    /// non-empty conversation turns (`speaker` + trimmed text). Returns `nil`
-    /// when `appBundleIdentifier` is empty, `scene.mode != .replying`, or
-    /// `scene.conversationTurns` has no non-empty turns. Never returns raw text.
+    /// Hashes `appBundleIdentifier`, normalized `windowTitle`, the last 4
+    /// non-empty conversation turns (`speaker` + trimmed text), and normalized
+    /// non-empty `referenceSnippets`. Returns `nil` when `appBundleIdentifier`
+    /// is empty, `scene.mode != .replying`, or `scene.conversationTurns` has no
+    /// non-empty turns. Never returns raw text.
     public static func emptyCursorSceneKey(
         appBundleIdentifier: String,
         scene: ScreenScene.Scene
@@ -281,6 +282,12 @@ public enum CloudPausePolicy {
         let normalizedTitle = (scene.windowTitle ?? "")
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
+        let normalizedSnippets: [String] = scene.referenceSnippets.compactMap { snippet in
+            let collapsed = snippet
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+            return collapsed.isEmpty ? nil : collapsed
+        }
 
         var hasher = SHA256()
         func feedField(_ value: String) {
@@ -292,9 +299,15 @@ public enum CloudPausePolicy {
 
         feedField(normalizedApp)
         feedField(normalizedTitle)
-        for turn in nonEmptyTurns.suffix(4) {
+        let recentTurns = Array(nonEmptyTurns.suffix(4))
+        feedField("turns:\(recentTurns.count)")
+        for turn in recentTurns {
             feedField(turn.speaker.rawValue)
             feedField(turn.text)
+        }
+        feedField("refs:\(normalizedSnippets.count)")
+        for snippet in normalizedSnippets {
+            feedField(snippet)
         }
 
         let digest = hasher.finalize()

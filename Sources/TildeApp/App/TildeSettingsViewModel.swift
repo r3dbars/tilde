@@ -369,12 +369,12 @@ final class TildeSettingsViewModel: ObservableObject {
     }
 
     var cloudPauseThinkerExplanation: String {
-        "Off by default (100% local). When on, uses your selected local Antigravity (Google Gemini 4 Hydrogen / Neon) or Codex (OpenAI) subscription + local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Scrubs secrets locally, never sends Personal History, and always honors Secure Input and ignored apps."
+        "Off by default (100% local). When on, uses your selected local Antigravity (Google Gemini 4 Hydrogen / Neon) or Codex (OpenAI) subscription + local Transcripted embeddings on empty actionable replies, 500 ms silent pauses, and background reply preparation when an unanswered incoming message is on screen. Scrubs secrets locally, never sends Personal History, and always honors Secure Input and ignored apps."
     }
 
     var privacySummaryText: String {
         cloudPauseThinkerEnabled
-            ? "Fast typing stays 100% on this Mac. Optional Cloud Pause Thinker is on (\(cloudPauseBackend.displayName)): redacted context is sent through your selected local Antigravity / Codex subscription only on empty actionable replies and 500 ms silent pauses."
+            ? "Fast typing stays 100% on this Mac. Optional Cloud Pause Thinker is on (\(cloudPauseBackend.displayName)): redacted context is sent through your selected local Antigravity / Codex subscription on empty actionable replies, 500 ms silent pauses, and background reply preparation when an unanswered incoming message is on screen."
             : "Your screen, writing, and learning stay on this Mac."
     }
 

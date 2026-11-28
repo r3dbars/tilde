@@ -1671,6 +1671,232 @@ struct HybridCloudPauseIntegrationTests {
         #expect((response.suggestion?.split(whereSeparator: \.isWhitespace).count ?? 0) == 22)
         #expect(response.source == TextFreeCandidateSource.cloudPause.rawValue)
     }
+
+    @Test("17. Read-ahead skips while a live user turn is in flight and never aborts or duplicates the live call")
+    func readAheadNeverAbortsLiveUserTurn() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let enabled = AtomicBoolBox(true)
+        let entered = SwitchAsyncSignal()
+        let release = SwitchAsyncSignal()
+        let spyClient = ReadAheadSpyClient(replyText: "Live user turn completed intact.")
+        await spyClient.armNextComplete(entered: entered, release: release)
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { enabled.current },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let liveScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Can you confirm the Friday rollout time?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #rollout"
+        )
+        let liveReq = CloudPauseRequest(
+            kind: .pauseEscalation,
+            scrubbedContext: "We can ship ",
+            register: .chat,
+            scrubbedScene: liveScene,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+        let readAheadScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Different thread asking about staging Redis?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #infra"
+        )
+        let readAheadReq = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: readAheadScene,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: nil
+        )
+
+        // Start a suspended live complete(...) turn.
+        let liveTask = Task { await coordinator.complete(liveReq) }
+        await entered.wait()
+        #expect(await spyClient.completeCount == 1)
+
+        // Invoke read-ahead while the live turn is actively in flight -> MUST skip without touching client!
+        await coordinator.prefetchEmptyCursorIfNeeded(readAheadReq)
+        #expect(await !coordinator.hasInFlightReadAheadForTesting)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+        #expect(await spyClient.completeCount == 1)
+        #expect(await spyClient.cancelledCount == 0)
+
+        // Release live turn -> completes cleanly with non-nil suggestion and 1 total client call.
+        await release.signal()
+        let liveResponse = await liveTask.value
+        #expect(liveResponse?.text == "Live user turn completed intact.")
+        #expect(await spyClient.completeCount == 1)
+        #expect(await spyClient.cancelledCount == 0)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+    }
+
+    @Test("18. Screen Memory OFF + wipe race prevents caching stale read-ahead and blocks subsequent read-ahead cloud calls")
+    func screenMemoryOffAndWipeRacePreventsCachingAndFutureCalls() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let enabled = AtomicBoolBox(true)
+        let screenMemoryEnabled = AtomicBoolBox(true)
+        let entered1 = SwitchAsyncSignal()
+        let release1 = SwitchAsyncSignal()
+        let spyClient = ReadAheadSpyClient(replyText: "Should never be cached after Screen Memory OFF.")
+        await spyClient.armNextComplete(entered: entered1, release: release1)
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { enabled.current },
+            screenMemoryEnabled: { screenMemoryEnabled.current },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Can you share the staging port?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #infra"
+        )
+        let req = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: scene,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+
+        // 1. Start read-ahead and suspend it inside client.complete().
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        await entered1.wait()
+        #expect(await spyClient.completeCount == 1)
+        #expect(await coordinator.hasInFlightReadAheadForTesting)
+
+        // 2. Flip Screen Memory OFF and wipe cache while read-ahead is in flight.
+        screenMemoryEnabled.current = false
+        await coordinator.clearReadAheadCache()
+        #expect(await !coordinator.hasInFlightReadAheadForTesting)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        // Release the suspended turn -> MUST NOT populate cachedReadAhead.
+        await release1.signal()
+        await coordinator.waitForInFlightReadAhead()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        // 3. Subsequent prefetch while Screen Memory is OFF makes ZERO additional cloud calls.
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await spyClient.completeCount == 1)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        // 4. Epoch race: turn Screen Memory back ON, start a read-ahead, wipe it + toggle OFF->ON
+        //    before the pre-wipe call returns -> stale pre-wipe result MUST NOT populate cache!
+        screenMemoryEnabled.current = true
+        let entered2 = SwitchAsyncSignal()
+        let release2 = SwitchAsyncSignal()
+        await spyClient.armNextComplete(entered: entered2, release: release2)
+
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        await entered2.wait()
+        #expect(await spyClient.completeCount == 2)
+
+        screenMemoryEnabled.current = false
+        await coordinator.clearReadAheadCache()
+        screenMemoryEnabled.current = true
+        await release2.signal()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+    }
+
+    @Test("19. Cancelling a complete(.emptyCursor) joined onto an in-flight read-ahead cancels cleanly and returns nil promptly")
+    func cancelledJoinedEmptyCursorReturnsNilPromptly() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let enabled = AtomicBoolBox(true)
+        let entered = SwitchAsyncSignal()
+        let release = SwitchAsyncSignal()
+        let spyClient = ReadAheadSpyClient(replyText: "Cancelled joined reply should never return.")
+        await spyClient.armNextComplete(entered: entered, release: release)
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { enabled.current },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Are we still on for the demo?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #demo"
+        )
+        let req = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: scene,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+
+        // Start read-ahead and wait until it is suspended in client.complete().
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        await entered.wait()
+        #expect(await spyClient.completeCount == 1)
+
+        // Join from complete(.emptyCursor), then cancel the caller task immediately.
+        let joinTask = Task { await coordinator.complete(req) }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await spyClient.completeCount == 1)
+
+        joinTask.cancel()
+        let result = await joinTask.value
+        #expect(result == nil)
+        #expect(await spyClient.completeCount == 1)
+        #expect(await spyClient.cancelledCount >= 1)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+    }
 }
 
 private final class AtomicUInt64Box: @unchecked Sendable {

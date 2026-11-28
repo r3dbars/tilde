@@ -222,6 +222,16 @@ public struct CompletionOutputCleaner: Sendable {
                 continuation = sentenceBounded
                 truncatedBySentenceCap = true
             }
+            if maxSentences == 2,
+               capHasBitten(continuation) {
+                let firstSentence = truncatingToMaxSentences(continuation, limit: 1)
+                if firstSentence != continuation,
+                   !firstSentence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   !capHasBitten(firstSentence) {
+                    continuation = firstSentence
+                    truncatedBySentenceCap = true
+                }
+            }
         }
 
         return CompletionCleanOutcome(
@@ -237,7 +247,7 @@ public struct CompletionOutputCleaner: Sendable {
 
     private static let sentenceAbbreviations: Set<String> = [
         "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
-        "e.g", "i.e", "approx", "est", "inc", "ltd", "fig", "no", "a.m", "p.m", "u.s", "u.k",
+        "e.g", "i.e", "approx", "est", "inc", "ltd", "fig", "a.m", "p.m", "u.s", "u.k",
     ]
     private static let sentenceClosers: Set<Character> = [
         "\"", "'", "\u{201D}", "\u{2019}", ")", "]",

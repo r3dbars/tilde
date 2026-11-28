@@ -132,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hasInitializedCloudPauseCoordinator = true
         return CloudPauseCoordinator(
             isEnabled: Self.cloudPauseGate,
+            screenMemoryEnabled: Self.screenMemoryToggleGate,
             backendProvider: Self.cloudPauseBackend,
             memoryStore: LocalTranscriptedMemoryStore(
                 embeddingClient: LocalLlamaEmbeddingClient(
@@ -233,18 +234,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Strict fail-closed empty-cursor read-ahead prefetch hook fired from
-    /// `prewarmFreshSceneIfAvailable` ONLY in `.production` mode. Never
-    /// instantiates `cloudPauseCoordinator` and performs zero work when
-    /// `CloudPauseThinkerEnabled == false` (the default), when Screen Memory
-    /// or Screen Recording permission is unavailable, during Secure Event
-    /// Input, on excluded apps, or on sensitive/prompt-injection/suppressed/
-    /// non-actionable scenes.
+    /// `prewarmFreshSceneIfAvailable` ONLY in `.production` mode. When Cloud
+    /// Pause Thinker is ON and all privacy/actionability gates pass, this
+    /// dispatches to `cloudPauseCoordinator.prefetchEmptyCursorIfNeeded(_:)`.
+    /// Never instantiates `cloudPauseCoordinator` and performs zero work while
+    /// `CloudPauseThinkerEnabled == false` (the default), in `.releaseProof`
+    /// mode, when Screen Memory or Screen Recording permission is unavailable,
+    /// during Secure Event Input, on excluded apps, or on sensitive,
+    /// prompt-injection, suppressed, or non-actionable scenes.
     private nonisolated static func cloudPauseReadAheadHandler(
         for appDelegate: AppDelegate,
         sceneSuggestionOptions: SceneSuggestionPolicy.Options
     ) -> @Sendable (ScreenScene.Scene?, String?) -> Void {
         { [weak appDelegate] scene, bundleIdentifier in
             guard Self.cloudPauseGate(),
+                  Self.screenMemoryToggleGate(),
                   Self.suggestionsGate(),
                   !IsSecureEventInputEnabled(),
                   let scene,
@@ -302,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             Task(priority: .utility) { [weak appDelegate] in
                 guard Self.cloudPauseGate(),
+                      Self.screenMemoryToggleGate(),
                       Self.suggestionsGate(),
                       !IsSecureEventInputEnabled() else {
                     return
@@ -309,6 +314,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let coordinator = await MainActor.run(body: { [weak appDelegate] in
                     appDelegate?.cloudPauseCoordinator
                 }) else {
+                    return
+                }
+                guard Self.cloudPauseGate(),
+                      Self.screenMemoryToggleGate(),
+                      Self.suggestionsGate(),
+                      !IsSecureEventInputEnabled() else {
                     return
                 }
                 await coordinator.prefetchEmptyCursorIfNeeded(request)
@@ -462,7 +473,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             fieldSessionIdentifier: event.sessionIdentifier,
                             expectedTarget: target,
                             includesWindowTitle: includesWindowTitle,
-                            readAheadHandler: readAheadHandler
+                            readAheadHandler: readAheadHandler,
+                            allowCloudReadAhead: false
                         )
                     }
                 }
@@ -477,7 +489,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fieldSessionIdentifier: String?,
         expectedTarget: TypingTargetIdentity?,
         includesWindowTitle: Bool,
-        readAheadHandler: (@Sendable (ScreenScene.Scene?, String?) -> Void)? = nil
+        readAheadHandler: (@Sendable (ScreenScene.Scene?, String?) -> Void)? = nil,
+        allowCloudReadAhead: Bool = true
     ) async {
         guard TildeSettings().screenMemoryEnabled else { return }
         let scene = await service.freshScene(
@@ -491,7 +504,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             bundleIdentifier: bundleIdentifier,
             includesWindowTitle: includesWindowTitle
         )
-        readAheadHandler?(scene, bundleIdentifier)
+        if allowCloudReadAhead {
+            readAheadHandler?(scene, bundleIdentifier)
+        }
     }
 
     /// Screen Memory plan Phase 2 PR 2b: the SAME settings gate

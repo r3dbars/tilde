@@ -84,10 +84,24 @@ struct FactualGroundingPolicyTests {
             scene: scene,
             mode: .numbersAndNames
         ))
-        // Sentence-initial capitals in a second sentence are also position, not names,
-        // while dates, numbers, and mid-sentence capitals in sentence 2 stay strictly gated.
+        // Sentence-initial capitals in a second sentence are exempted ONLY for
+        // common non-proper-noun starters after a genuine sentence boundary;
+        // proper nouns, abbreviations, dates, numbers, and mid-sentence capitals
+        // remain strictly gated.
         #expect(!FactualGroundingPolicy.containsUnsupportedFact(
             "Sounds good, sending it Thursday. Let's review it at 4pm in room 12.",
+            typedContext: "",
+            scene: scene,
+            mode: .numbersAndNames
+        ))
+        #expect(!FactualGroundingPolicy.containsUnsupportedFact(
+            "Sounds good. Don't worry about it.",
+            typedContext: "",
+            scene: scene,
+            mode: .numbersAndNames
+        ))
+        #expect(FactualGroundingPolicy.containsUnsupportedFact(
+            "Sounds good. Don will send it.",
             typedContext: "",
             scene: scene,
             mode: .numbersAndNames
@@ -102,6 +116,52 @@ struct FactualGroundingPolicyTests {
             "Sounds good. Ask Marcus about it.",
             typedContext: "",
             scene: scene,
+            mode: .numbersAndNames
+        ))
+    }
+
+    @Test("Sentence-2 proper nouns and abbreviation-preceded names are rejected while grounded 2-sentence replies pass")
+    func sentenceTwoProperNounsAndAbbreviationsRejected() {
+        let unrelatedScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                .init(speaker: .other, text: "can you handle the update?"),
+            ],
+            referenceSnippets: []
+        )
+
+        // All four proper-noun / abbreviation edge cases MUST be rejected when unsupported.
+        for candidate in [
+            "Sounds good. Marcus will send it.",
+            "Dr. Marcus can cover it.",
+            "Sure! Priya has the keys.",
+            "Use e.g. Stripe for it.",
+            "Dr. Will can cover it.",
+            "Ask J. Smith about it.",
+        ] {
+            #expect(FactualGroundingPolicy.containsUnsupportedFact(
+                candidate,
+                typedContext: "",
+                scene: unrelatedScene,
+                mode: .numbersAndNames
+            ), "expected \(candidate) to be unsupported with unrelated scene")
+            #expect(FactualGroundingPolicy.containsUnsupportedFact(
+                candidate,
+                typedContext: "",
+                scene: nil,
+                mode: .numbersAndNames
+            ), "expected \(candidate) to be unsupported with empty sources")
+        }
+
+        // Grounded 2-sentence reply with allowlisted sentence-2 starter passes cleanly.
+        let groundedSources = [
+            "Staging Redis moved to port 6380 in us-west. Hold the release until Tuesday.",
+        ]
+        #expect(!FactualGroundingPolicy.containsUnsupportedFact(
+            "Staging Redis moved to port 6380 in us-west. Let's hold until Tuesday.",
+            typedContext: "",
+            scene: unrelatedScene,
+            additionalSources: groundedSources,
             mode: .numbersAndNames
         ))
     }

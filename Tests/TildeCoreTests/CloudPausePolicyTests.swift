@@ -655,8 +655,38 @@ struct CloudPausePolicyTests {
                 windowTitle: "Slack - #infra-deploy"
             )
         )
+        let differentReferenceSnippets = CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: replyingScene.conversationTurns,
+                referenceSnippets: ["Staging Redis is now on port 6380 in us-west."],
+                windowTitle: "Slack - #infra-deploy"
+            )
+        )
+        let equivalentReferenceSnippets = CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: replyingScene.conversationTurns,
+                referenceSnippets: ["  ", "  Staging   Redis is now on port 6380 in us-west.  "],
+                windowTitle: "Slack - #infra-deploy"
+            )
+        )
+        let whitespaceOnlySnippets = CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: replyingScene.conversationTurns,
+                referenceSnippets: ["   \n\t  "],
+                windowTitle: "Slack - #infra-deploy"
+            )
+        )
         #expect(differentApp != key1)
         #expect(differentTitle != key1)
         #expect(differentSpeaker != key1)
+        #expect(differentReferenceSnippets != key1)
+        #expect(differentReferenceSnippets == equivalentReferenceSnippets)
+        #expect(whitespaceOnlySnippets == key1)
     }
 }

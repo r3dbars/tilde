@@ -535,7 +535,8 @@ struct TranscriptedMemoryTests {
             scene: scene,
             retrievedMemories: memories
         )
-        #expect(pausePrompt.systemInstructions.contains("4-12 words"))
+        #expect(pausePrompt.systemInstructions.contains("3-8 words"))
+        #expect(pausePrompt.userPrompt.contains("3-8 word continuation"))
         #expect(pausePrompt.userPrompt.contains("CursorState: pause_escalation"))
         #expect(!pausePrompt.combinedPrompt.contains("bob@example.com"))
     }

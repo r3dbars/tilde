@@ -115,7 +115,7 @@ public enum CloudPausePromptBuilder {
         case .pauseEscalation:
             sections.append("CursorState: pause_escalation")
             sections.append("TextBeforeCursor: \(jsonQuoted(scrubbedPrefix))")
-            sections.append("Return ONLY the exact raw 4-12 word continuation after TextBeforeCursor:")
+            sections.append("Return ONLY the exact raw 3-8 word continuation after TextBeforeCursor:")
         }
 
         return CloudPausePrompt(
@@ -251,7 +251,7 @@ public enum CloudPausePromptBuilder {
         case .emptyCursor:
             lengthRule = "Write the COMPLETE natural 1-2 sentence reply (10-30 words) the user is about to send, synthesizing every relevant detail from Conversation and Memories. Match the writer's register naturally; keep it crisp and human, never robotic or verbose."
         case .pauseEscalation:
-            lengthRule = "Return ONLY the exact raw continuation immediately following TextBeforeCursor (4-12 words), completing the current clause or sentence naturally."
+            lengthRule = "Return ONLY the exact raw continuation immediately following TextBeforeCursor (3-8 words)."
         }
 
         let registerRule: String

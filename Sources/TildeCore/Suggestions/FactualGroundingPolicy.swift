@@ -85,11 +85,16 @@ public enum FactualGroundingPolicy {
 
     /// The anchors a piece of text asserts, folded to lowercase.
     ///
-    /// `dropsLeadingCapital` is set for the candidate side only: the first
-    /// token of a sentence (at index 0 or immediately after sentence-ending
-    /// punctuation `.`, `!`, `?`) is capitalized by sentence position, not
-    /// because it names anything. Numbers, dates/days, emails, and mid-sentence
-    /// capitals remain strictly gated.
+    /// `dropsLeadingCapital` is set for the candidate side only:
+    /// - Token index 0 is capitalized by sentence position, not because it
+    ///   names anything.
+    /// - At a genuine sentence 2+ opening (after sentence-ending `.`, `!`, or
+    ///   `?` followed by whitespace, excluding abbreviations like `Dr.`/`e.g.`
+    ///   and single-letter initials like `J.`), the opening capitalized word is
+    ///   exempted ONLY when its lowercased form (or contraction form) is in the
+    ///   closed allowlist `sentenceStarterWords`. Numbers, dates/days, emails,
+    ///   unlisted sentence-2 capitals (proper nouns), and mid-sentence capitals
+    ///   remain strictly gated.
     public static func factualAnchors(
         in text: String,
         mode: Mode,
@@ -102,10 +107,28 @@ public enum FactualGroundingPolicy {
             let token = String(tokenValue)
             let folded = token.lowercased()
             let separator = text[previousEnd..<tokenValue.startIndex]
+            let prevTokenEnd = previousEnd
             previousEnd = tokenValue.endIndex
-            let startsSentence = index == 0 || separator.contains { $0 == "." || $0 == "!" || $0 == "?" }
+
+            let exemptCapital: Bool
+            if dropsLeadingCapital {
+                if index == 0 {
+                    exemptCapital = true
+                } else if isGenuineSentenceBoundary(in: text, separator: separator, previousEnd: prevTokenEnd) {
+                    exemptCapital = isAllowedSentenceStarter(
+                        folded: folded,
+                        tokenEnd: tokenValue.endIndex,
+                        in: text
+                    )
+                } else {
+                    exemptCapital = false
+                }
+            } else {
+                exemptCapital = false
+            }
+
             let hasDigit = token.contains(where: \.isNumber)
-            let isCapitalized = token.first?.isUppercase == true && !(dropsLeadingCapital && startsSentence)
+            let isCapitalized = token.first?.isUppercase == true && !exemptCapital
             let isKnownFactWord = factWords.contains(folded)
             let isEmailish = token.contains("@")
             if hasDigit || isEmailish || isKnownFactWord || isCapitalized {
@@ -117,6 +140,113 @@ public enum FactualGroundingPolicy {
         return result
     }
 
+    private static func isAllowedSentenceStarter(
+        folded: String,
+        tokenEnd: String.Index,
+        in text: String
+    ) -> Bool {
+        if sentenceStarterWords.contains(folded) {
+            return true
+        }
+        if tokenEnd < text.endIndex {
+            let nextChar = text[tokenEnd]
+            if nextChar == "'" || nextChar == "\u{2019}" {
+                let afterApostrophe = text.index(after: tokenEnd)
+                var suffixEnd = afterApostrophe
+                while suffixEnd < text.endIndex, text[suffixEnd].isLetter {
+                    suffixEnd = text.index(after: suffixEnd)
+                }
+                if suffixEnd > afterApostrophe {
+                    let contraction = folded + "'" + text[afterApostrophe..<suffixEnd].lowercased()
+                    if sentenceStarterWords.contains(contraction) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isGenuineSentenceBoundary(
+        in text: String,
+        separator: Substring,
+        previousEnd: String.Index
+    ) -> Bool {
+        var idx = separator.startIndex
+        while idx < separator.endIndex {
+            let ch = text[idx]
+            guard ch == "." || ch == "!" || ch == "?" else {
+                idx = text.index(after: idx)
+                continue
+            }
+
+            let punctStart = idx
+            var runEnd = text.index(after: idx)
+            while runEnd < separator.endIndex,
+                  text[runEnd] == "." || text[runEnd] == "!" || text[runEnd] == "?" {
+                runEnd = text.index(after: runEnd)
+            }
+            var closingEnd = runEnd
+            while closingEnd < separator.endIndex, sentenceClosers.contains(text[closingEnd]) {
+                closingEnd = text.index(after: closingEnd)
+            }
+
+            let followedByWhitespace = closingEnd < separator.endIndex && text[closingEnd].isWhitespace
+            if followedByWhitespace {
+                let isSinglePeriod = ch == "." && text.index(after: punctStart) == runEnd
+                if !isSinglePeriod || !isPrecededByAbbreviationOrInitial(in: text, before: punctStart, limit: previousEnd) {
+                    return true
+                }
+            }
+
+            idx = closingEnd
+        }
+        return false
+    }
+
+    private static func isPrecededByAbbreviationOrInitial(
+        in text: String,
+        before periodIndex: String.Index,
+        limit: String.Index
+    ) -> Bool {
+        guard periodIndex >= limit else { return false }
+        var tokenStart = periodIndex
+        while tokenStart > text.startIndex {
+            let prev = text.index(before: tokenStart)
+            let ch = text[prev]
+            if ch.isLetter || ch == "." {
+                tokenStart = prev
+            } else {
+                break
+            }
+        }
+        guard tokenStart < periodIndex else { return false }
+        let token = String(text[tokenStart..<periodIndex]).lowercased()
+        if nonSentenceEndingAbbreviations.contains(token) {
+            return true
+        }
+        // Single-letter initial like "J." or dotted initial chain like "J.K." / "U.S."
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        if !parts.isEmpty,
+           parts.allSatisfy({ $0.count == 1 && $0.allSatisfy(\.isLetter) }) {
+            let precededByWordBoundary = tokenStart == text.startIndex
+                || (!text[text.index(before: tokenStart)].isLetter && !text[text.index(before: tokenStart)].isNumber)
+            if precededByWordBoundary {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static let sentenceClosers: Set<Character> = [
+        "\"", "'", "\u{201D}", "\u{2019}", ")", "]",
+    ]
+
+    private static let nonSentenceEndingAbbreviations: Set<String> = [
+        "dr", "mr", "mrs", "ms", "prof", "st", "jr", "sr", "vs", "etc",
+        "e.g", "i.e", "fig", "dept", "inc", "ltd", "co", "approx",
+    ]
+
     static let factWords: Set<String> = [
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
         "january", "february", "march", "april", "may", "june", "july", "august",
@@ -127,4 +257,42 @@ public enum FactualGroundingPolicy {
     static let ignoredCapitalizedWords: Set<String> = [
         "i", "yes", "no", "okay", "ok", "thanks", "thank", "sure", "sounds", "sorry",
     ]
+
+    /// Explicit closed allowlist of common non-proper-noun English sentence
+    /// starters exempted ONLY at a genuine sentence 2+ opening (merged with
+    /// `ignoredCapitalizedWords`). Proper nouns (e.g. "Marcus", "Priya",
+    /// "Stripe") are never exempted here.
+    static let sentenceStarterWords: Set<String> = ignoredCapitalizedWords.union([
+        // Pronouns and contractions
+        "i", "i'll", "i'm", "i'd", "i've",
+        "we", "we'll", "we're", "we'd", "we've",
+        "you", "you'll", "you're", "you'd",
+        "it", "it's", "it'll",
+        "they", "they'll", "they're",
+        "he", "she",
+        "that", "that's", "this", "these", "those",
+        "there", "there's", "here", "here's",
+        // Auxiliaries, imperatives, discourse markers, and common starters
+        "let", "let's", "will", "would", "can", "could", "should", "shall",
+        "may", "might", "must",
+        "do", "don't", "does", "did",
+        "have", "has", "had",
+        "are", "is", "was", "were", "be",
+        "please", "thanks", "thank", "sorry", "sure",
+        "yes", "yeah", "yep", "no", "nope", "ok", "okay",
+        "great", "good", "perfect", "awesome", "sounds", "happy", "glad",
+        "honestly", "actually", "probably", "maybe", "definitely", "totally",
+        "just", "also", "plus", "and", "but", "so", "or", "yet", "still",
+        "otherwise", "however", "meanwhile", "instead",
+        "either", "neither", "both", "all", "most", "some", "any", "every", "each",
+        "if", "when", "while", "after", "before", "until", "since", "because",
+        "although", "though", "unless", "once", "even",
+        "not", "never", "always", "usually", "sometimes",
+        "next", "later", "soon", "today", "tomorrow", "tonight",
+        "feel", "keep", "send", "check", "try", "make", "take", "give", "go", "see",
+        "talk", "chat", "switch", "hold", "push", "save", "skip", "leave", "drop",
+        "ping", "call", "text", "email", "reply", "update", "confirm",
+        "need", "want", "hope", "think", "believe", "looks", "seems", "works",
+        "going", "heading", "running", "waiting", "working", "coming", "getting", "looking",
+    ])
 }
