@@ -28,6 +28,14 @@ How we work: [`lab-partnership.md`](lab-partnership.md).
 - **Next:** the one following question. Not a list.
 ```
 
+## 2026-11-27 — Empty-cursor reply funnel repair and a cloud vs. on-device reply-speed hunch
+
+- **Try:** Read the live funnel after empty-cursor replies never appeared, fixed what it showed (focus race, a brittle read-ahead key, and the Dock's invisible full-display window winning every OCR attribution), then timed cloud and local models on one synthetic, non-personal empty-cursor prompt (median of three warm runs).
+- **Learn:** Most of the click-to-reply wait is time to the first token, not output: a live click took 5.3 s with 4.6 s before the first token. With `thought_level: low` (the floor) the synthetic prompt measured Hydrogen 2.9 s first token / 3.2 s total, Gemini 3.8 Flash 1.9 / 2.1 s, Claude Sonnet 5.5 0.7 / 1.6 s, and Neon, Argon and Carbon 5.4–6.8 s. On-device instruct models on the M5 Max were 7–19× faster than Hydrogen: Qwen 3.5 9B 0.14 / 0.44 s, Qwen 3.5 4B 0.09 / 0.25 s, Gemma 4 E2B 0.06 / 0.17 s. On the one shared question, only Hydrogen declined to invent a fact; every faster model asserted one.
+- **Fail:** This is a hunch, not a decision: one synthetic prompt, no registered hypothesis, and no quality scoring. The test suite had also been writing fixture events into the owner's real diagnostics log, which polluted the first funnel read until it was fixed. LFM2.5-8B-A1B produced no timed result.
+- **Where:** branch `feat/hybrid-pause-transcripted-rag`, commits `e72dbb91` through `87092887`; Reply Lab answer key (`ReplyLabStore`, owner opt-in) now captures served replies and outcomes for a real comparison.
+- **Next:** Once Reply Lab holds 50–100 real served replies with outcomes, does an on-device model given the owner's voice examples get as close to the accepted or sent text as Hydrogen does, at under 0.5 s?
+
 ## 2026-11-27 — Track 6: Antigravity ACP backend probe (`v1.5.17`) and Cloud Pause backend switcher
 
 - **Try:** Probed live `antigravity acp` v1.5.17 flags/capabilities and wired `AntigravityCloudPauseClient` (`gemini-4-neon` default, `gemini-4-hydrogen` fast option) alongside `CodexCloudPauseClient` behind a strictly OFF-by-default Settings backend picker with serialized teardown (`retiringTask`) and exact client-instance identity guards in `CloudPauseCoordinator`.
