@@ -157,6 +157,9 @@ public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
     public let app: String?
     /// `.message` only: replies accepted (word or all) while writing it.
     public let linkedReplyIDs: [String]?
+    /// `.message` only: the keyboard's field session identifier, so the app can
+    /// resolve the scene bound to that field/session.
+    public let fieldSessionIdentifier: String?
 
     public init(
         replyID: String,
@@ -165,7 +168,8 @@ public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
         sentText: String? = nil,
         latencyMilliseconds: Int? = nil,
         app: String? = nil,
-        linkedReplyIDs: [String]? = nil
+        linkedReplyIDs: [String]? = nil,
+        fieldSessionIdentifier: String? = nil
     ) {
         self.replyID = replyID
         self.kind = kind
@@ -176,12 +180,14 @@ public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
         }
         self.app = app
         self.linkedReplyIDs = linkedReplyIDs.map { Array($0.suffix(Self.maximumLinkedReplyIDs)) }
+        self.fieldSessionIdentifier = fieldSessionIdentifier
     }
 
     /// Wire validity: a UUID reply id; accepted count only on accept events
     /// (0...2_000); non-empty sent text required on `.sent`/`.message` and
-    /// forbidden everywhere else; `app` and `linkedReplyIDs` only on
-    /// `.message` (a valid bundle identifier and at most 32 UUIDs); latency
+    /// forbidden everywhere else; `app`, `linkedReplyIDs`, and
+    /// `fieldSessionIdentifier` only on `.message` (a valid bundle identifier,
+    /// at most 32 UUIDs, and an optional UUID session identifier); latency
     /// within 0...3_600_000 and never on `.shown`.
     public var isValid: Bool {
         guard UUID(uuidString: replyID) != nil else { return false }
@@ -216,7 +222,10 @@ public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
                     return false
                 }
             }
-        } else if app != nil || linkedReplyIDs != nil {
+            if let fieldSessionIdentifier {
+                guard UUID(uuidString: fieldSessionIdentifier) != nil else { return false }
+            }
+        } else if app != nil || linkedReplyIDs != nil || fieldSessionIdentifier != nil {
             return false
         }
         return true

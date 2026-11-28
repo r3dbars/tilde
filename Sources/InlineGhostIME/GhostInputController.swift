@@ -867,7 +867,8 @@ final class GhostInputController: IMKInputController {
                 sentText: pending.snapshot,
                 shownAt: pending.messageStartedAt,
                 app: pending.bundleIdentifier,
-                linkedReplyIDs: pending.linkedReplyIDs
+                linkedReplyIDs: pending.linkedReplyIDs,
+                fieldSessionIdentifier: suggestionSessionIdentifier
             )
             resetReplyLabMessage()
         case .wait:
@@ -2994,6 +2995,7 @@ final class GhostInputController: IMKInputController {
     var pendingReplyLabSendReplyIDForTesting: String? { pendingReplyLabSend?.replyID }
     var activeLocalReplyIDForTesting: String? { activeLocalReply?.replyID }
     var messageAcceptedReplyIDsForTesting: [String] { messageAcceptedReplyIDs }
+    var suggestionSessionIdentifierForTesting: String { suggestionSessionIdentifier }
     var replyLabFieldGenerationForTesting: Int { replyLabFieldGeneration }
     var fallbackOwnerForTesting: FallbackOwner? { fallbackOwner }
 
@@ -3088,7 +3090,8 @@ final class GhostInputController: IMKInputController {
         sentText: String? = nil,
         shownAt: Date? = nil,
         app: String? = nil,
-        linkedReplyIDs: [String]? = nil
+        linkedReplyIDs: [String]? = nil,
+        fieldSessionIdentifier: String? = nil
     ) {
         guard Self.shouldReportCloudReplyOutcome(
             replyLabEnabled: ServedConfiguration.replyLabEnabled,
@@ -3101,7 +3104,8 @@ final class GhostInputController: IMKInputController {
             sentText: sentText,
             latencyMilliseconds: kind == .shown ? nil : shownAt.map { Self.latencyMilliseconds(since: $0) },
             app: app,
-            linkedReplyIDs: linkedReplyIDs
+            linkedReplyIDs: linkedReplyIDs,
+            fieldSessionIdentifier: fieldSessionIdentifier
         )
         guard event.isValid else { return }
         if let onReplyLabOutcomeForTesting {

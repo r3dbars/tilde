@@ -699,6 +699,10 @@ struct GhostInputControllerReplyLabLifecycleTests {
             #expect(events.last(where: { $0.kind != .message })?.kind == .sent)
             #expect(events.last(where: { $0.kind != .message })?.replyID == pendingID)
             #expect(events.last(where: { $0.kind != .message })?.sentText == "On my way")
+            #expect(events.last(where: { $0.kind != .message })?.fieldSessionIdentifier == nil)
+            let messageEvent = events.last(where: { $0.kind == .message })
+            #expect(messageEvent?.fieldSessionIdentifier == controller.suggestionSessionIdentifierForTesting)
+            #expect(messageEvent?.fieldSessionIdentifier.flatMap(UUID.init(uuidString:)) != nil)
 
             // 4. deactivateServer cancels pending send.
             _ = presentReply()

@@ -409,7 +409,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
         // step cannot fabricate a 0ms sample for the percentiles.
         let acceptedAt = ProcessInfo.processInfo.systemUptime
         Task.detached(priority: .userInitiated) { [weak self] in
-            defer { close(connection) }
+            var shouldCloseConnection = true
+            defer { if shouldCloseConnection { close(connection) } }
             guard let self else { return }
             guard Self.authorizedPeer(connection) else {
                 _ = Self.write(.unavailable, to: connection)
@@ -439,14 +440,19 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 return
             }
             if case let .replyOutcome(event) = request {
-                await self.recordReplyOutcome(event)
-                _ = Self.write(
-                    GhostBrainResponse.recorded.stamped(
-                        cloudPauseEnabled: self.isCloudPauseEnabled,
-                        replyLabEnabled: self.isReplyLabEnabled
-                    ),
-                    to: connection
-                )
+                shouldCloseConnection = false
+                Task.detached(priority: .utility) { [weak self] in
+                    defer { close(connection) }
+                    guard let self else { return }
+                    await self.recordReplyOutcome(event)
+                    _ = Self.write(
+                        GhostBrainResponse.recorded.stamped(
+                            cloudPauseEnabled: self.isCloudPauseEnabled,
+                            replyLabEnabled: self.isReplyLabEnabled
+                        ),
+                        to: connection
+                    )
+                }
                 return
             }
             if case let .screenMemory(event) = request {
@@ -523,84 +529,121 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 }
                 return
             }
-            self.onCompletionActivity?()
-            let replyLabGeneration = self.replyLabGenerationProvider?()
-            guard await self.runtime.isReadyForCompletion() else {
-                _ = self.writeStamped(
-                    GhostBrainResponse.unavailable.stamped(
-                        opportunityID: opportunityID, reason: .runtimeUnavailable, generated: false
-                    ),
-                    to: connection
-                )
-                return
-            }
-            // Check the instant UserDefaults master toggle synchronously first;
-            // if off, silence immediately without touching the helper. Start
-            // the slower (~10–22 ms) TCC `suggestionsGate` right after
-            // readiness so it overlaps concurrently with target/scene/inference
-            // while still gating every partial and terminal write fail-closed.
-            guard self.screenMemoryToggleGate?() ?? true else {
-                _ = self.writeStamped(.silence(reason: .suggestionsPaused, opportunityID: opportunityID), to: connection)
-                return
-            }
-            let suggestionsGateTask: Task<Bool, Never>? = self.suggestionsGate.map { gate in
-                Task.detached(priority: .userInitiated) { gate() }
-            }
+            preInferenceMilliseconds = await self.handleStandardCompletion(
+                completionRequest,
+                connection: connection,
+                requestStartedAt: requestStartedAt
+            )
+        }
+    }
 
-            let expectedTarget = self.targetProvider?(
+    /// Handles one Tier-1 `.standard` completion request on `connection` (owned
+    /// and closed by the caller). `isReadyForCompletion` and `decide` default
+    /// to the live `runtime` and `engine` and are injectable so host-level
+    /// tests can drive streaming partials and client disconnect/cancel over a
+    /// local socket pair without spawning `llama-server`.
+    @discardableResult
+    func handleStandardCompletion(
+        _ completionRequest: GhostBrainRequest,
+        connection: Int32,
+        requestStartedAt: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        isReadyForCompletion: (@Sendable () async -> Bool)? = nil,
+        decide: (@Sendable (
+            _ textBeforeCursor: String,
+            _ appBundleIdentifier: String?,
+            _ scene: ScreenScene.Scene?,
+            _ experimentArm: String?,
+            _ personalBiasTerms: [WeightedBiasTerm],
+            _ personalVoiceScaffold: String?,
+            _ personalPhraseMatch: PersonalPhraseMatch?,
+            _ onPartialSuggestion: @escaping @Sendable (CompletionSuggestion, Int) -> Void
+        ) async throws -> LlamaCompletionEngine.Decision)? = nil
+    ) async -> Int? {
+        let opportunityID = completionRequest.opportunityID
+        self.onCompletionActivity?()
+        let replyLabGeneration = self.isReplyLabEnabled ? self.replyLabGenerationProvider?() : nil
+        let isReady: Bool
+        if let isReadyForCompletion {
+            isReady = await isReadyForCompletion()
+        } else {
+            isReady = await self.runtime.isReadyForCompletion()
+        }
+        guard isReady else {
+            _ = self.writeStamped(
+                GhostBrainResponse.unavailable.stamped(
+                    opportunityID: opportunityID, reason: .runtimeUnavailable, generated: false
+                ),
+                to: connection
+            )
+            return nil
+        }
+        // Check the instant UserDefaults master toggle synchronously first;
+        // if off, silence immediately without touching the helper. Start
+        // the slower (~10–22 ms) TCC `suggestionsGate` right after
+        // readiness so it overlaps concurrently with target/scene/inference
+        // while still gating every partial and terminal write fail-closed.
+        guard self.screenMemoryToggleGate?() ?? true else {
+            _ = self.writeStamped(.silence(reason: .suggestionsPaused, opportunityID: opportunityID), to: connection)
+            return nil
+        }
+        let suggestionsGateTask: Task<Bool, Never>? = self.suggestionsGate.map { gate in
+            Task.detached(priority: .userInitiated) { gate() }
+        }
+
+        let expectedTarget = self.targetProvider?(
+            completionRequest.app,
+            completionRequest.fieldSessionIdentifier
+        )
+        if self.targetProvider != nil, expectedTarget == nil {
+            suggestionsGateTask?.cancel()
+            _ = self.writeStamped(.silence(reason: .fieldTargetLost, opportunityID: opportunityID), to: connection)
+            return nil
+        }
+        let targetIsCurrent: @Sendable () -> Bool = { [targetProvider = self.targetProvider] in
+            guard let targetProvider else { return true }
+            return targetProvider(
                 completionRequest.app,
                 completionRequest.fieldSessionIdentifier
-            )
-            if self.targetProvider != nil, expectedTarget == nil {
-                suggestionsGateTask?.cancel()
-                _ = self.writeStamped(.silence(reason: .fieldTargetLost, opportunityID: opportunityID), to: connection)
-                return
-            }
-            let targetIsCurrent: @Sendable () -> Bool = { [targetProvider = self.targetProvider] in
-                guard let targetProvider else { return true }
-                return targetProvider(
-                    completionRequest.app,
-                    completionRequest.fieldSessionIdentifier
-                ) == expectedTarget
-            }
+            ) == expectedTarget
+        }
 
-            // Read-only and fast (an actor property read, not a capture) —
-            // resolved before the completion Task starts so the request
-            // that follows already carries whatever context exists.
-            let scene = await self.sceneProvider?(
-                completionRequest.app,
-                completionRequest.context,
-                completionRequest.fieldSessionIdentifier,
-                expectedTarget
-            )
-            guard targetIsCurrent() else {
-                suggestionsGateTask?.cancel()
-                _ = self.writeStamped(.silence(reason: .fieldTargetLost, opportunityID: opportunityID), to: connection)
-                return
-            }
+        // Read-only and fast (an actor property read, not a capture) —
+        // resolved before the completion Task starts so the request
+        // that follows already carries whatever context exists.
+        let scene = await self.sceneProvider?(
+            completionRequest.app,
+            completionRequest.context,
+            completionRequest.fieldSessionIdentifier,
+            expectedTarget
+        )
+        guard targetIsCurrent() else {
+            suggestionsGateTask?.cancel()
+            _ = self.writeStamped(.silence(reason: .fieldTargetLost, opportunityID: opportunityID), to: connection)
+            return nil
+        }
 
-            if SensitiveScenePolicy.isSensitive(scene: scene) {
-                suggestionsGateTask?.cancel()
-                _ = self.writeStamped(.silence(reason: .sensitiveScene, opportunityID: opportunityID), to: connection)
-                DiagnosticsLog.shared.record("suggestion-suppressed", metadata: ["reason": "sensitive-scene"])
-                return
-            }
-            if let reason = SceneSuggestionPolicy.suppressionReason(
-                scene: scene,
-                textBeforeCursor: completionRequest.context,
-                options: self.productProfile.sceneSuggestionOptions
-            ) {
-                suggestionsGateTask?.cancel()
-                _ = self.writeStamped(
-                    .silence(reason: SuggestionDecisionReason(scene: reason), opportunityID: opportunityID),
-                    to: connection
-                )
-                DiagnosticsLog.shared.record(
-                    "suggestion-suppressed",
-                    metadata: ["reason": reason.rawValue]
-                )
-                return
-            }
+        if SensitiveScenePolicy.isSensitive(scene: scene) {
+            suggestionsGateTask?.cancel()
+            _ = self.writeStamped(.silence(reason: .sensitiveScene, opportunityID: opportunityID), to: connection)
+            DiagnosticsLog.shared.record("suggestion-suppressed", metadata: ["reason": "sensitive-scene"])
+            return nil
+        }
+        if let reason = SceneSuggestionPolicy.suppressionReason(
+            scene: scene,
+            textBeforeCursor: completionRequest.context,
+            options: self.productProfile.sceneSuggestionOptions
+        ) {
+            suggestionsGateTask?.cancel()
+            _ = self.writeStamped(
+                .silence(reason: SuggestionDecisionReason(scene: reason), opportunityID: opportunityID),
+                to: connection
+            )
+            DiagnosticsLog.shared.record(
+                "suggestion-suppressed",
+                metadata: ["reason": reason.rawValue]
+            )
+            return nil
+        }
 
             // Read fresh, before either task starts, so the personal lookup
             // (if any) runs CONCURRENTLY with the llama call, not after it —
@@ -676,9 +719,24 @@ final class GhostBrainServerHost: @unchecked Sendable {
             } else {
                 personalPhraseMatch = nil
             }
-            preInferenceMilliseconds = Self.milliseconds(since: requestStartedAt)
+            let preInferenceMilliseconds = Self.milliseconds(since: requestStartedAt)
             let completion = Task {
-                try await self.engine.decide(
+                let onPartial: @Sendable (CompletionSuggestion, Int) -> Void = {
+                    partials.send($0, firstStableWordMilliseconds: $1)
+                }
+                if let decide {
+                    return try await decide(
+                        completionRequest.context,
+                        completionRequest.app,
+                        scene,
+                        completionRequest.experimentArm,
+                        personalBiasTerms,
+                        personalVoiceScaffold,
+                        personalPhraseMatch,
+                        onPartial
+                    )
+                }
+                return try await self.engine.decide(
                     textBeforeCursor: completionRequest.context,
                     appBundleIdentifier: completionRequest.app,
                     scene: scene,
@@ -686,7 +744,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                     personalBiasTerms: personalBiasTerms,
                     personalVoiceScaffold: personalVoiceScaffold,
                     personalPhraseMatch: personalPhraseMatch,
-                    onPartialSuggestion: { partials.send($0, firstStableWordMilliseconds: $1) }
+                    onPartialSuggestion: onPartial
                 )
             }
             partials.onWriteFailure = { completion.cancel() }
@@ -745,7 +803,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                     disconnect.setCancelHandler { continuation.resume() }
                     disconnect.cancel()
                 }
-                return
+                return preInferenceMilliseconds
             }
             let personalPrediction: PersonalNextWordPrediction?
             switch result {
@@ -770,11 +828,27 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 )
             }
             guard !completion.isCancelled else {
+                if let streamedText = partials.lastStreamedText {
+                    self.recordLocalServed(
+                        opportunityID: opportunityID,
+                        app: completionRequest.app,
+                        context: completionRequest.context,
+                        scene: scene,
+                        text: streamedText,
+                        source: nil,
+                        register: register,
+                        generatorMilliseconds: nil,
+                        firstStableWordMilliseconds: partials.streamedFirstStableWordMilliseconds,
+                        requestMilliseconds: Self.milliseconds(since: requestStartedAt),
+                        streamCancelled: true,
+                        expectedGeneration: replyLabGeneration
+                    )
+                }
                 await withCheckedContinuation { continuation in
                     disconnect.setCancelHandler { continuation.resume() }
                     disconnect.cancel()
                 }
-                return
+                return preInferenceMilliseconds
             }
             guard targetIsCurrent() else {
                 _ = self.writeStamped(.silence(reason: .fieldTargetLost, opportunityID: opportunityID), to: connection)
@@ -782,7 +856,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                     disconnect.setCancelHandler { continuation.resume() }
                     disconnect.cancel()
                 }
-                return
+                return preInferenceMilliseconds
             }
 
             let response: GhostBrainResponse
@@ -843,7 +917,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 )
                 servedMetadata = nil
             }
-            if self.writeStamped(response, to: connection), let servedMetadata {
+            let wroteFinal = self.writeStamped(response, to: connection)
+            if wroteFinal, let servedMetadata {
                 DiagnosticsLog.shared.record("suggestion-served", metadata: servedMetadata)
                 if let source {
                     PersonalSuggestionStats.record(source: source)
@@ -863,6 +938,21 @@ final class GhostBrainServerHost: @unchecked Sendable {
                         expectedGeneration: replyLabGeneration
                     )
                 }
+            } else if !wroteFinal, let streamedText = partials.lastStreamedText {
+                self.recordLocalServed(
+                    opportunityID: opportunityID,
+                    app: completionRequest.app,
+                    context: completionRequest.context,
+                    scene: scene,
+                    text: streamedText,
+                    source: nil,
+                    register: register,
+                    generatorMilliseconds: nil,
+                    firstStableWordMilliseconds: partials.streamedFirstStableWordMilliseconds,
+                    requestMilliseconds: Self.milliseconds(since: requestStartedAt),
+                    streamCancelled: true,
+                    expectedGeneration: replyLabGeneration
+                )
             }
             // Cancel and wait for the disconnect read source after writing the
             // terminal response, before `defer { close(connection) }` runs, so
@@ -871,7 +961,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 disconnect.setCancelHandler { continuation.resume() }
                 disconnect.cancel()
             }
-        }
+            return preInferenceMilliseconds
     }
 
     /// Fixed allowlisted skip reasons emitted on `cloud-pause-skipped`.
@@ -971,7 +1061,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
         // One privacy-safe `cloud-pause-funnel` line per Tier-2 request: the
         // last gate reached, where the reply came from, and how long focus
         // settling and the whole request took. Fixed tokens and integers only.
-        let trace = CloudPauseFunnelTrace(replyLabGeneration: replyLabGenerationProvider?())
+        let trace = CloudPauseFunnelTrace(
+            replyLabGeneration: isReplyLabEnabled ? replyLabGenerationProvider?() : nil
+        )
         if let app = completionRequest.app, PersonalHistoryEvent.validBundleIdentifier(app) {
             trace.app = app
         }
@@ -1742,8 +1834,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
 
     /// The `.message` scene is read 150–600 ms after Return, so the just-sent
     /// message can already appear as the newest `.selfSpeaker` turn. Drop that
-    /// trailing turn when its normalized text matches `sentText` (exact,
-    /// prefix, or suffix, case/whitespace-insensitive).
+    /// trailing turn only on an exact normalized match, or when one normalized
+    /// string is a prefix or suffix of the other AND the shorter is at least
+    /// 12 characters and at least 60% of the longer's length.
     static func strippingEchoedSentTurn(
         from scene: ScreenScene.Scene?,
         sentText: String
@@ -1756,12 +1849,17 @@ final class GhostBrainServerHost: @unchecked Sendable {
         let normalizedLast = normalizedMessageText(last.text)
         let normalizedSent = normalizedMessageText(sentText)
         guard !normalizedLast.isEmpty, !normalizedSent.isEmpty else { return scene }
-        let matches = normalizedLast == normalizedSent
-            || normalizedSent.hasPrefix(normalizedLast)
-            || normalizedSent.hasSuffix(normalizedLast)
-            || normalizedLast.hasPrefix(normalizedSent)
-            || normalizedLast.hasSuffix(normalizedSent)
-        guard matches else { return scene }
+        let shorterCount = min(normalizedLast.count, normalizedSent.count)
+        let longerCount = max(normalizedLast.count, normalizedSent.count)
+        let isSubstantialPartialMatch = shorterCount >= 12
+            && shorterCount * 5 >= longerCount * 3
+            && (
+                normalizedSent.hasPrefix(normalizedLast)
+                    || normalizedSent.hasSuffix(normalizedLast)
+                    || normalizedLast.hasPrefix(normalizedSent)
+                    || normalizedLast.hasSuffix(normalizedSent)
+            )
+        guard normalizedLast == normalizedSent || isSubstantialPartialMatch else { return scene }
         return ScreenScene.Scene(
             mode: scene.mode,
             conversationTurns: Array(scene.conversationTurns.dropLast()),
@@ -1771,24 +1869,32 @@ final class GhostBrainServerHost: @unchecked Sendable {
     }
 
     /// Routes one keyboard outcome to Reply Lab. `.message` events (a sent
-    /// message, with or without help) are recorded only for chat/email apps or
-    /// `.replying` scenes, never for digits-only codes, excluded apps, Secure
-    /// Input, or sensitive scenes.
+    /// message, with or without help) are recorded only when Screen Memory and
+    /// suggestions are active and for chat/email apps or `.replying` scenes,
+    /// never for digits-only codes, excluded apps, Secure Input, or sensitive
+    /// scenes. Digits-only `.sent` texts are also dropped fail-closed.
     func recordReplyOutcome(_ event: ReplyOutcomeEvent) async {
         guard isReplyLabEnabled else { return }
         let expectedGeneration = replyLabGenerationProvider?()
         guard event.kind == .message else {
+            if event.kind == .sent,
+               let sentText = event.sentText,
+               Self.isDigitsAndWhitespaceOnly(sentText) {
+                return
+            }
             await replyLabOutcomeRecorder?(event, expectedGeneration)
             return
         }
         guard let replyLabMessageRecorder,
               let app = event.app,
               let sentText = event.sentText,
+              screenMemoryToggleGate?() ?? true,
+              suggestionsGate?() ?? true,
               !secureEventInputChecker(),
               !Self.isDigitsAndWhitespaceOnly(sentText) else { return }
         let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
         guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: configuredExcludedApps) else { return }
-        let scene = await sceneProvider?(app, "", nil, nil)
+        let scene = await sceneProvider?(app, "", event.fieldSessionIdentifier, nil)
         let register = ContinuationRegister.from(bundleIdentifier: app)
         guard register == .chat || register == .email || scene?.mode == .replying else { return }
         guard !SensitiveScenePolicy.isSensitive(scene: scene) else { return }
@@ -1812,12 +1918,14 @@ final class GhostBrainServerHost: @unchecked Sendable {
         generatorMilliseconds: Int?,
         firstStableWordMilliseconds: Int?,
         requestMilliseconds: Int,
+        streamCancelled: Bool? = nil,
         expectedGeneration: UInt64? = nil
     ) {
         guard isReplyLabEnabled,
               let replyLabServedRecorder,
               let replyID = opportunityID, UUID(uuidString: replyID) != nil,
               let app, PersonalHistoryEvent.validBundleIdentifier(app),
+              screenMemoryToggleGate?() ?? true,
               !secureEventInputChecker(),
               !SensitiveScenePolicy.isSensitive(scene: scene) else { return }
         let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
@@ -1827,7 +1935,11 @@ final class GhostBrainServerHost: @unchecked Sendable {
         let model = configuration.generator.modelIdentifier
         let digest = configuration.digestSHA256
         let registerRaw = register.rawValue
+        let screenMemoryToggleGate = self.screenMemoryToggleGate
+        let suggestionsGate = self.suggestionsGate
         Task.detached(priority: .utility) {
+            guard screenMemoryToggleGate?() ?? true,
+                  suggestionsGate?() ?? true else { return }
             var record = ReplyLabServedRecord(
                 replyID: replyID,
                 app: app,
@@ -1844,6 +1956,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             record.register = registerRaw
             record.requestMilliseconds = requestMilliseconds
             record.firstStableWordMilliseconds = firstStableWordMilliseconds
+            record.streamCancelled = streamCancelled
             await replyLabServedRecorder(record, generation)
         }
     }
@@ -1865,7 +1978,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
     ]
 
     /// Records one Tier-2 attempt that showed nothing, with text only when it
-    /// got past every privacy and scene gate.
+    /// got past every privacy and scene gate. `target-changed` is recorded
+    /// only after `trace.textAllowed` flips on (past sensitivity/suppression).
     private func recordCloudPauseAttempt(
         kind: GhostBrainRequestKind,
         opportunityID: String?,
@@ -1875,6 +1989,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
               let replyLabAttemptRecorder,
               let app = trace.app,
               Self.replyLabRecordableAttemptStages.contains(trace.stage),
+              trace.stage != CloudPauseSkipReason.targetChanged.rawValue || trace.textAllowed,
               !secureEventInputChecker() else { return }
         let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
         guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: configuredExcludedApps) else { return }
@@ -2125,6 +2240,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         private var heldMilliseconds = 0
         private var wroteAnything = false
         private var lastWrittenLength = 0
+        private var lastWrittenText: String?
         private var personalLookup: PersonalLookupState
         private var outcome: HoldOutcome
         private var expiryTimer: Task<Void, Never>?
@@ -2199,6 +2315,12 @@ final class GhostBrainServerHost: @unchecked Sendable {
         /// Whether any prefix reached the keyboard. The terminal line must
         /// honour the base ghost whenever this is true.
         var didStream: Bool { lock.withLock { wroteAnything } }
+
+        /// The last partial text actually written to the keyboard, if any.
+        var lastStreamedText: String? { lock.withLock { lastWrittenText } }
+
+        /// The first-stable-word latency observed on the stream, if any.
+        var streamedFirstStableWordMilliseconds: Int? { lock.withLock { firstStableWordMilliseconds } }
 
         private static let partialTargetFreshnessSeconds: TimeInterval = 0.050
 
@@ -2345,6 +2467,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             )) {
                 wroteAnything = true
                 lastWrittenLength = max(lastWrittenLength, text.count)
+                lastWrittenText = text
             } else {
                 failed = true
                 DiagnosticsLog.shared.record("ghost-partial-write-failed", metadata: [:])

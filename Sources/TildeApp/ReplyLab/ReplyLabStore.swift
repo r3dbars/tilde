@@ -28,6 +28,10 @@ struct ReplyLabServedRecord: Sendable, Equatable {
     var requestMilliseconds: Int? = nil
     var sceneWaitMilliseconds: Int? = nil
     var firstStableWordMilliseconds: Int? = nil
+    /// True when a streaming Tier-1 reply was cancelled or disconnected after
+    /// at least one partial reached the keyboard; `reply` holds the last
+    /// streamed prefix actually written.
+    var streamCancelled: Bool? = nil
 }
 
 /// One Tier-2 cloud attempt that showed nothing (declined, filtered, stale,
@@ -63,10 +67,13 @@ struct ReplyLabAttemptRecord: Sendable, Equatable {
 /// - Strictly OFF unless `ReplyLabCaptureEnabled` is on; when off, nothing is
 ///   written. Excluded apps, Secure Input, and sensitive scenes are never
 ///   recorded.
-/// - One owner-only (`0600`) JSON Lines file under the app's Application
-///   Support directory (capped at 200 MB); never synced, never sent anywhere.
-/// - Wiped by Delete Learning Data (`TildeLocalOutcomeStores.deleteAll`) and
-///   by the Cloud Pause memory-index delete.
+/// - An owner-only (`0600`) JSON Lines file under the app's Application
+///   Support directory; the current file is capped at 200 MB and rotates once
+///   into `reply-lab.previous.jsonl` (about 400 MB total); never synced, never
+///   sent anywhere.
+/// - Both files are wiped by Delete Learning Data
+///   (`TildeLocalOutcomeStores.deleteAll`) and by the Cloud Pause memory-index
+///   delete.
 /// - Never written to diagnostics.
 actor ReplyLabStore {
     static let fileName = "reply-lab.jsonl"
@@ -165,6 +172,10 @@ actor ReplyLabStore {
         }
 
         private let lock = NSLock()
+        /// Separate lock for delete generations, never held across disk I/O so
+        /// request-start reads never contend with `append` or `delete` I/O.
+        /// Lock order when both are acquired: `lock` then `generationLock`.
+        private let generationLock = NSLock()
         private var generations: [String: UInt64] = [:]
         private var servedReplyIDs: [String: BoundedReplyIDSet] = [:]
         private var pendingOutcomes: [String: [PendingOutcome]] = [:]
@@ -182,13 +193,23 @@ actor ReplyLabStore {
         }
 
         func currentGeneration(for url: URL) -> UInt64 {
-            lock.withLock { generations[key(for: url)] ?? 0 }
+            let pathKey = key(for: url)
+            return generationLock.withLock { generations[pathKey] ?? 0 }
+        }
+
+        func clearPendingOutcomes(for url: URL) {
+            let pathKey = key(for: url)
+            lock.withLock {
+                _ = pendingOutcomes.removeValue(forKey: pathKey)
+            }
         }
 
         func delete(at url: URL) -> Bool {
             lock.withLock {
                 let pathKey = key(for: url)
-                generations[pathKey] = (generations[pathKey] ?? 0) &+ 1
+                generationLock.withLock {
+                    generations[pathKey] = (generations[pathKey] ?? 0) &+ 1
+                }
                 servedReplyIDs.removeValue(forKey: pathKey)
                 pendingOutcomes.removeValue(forKey: pathKey)
                 guard FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path) else {
@@ -214,34 +235,32 @@ actor ReplyLabStore {
                 return false
             }
             let previousURL = ReplyLabStore.previousFileURL(for: url)
-            let currentSize = ReplyLabStore.regularFileSize(at: url)
-            if currentSize > 0, Int64(payload.count) > maximumFileBytes - currentSize {
-                guard SecureLocalStorage.replaceOwnerOnlyFile(at: previousURL, with: url) else {
-                    return false
-                }
-            }
             guard SecureLocalStorage.ensureOwnerOnlyDirectory(at: url.deletingLastPathComponent()),
                   var handle = SecureLocalStorage.openFileForAppending(at: url) else {
                 return false
             }
             var info = stat()
-            if fstat(handle.fileDescriptor, &info) == 0 {
-                let openSize = Int64(info.st_size)
-                if openSize > 0, Int64(payload.count) > maximumFileBytes - openSize {
+            guard fstat(handle.fileDescriptor, &info) == 0 else {
+                try? handle.close()
+                return false
+            }
+            let openSize = Int64(info.st_size)
+            if openSize > 0, Int64(payload.count) > maximumFileBytes - openSize {
+                try? handle.close()
+                guard SecureLocalStorage.replaceOwnerOnlyFile(at: previousURL, with: url),
+                      let rotatedHandle = SecureLocalStorage.openFileForAppending(at: url) else {
+                    return false
+                }
+                handle = rotatedHandle
+                guard fstat(handle.fileDescriptor, &info) == 0 else {
                     try? handle.close()
-                    guard SecureLocalStorage.replaceOwnerOnlyFile(at: previousURL, with: url),
-                          let rotatedHandle = SecureLocalStorage.openFileForAppending(at: url) else {
-                        return false
-                    }
-                    handle = rotatedHandle
-                    if fstat(handle.fileDescriptor, &info) == 0 {
-                        let freshSize = Int64(info.st_size)
-                        guard freshSize < maximumFileBytes,
-                              Int64(payload.count) <= maximumFileBytes - freshSize else {
-                            try? handle.close()
-                            return false
-                        }
-                    }
+                    return false
+                }
+                let freshSize = Int64(info.st_size)
+                guard freshSize < maximumFileBytes,
+                      Int64(payload.count) <= maximumFileBytes - freshSize else {
+                    try? handle.close()
+                    return false
                 }
             }
             defer { try? handle.close() }
@@ -273,7 +292,8 @@ actor ReplyLabStore {
         ) {
             lock.withLock {
                 let pathKey = key(for: url)
-                if let expectedGeneration, expectedGeneration != (generations[pathKey] ?? 0) {
+                let currentGeneration = generationLock.withLock { generations[pathKey] ?? 0 }
+                if let expectedGeneration, expectedGeneration != currentGeneration {
                     return
                 }
                 if case let .outcome(replyID) = kind {
@@ -339,9 +359,10 @@ actor ReplyLabStore {
     }
 
     private static func regularFileSize(at url: URL) -> Int64 {
-        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard values?.isRegularFile == true else { return 0 }
-        return Int64(values?.fileSize ?? 0)
+        var info = stat()
+        guard lstat(url.path, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG else { return 0 }
+        return Int64(info.st_size)
     }
 
     private let fileURL: URL
@@ -390,6 +411,7 @@ actor ReplyLabStore {
         if let value = record.requestMilliseconds { line["requestMilliseconds"] = value }
         if let value = record.sceneWaitMilliseconds { line["sceneWaitMilliseconds"] = value }
         if let value = record.firstStableWordMilliseconds { line["firstStableWordMilliseconds"] = value }
+        if let streamCancelled = record.streamCancelled { line["streamCancelled"] = streamCancelled }
         append(
             line,
             kind: .served(replyID: record.replyID, maximumTrackedReplyIDs: maximumTrackedReplyIDs),
@@ -500,7 +522,10 @@ actor ReplyLabStore {
         kind: FileCoordinator.RecordKind,
         expectedGeneration: UInt64?
     ) {
-        guard isEnabled() else { return }
+        guard isEnabled() else {
+            Self.coordinator.clearPendingOutcomes(for: fileURL)
+            return
+        }
         let timestamp = now()
         var stamped = object
         stamped["ts"] = timestampFormatter.string(from: timestamp)
