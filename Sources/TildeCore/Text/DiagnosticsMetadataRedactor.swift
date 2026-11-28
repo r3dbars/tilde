@@ -93,6 +93,9 @@ public enum DiagnosticsMetadataRedactor {
         // with the no-suggestion sentinel, the output cleaner rejected its
         // reply, or the turn never completed / state moved on mid-call.
         "declined", "filtered", "stale",
+        // `instructed-reply` IME ghost-note stages (`GhostInputController`):
+        // genuine model decline/filter rejection vs infrastructure/timeout failure.
+        "declined-note", "unreachable-note",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {

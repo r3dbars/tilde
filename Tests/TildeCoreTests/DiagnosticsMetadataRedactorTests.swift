@@ -247,6 +247,8 @@ extension DiagnosticsMetadataRedactorTests {
         #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "kind", value: "instructed-reply") == "kind=instructed-reply")
         #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "served") == "stage=served")
         #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "unsupported-fact") == "stage=unsupported-fact")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "declined-note") == "stage=declined-note")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "unreachable-note") == "stage=unreachable-note")
         #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "totalMilliseconds", value: "1840") == "totalMilliseconds=1840")
         #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "tell her thursday") == "stage=String(17 chars)")
         #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "instruction", value: "tell her") == "metadata=String(8 chars)")

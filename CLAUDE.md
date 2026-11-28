@@ -40,15 +40,20 @@ CLI child runs at a time (teardown is serialized before starting a replacement).
 **Instructed replies:** with Cloud Pause ON, typing `@@ <instruction>` and a
 plain Return is an explicit, user-invoked Cloud Pause request; the instruction
 is sent with the same scrubbing as text before cursor (plus the draft before
-`@@` and the usual gated sources; a sensitive scene is dropped, not sent), the
-command stays untouched while a marked spinner renders after it at the caret,
-and once ready the verified command (plus any committed spinner frame) is
-replaced with the finished message as real text via IMKit `insertText`, never
-sent (logging `"replacement-ignored"` without inserting again if the host
-ignores `replacementRange`, or clearing only marked spinner text and logging
-`"lost"` if verification fails); any other ending (including Secure Input,
-which also swallows Return) simply removes the spinner without rewriting the
-command or touching a non-empty selection; never read ahead or cached. **Rich
+`@@` and the usual gated sources; a sensitive scene is dropped, not sent) and
+the prompt always writes a best attempt (no declines). The command stays
+untouched until the reply is inserted while a marked spinner renders after it
+at the caret, and once ready the verified command is replaced with the finished
+message as real text via IMKit `insertText`, never sent (cleaning up any
+trailing committed spinner frame; logging `"replacement-ignored"` without
+inserting again if the host ignores `replacementRange`, or clearing only the
+spinner and logging `"lost"` if verification fails). Escape, any other key, a
+click, Secure Input (which also swallows Return), or a composition ending
+removes only the spinner without rewriting the command or touching a non-empty
+selection; a genuine decline or post-generation filter rejection shows a brief
+gray marked-text note (`"declined-note"`), and an infrastructure failure or
+timeout shows a distinct brief gray note (`"unreachable-note"`), cleared on
+key, click, blur, or timeout; never read ahead or cached. **Rich
 context** (`CloudPauseSendsRichContext`, owner opt-in, OFF by default, effective
 only with Cloud Pause ON): every cloud prompt surface is scrubbed with
 `SecretRules.ScrubConfig.forPromptContext` and local paths are kept, so

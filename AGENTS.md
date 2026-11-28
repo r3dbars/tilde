@@ -69,19 +69,24 @@ safer, or simpler.
     only when Screen Memory is ON and not excluded; a sensitive scene does not
     block the request but is dropped from the prompt and never recorded;
     memories; voice examples only under `CloudPauseSendsPersonalVoice`). The
-    command text stays untouched in the field while a marked-text spinner
-    renders after it at the caret, and once the reply is ready Tilde verifies
-    the command text and draft tail and replaces the command (plus any
-    committed spinner frame) with the finished message as real text through
-    IMKit (`insertText`), never sent — logging a text-free
+    prompt always writes a best attempt following the instruction (no declines
+    or placeholder brackets). The command text stays untouched in the field
+    until the reply is inserted while a marked-text spinner renders after it at
+    the caret; once the reply is ready, Tilde clears the spinner, verifies the
+    command text and draft tail, and replaces the command (cleaning up any
+    trailing committed spinner frame) with the finished message as real text
+    through IMKit (`insertText`), never sent — logging a text-free
     `"replacement-ignored"` stage without inserting again if the host ignored
-    `replacementRange`, or clearing only marked spinner text and logging
-    `"lost"` if verification fails. Escape, a failure, a timeout, any other
-    key, a click, Secure Input, or a composition ending simply removes the
-    spinner (clearing marked text or replacing a committed spinner frame with
-    `""`, never rewriting the untouched command and never touching a non-empty
-    selection); Return under Secure Input mid-request is swallowed after
-    removing the spinner. It is a live turn only: never read ahead, never
+    `replacementRange`, or clearing only the spinner and logging `"lost"` if
+    verification fails. Escape, any other key, a click, Secure Input, or a
+    composition ending removes only the spinner (never rewriting the untouched
+    command and never touching a non-empty selection); Return under Secure
+    Input mid-request is swallowed after removing the spinner. If the reply is
+    still declined or filtered empty after generation, Tilde shows a brief
+    (~2.5 s) gray marked-text note (`"declined-note"`), never inserted as real
+    text and cleared on any key, click, blur, or timeout; an infrastructure
+    failure or timeout shows a distinct brief gray note (`"unreachable-note"`)
+    under the same gates. It is a live turn only: never read ahead, never
     cached.
   - **Rich context (owner opt-in, 2026-11-28):** `CloudPauseSendsRichContext`,
     strictly OFF by default and effective only while Cloud Pause Thinker is
