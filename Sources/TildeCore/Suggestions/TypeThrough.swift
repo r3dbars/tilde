@@ -145,7 +145,7 @@ public struct TypeThroughFieldChain: Equatable, Sendable {
         live: InlineSuggestionTicket,
         liveContext: String,
         visible: InlineSuggestionTicket,
-        toleratesSettling: Bool = true
+        toleratesSettling: Bool
     ) -> (verdict: SpeculativeChainKey.SettleVerdict, entry: Entry?) {
         guard toleratesSettling, let expected, expected.ticket == visible else {
             return visible.matchesFieldState(of: live)

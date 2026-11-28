@@ -1273,10 +1273,8 @@ struct GhostInputControllerClickAndTypeThroughTests {
     @Test("Allow-listed Apple NSTextView hosts type through with no blank frame and reuse cached style")
     func nativeTypeThroughHasNoBlankFrame() throws {
         #expect(GhostInputController.inlineTypeThroughBundleIdentifiers == [
-            "com.apple.MobileSMS",
             "com.apple.Notes",
             "com.apple.TextEdit",
-            "com.apple.mail",
         ])
         let controller = GhostInputController()
         var closes: [GhostCloseReason] = []

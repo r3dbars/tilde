@@ -631,12 +631,12 @@ struct InlineSuggestionStateTests {
         let t3 = t2.advancing(with: " ", boundedContext: "hello", utf16Limit: 3_000)
         chain.append(.init(ticket: t3, context: "hello "))
         #expect(chain.entries.count == TypeThroughFieldChain.capacity)
-        #expect(chain.resolve(live: liveT0, liveContext: "hel", visible: t3).entry == nil)
+        #expect(chain.resolve(live: liveT0, liveContext: "hel", visible: t3, toleratesSettling: true).entry == nil)
 
         // A chain that does not describe the visible ghost accepts only an
         // exact live match.
-        #expect(chain.resolve(live: liveT0, liveContext: "hel", visible: t0).verdict == .settled)
-        #expect(chain.resolve(live: liveT2, liveContext: "hello", visible: t0).entry == nil)
+        #expect(chain.resolve(live: liveT0, liveContext: "hel", visible: t0, toleratesSettling: true).verdict == .settled)
+        #expect(chain.resolve(live: liveT2, liveContext: "hello", visible: t0, toleratesSettling: true).entry == nil)
     }
 
     @Test("Only a first-character mismatch counts as typed past")

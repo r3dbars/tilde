@@ -340,15 +340,15 @@ final class GhostInputController: IMKInputController {
     ) async -> GhostBrainResponse
     var localCompletionForTesting: LocalCompletionHandler?
 
-    /// Verified Apple NSTextView hosts where `insertText` atomically replaces
-    /// the marked range so type-through can re-mark the remainder without a
-    /// blank frame between. Every other host keeps the hide-first sequence
-    /// while still reusing `cachedGhostStyle`.
+    /// AppKit `NSTextView` hosts where `insertText` replaces the marked range,
+    /// so type-through can re-mark the remainder without a blank frame
+    /// between. Not yet confirmed by a live IMKit check; Messages (Catalyst)
+    /// and Mail compose (WebKit) are deliberately excluded until they are.
+    /// Every other host keeps the hide-first sequence while still reusing
+    /// `cachedGhostStyle`.
     static let inlineTypeThroughBundleIdentifiers: Set<String> = [
-        "com.apple.MobileSMS",
         "com.apple.Notes",
         "com.apple.TextEdit",
-        "com.apple.mail",
     ]
 
     private func activeClient() -> IMKTextInput? {
