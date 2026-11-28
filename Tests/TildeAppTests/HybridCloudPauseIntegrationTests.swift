@@ -2445,6 +2445,117 @@ struct HybridCloudPauseIntegrationTests {
         #expect(cachedHit?.origin == .readAheadHit)
         #expect(await spyClient.completeCount == 3)
     }
+
+    @Test("27. Two phone-number threads with identical scrubbed titles never collide in read-ahead cache")
+    func phoneNumberThreadsDoNotCollideAfterScrubbing() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let spyClient = ReadAheadSpyClient(replyText: "Yes, 2pm works great.")
+        let clock = AtomicUInt64Box(1_000_000_000)
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { true },
+            screenMemoryEnabled: { true },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            readAheadTTLNanoseconds: 180_000_000_000,
+            nowNanoseconds: { clock.current },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let app = "com.apple.MobileSMS"
+        let sharedTurns = [
+            ScreenScene.ConversationTurn(speaker: .other, text: "Are we still on for 2pm?"),
+        ]
+        let rawSceneA = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: sharedTurns,
+            referenceSnippets: [],
+            windowTitle: "+1 (555) 123-4567"
+        )
+        let rawSceneB = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: sharedTurns,
+            referenceSnippets: [],
+            windowTitle: "+1 (555) 987-6543"
+        )
+
+        let scrubbedSceneA = try #require(CloudPausePolicy.scrubScene(rawSceneA, config: .forPersistence))
+        let scrubbedSceneB = try #require(CloudPausePolicy.scrubScene(rawSceneB, config: .forPersistence))
+        // Both phone-number window titles scrub to the same redaction marker.
+        #expect(scrubbedSceneA.windowTitle == scrubbedSceneB.windowTitle)
+
+        let digestA = try #require(CloudPausePolicy.emptyCursorTitleDigest(
+            appBundleIdentifier: app,
+            windowTitle: rawSceneA.windowTitle
+        ))
+        let digestB = try #require(CloudPausePolicy.emptyCursorTitleDigest(
+            appBundleIdentifier: app,
+            windowTitle: rawSceneB.windowTitle
+        ))
+        #expect(digestA != digestB)
+
+        let keyA = try #require(CloudPauseCoordinator.makeReadAheadSceneKey(
+            appBundleIdentifier: app,
+            scene: scrubbedSceneA,
+            windowTitleDigest: digestA
+        ))
+        let keyB = try #require(CloudPauseCoordinator.makeReadAheadSceneKey(
+            appBundleIdentifier: app,
+            scene: scrubbedSceneB,
+            windowTitleDigest: digestB
+        ))
+        #expect(!keyA.matches(keyB))
+        #expect(!keyB.matches(keyA))
+
+        let reqA = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: scrubbedSceneA,
+            appBundleIdentifier: app,
+            fieldSessionIdentifier: UUID().uuidString,
+            windowTitleDigest: digestA
+        )
+        let reqB = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: scrubbedSceneB,
+            appBundleIdentifier: app,
+            fieldSessionIdentifier: UUID().uuidString,
+            windowTitleDigest: digestB
+        )
+
+        // Prefetch thread A into the read-ahead cache.
+        await coordinator.prefetchEmptyCursorIfNeeded(reqA)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await spyClient.completeCount == 1)
+
+        // Focusing thread B (same scrubbed title, different raw phone number)
+        // must NOT hit thread A's cache — it must serve a fresh live call.
+        clock.current += 1_000_000_000
+        let replyB = await coordinator.complete(reqB)
+        #expect(replyB?.origin == .live)
+        #expect(await spyClient.completeCount == 2)
+
+        // Refocusing thread B hits thread B's cached live reply.
+        let replyBHit = await coordinator.complete(reqB)
+        #expect(replyBHit?.origin == .readAheadHit)
+        #expect(await spyClient.completeCount == 2)
+
+        // Switching back to thread A misses thread B's cache and serves live.
+        let replyA = await coordinator.complete(reqA)
+        #expect(replyA?.origin == .live)
+        #expect(await spyClient.completeCount == 3)
+    }
 }
 
 private final class AtomicUInt64Box: @unchecked Sendable {

@@ -277,49 +277,149 @@ struct GhostInputControllerTests {
             postCommitContext: "ok"
         ))
 
-        // Empty snapshot never yields send.
+        // Empty snapshot or nil inputs never yield send.
         #expect(!GhostInputController.didFieldClearAfterCommit(
             snapshot: "   ",
             postCommitContext: ""
         ))
+        #expect(!GhostInputController.didFieldClearAfterCommit(
+            snapshot: nil,
+            postCommitContext: ""
+        ))
+        #expect(!GhostInputController.didFieldClearAfterCommit(
+            snapshot: draft,
+            postCommitContext: nil
+        ))
+        #expect(!GhostInputController.didFieldClearAfterCommit(
+            snapshot: nil,
+            postCommitContext: nil
+        ))
+
+        // Pending send evaluation treats nil re-read as unknown (.wait) until final (.drop).
+        #expect(GhostInputController.evaluatePendingReplyLabSend(
+            snapshot: draft,
+            postCommitContext: nil,
+            final: false
+        ) == .wait)
+        #expect(GhostInputController.evaluatePendingReplyLabSend(
+            snapshot: draft,
+            postCommitContext: nil,
+            final: true
+        ) == .drop)
+        #expect(GhostInputController.evaluatePendingReplyLabSend(
+            snapshot: nil,
+            postCommitContext: "",
+            final: false
+        ) == .drop)
+        #expect(GhostInputController.evaluatePendingReplyLabSend(
+            snapshot: draft,
+            postCommitContext: "",
+            final: false
+        ) == .send)
+        #expect(GhostInputController.evaluatePendingReplyLabSend(
+            snapshot: draft,
+            postCommitContext: draft + "\n",
+            final: false
+        ) == .wait)
+        #expect(GhostInputController.evaluatePendingReplyLabSend(
+            snapshot: draft,
+            postCommitContext: draft + "\n",
+            final: true
+        ) == .drop)
     }
 
-    @Test("Active cloud reply field matching rejects owner/caret/bundle changes on the same controller")
+    @Test("Strict Reply Lab reader fails closed on unreadable fields and never falls back")
+    func strictReplyLabContextReader() {
+        // Valid empty field at caret 0.
+        #expect(GhostInputController.readableReplyLabContext(
+            isSecureInput: false,
+            selection: NSRange(location: 0, length: 0),
+            readSubstring: { _ in nil }
+        ) == "")
+
+        // Valid readable text before caret.
+        #expect(GhostInputController.readableReplyLabContext(
+            isSecureInput: false,
+            selection: NSRange(location: 11, length: 0),
+            readSubstring: { range in
+                range == NSRange(location: 0, length: 11) ? "Sounds good" : nil
+            }
+        ) == "Sounds good")
+
+        // Secure Input -> nil.
+        #expect(GhostInputController.readableReplyLabContext(
+            isSecureInput: true,
+            selection: NSRange(location: 5, length: 0),
+            readSubstring: { _ in "hello" }
+        ) == nil)
+
+        // No caret (NSNotFound) -> nil.
+        #expect(GhostInputController.readableReplyLabContext(
+            isSecureInput: false,
+            selection: NSRange(location: NSNotFound, length: 0),
+            readSubstring: { _ in "hello" }
+        ) == nil)
+
+        // Non-empty selection -> nil.
+        #expect(GhostInputController.readableReplyLabContext(
+            isSecureInput: false,
+            selection: NSRange(location: 5, length: 3),
+            readSubstring: { _ in "hello" }
+        ) == nil)
+
+        // attributedSubstring returns nil for caret > 0 -> nil.
+        #expect(GhostInputController.readableReplyLabContext(
+            isSecureInput: false,
+            selection: NSRange(location: 10, length: 0),
+            readSubstring: { _ in nil }
+        ) == nil)
+
+        // Caret > 0 with empty string returned -> nil.
+        #expect(GhostInputController.readableReplyLabContext(
+            isSecureInput: false,
+            selection: NSRange(location: 10, length: 0),
+            readSubstring: { _ in "" }
+        ) == nil)
+    }
+
+    @Test("Active cloud reply field matching compares bundle and generation, and owner-switch ignores nil resets")
     func activeCloudReplyFieldMatching() {
-        let owner = GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 24)
         #expect(GhostInputController.matchesActiveCloudReplyField(
             replyBundle: "com.example.chat",
-            expectedOwner: owner,
-            currentOwner: owner
+            replyFieldGeneration: 3,
+            currentBundle: "com.example.chat",
+            currentFieldGeneration: 3
         ))
-        // Different caret in the same app (e.g. another channel or input box) fails closed.
+        // A field generation bump (e.g. commitComposition, activateServer, content reset) fails closed.
         #expect(!GhostInputController.matchesActiveCloudReplyField(
             replyBundle: "com.example.chat",
-            expectedOwner: owner,
-            currentOwner: GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 0)
+            replyFieldGeneration: 3,
+            currentBundle: "com.example.chat",
+            currentFieldGeneration: 4
         ))
         // Different app bundle fails closed.
         #expect(!GhostInputController.matchesActiveCloudReplyField(
             replyBundle: "com.example.chat",
-            expectedOwner: owner,
-            currentOwner: GhostInputController.FallbackOwner(bundle: "com.apple.Notes", caret: 24)
+            replyFieldGeneration: 3,
+            currentBundle: "com.apple.Notes",
+            currentFieldGeneration: 3
         ))
-        // Missing expected or current owner fails closed.
-        #expect(!GhostInputController.matchesActiveCloudReplyField(
-            replyBundle: "com.example.chat",
-            expectedOwner: nil,
-            currentOwner: owner
-        ))
-        #expect(!GhostInputController.matchesActiveCloudReplyField(
-            replyBundle: "com.example.chat",
-            expectedOwner: owner,
-            currentOwner: nil
-        ))
+        // Empty bundle fails closed.
         #expect(!GhostInputController.matchesActiveCloudReplyField(
             replyBundle: "",
-            expectedOwner: GhostInputController.FallbackOwner(bundle: "", caret: 0),
-            currentOwner: GhostInputController.FallbackOwner(bundle: "", caret: 0)
+            replyFieldGeneration: 3,
+            currentBundle: "",
+            currentFieldGeneration: 3
         ))
+
+        // Real same-client fallback owner switch requires BOTH owners non-nil and differing.
+        let ownerA = GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 24)
+        let ownerB = GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 0)
+        #expect(GhostInputController.isRealFallbackOwnerSwitch(previous: ownerA, current: ownerB))
+        #expect(!GhostInputController.isRealFallbackOwnerSwitch(previous: ownerA, current: ownerA))
+        #expect(!GhostInputController.isRealFallbackOwnerSwitch(previous: nil, current: ownerB))
+        #expect(!GhostInputController.isRealFallbackOwnerSwitch(previous: ownerA, current: nil))
+        #expect(!GhostInputController.isRealFallbackOwnerSwitch(previous: nil, current: nil))
     }
 
     @Test("ServedInteractionPolicy adopts replyLabEnabled (defaulting off for older apps) and gates outcome reporting")
@@ -347,28 +447,407 @@ struct GhostInputControllerTests {
     }
 }
 
+@Suite("Ghost input controller Reply Lab lifecycle", .serialized)
+@MainActor
+struct GhostInputControllerReplyLabLifecycleTests {
+    private func withReplyLabEnabled(_ enabled: Bool, body: () throws -> Void) rethrows {
+        ServedConfiguration.adopt(
+            GhostBrainResponse.recorded.stamped(
+                cloudPauseEnabled: true,
+                replyLabEnabled: enabled
+            )
+        )
+        defer {
+            ServedConfiguration.adopt(
+                GhostBrainResponse.recorded.stamped(
+                    cloudPauseEnabled: false,
+                    replyLabEnabled: false
+                )
+            )
+        }
+        try body()
+    }
+
+    @Test("Accept, Backspace, type, then Return still yields .sent and present overwrites stale fallbackOwner")
+    func editAfterPresentStillAttributesSent() {
+        withReplyLabEnabled(true) {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+
+            let chatClient = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 0, length: 0),
+                text: ""
+            )
+
+            // Seed a stale non-nil fallbackOwner from an earlier caret position.
+            let staleClient = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 42, length: 0),
+                text: String(repeating: "x", count: 42)
+            )
+            controller.seedFallbackOwnerOnFocus(client: staleClient)
+            #expect(controller.fallbackOwnerForTesting == GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 42))
+
+            // Presenting a new reply updates fallbackOwner from the live field (caret 0).
+            let replyID = UUID().uuidString
+            let response = GhostBrainResponse.suggestion(
+                "Sounds good",
+                register: .chat,
+                source: .cloudPause
+            ).stamped(opportunityID: replyID, reason: .shown, generated: true)
+            controller.finalizeCloudReplyPresentation(
+                isVisible: true,
+                result: response,
+                expectedReplyID: replyID,
+                field: GhostInputController.FieldSnapshot(
+                    selection: NSRange(location: 0, length: 0),
+                    bundleIdentifier: "com.example.chat"
+                )
+            )
+            #expect(controller.activeCloudReplyIDForTesting == replyID)
+            #expect(controller.fallbackOwnerForTesting == GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 0))
+            #expect(events.map(\.kind) == [.shown])
+
+            // Simulate accept ("Sounds good", advancing fallbackOwner to caret 11),
+            // Backspace (keyCode 51 resets fallbackOwner to nil),
+            // then typing "!" -> "Sounds goo!".
+            chatClient.setText("Sounds good")
+            controller.appendFallbackForTesting("Sounds good", client: chatClient)
+            #expect(controller.fallbackOwnerForTesting == GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 11))
+            if let backspaceEvent = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: 0,
+                context: nil,
+                characters: "\u{7F}",
+                charactersIgnoringModifiers: "\u{7F}",
+                isARepeat: false,
+                keyCode: 51
+            ) {
+                _ = controller.handle(backspaceEvent, client: chatClient)
+            }
+            #expect(controller.fallbackOwnerForTesting == nil)
+            #expect(controller.activeCloudReplyIDForTesting == replyID)
+            chatClient.setText("Sounds goo")
+
+            // Next printable keystroke sees previous fallbackOwner == nil -> must NOT clear activeCloudReply.
+            if let bangEvent = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: 0,
+                context: nil,
+                characters: "!",
+                charactersIgnoringModifiers: "!",
+                isARepeat: false,
+                keyCode: 18
+            ) {
+                _ = controller.handle(bangEvent, client: chatClient)
+            }
+            #expect(controller.activeCloudReplyIDForTesting == replyID)
+
+            // Plain Return captures strict snapshot and schedules pending send.
+            controller.noteCommitKeyForTesting(chatClient, sends: true)
+            #expect(controller.hasPendingReplyLabSendForTesting)
+
+            // Host fires commitComposition and clears the field after send:
+            // commitComposition must NOT wipe pendingReplyLabSend.
+            controller.commitComposition(chatClient)
+            #expect(controller.activeCloudReplyIDForTesting == nil)
+            #expect(controller.hasPendingReplyLabSendForTesting)
+
+            chatClient.setText("")
+            controller.resolvePendingReplyLabSendForTesting(client: chatClient, final: false)
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+            #expect(events.last?.kind == .sent)
+            #expect(events.last?.replyID == replyID)
+            #expect(events.last?.sentText == "Sounds goo!")
+        }
+    }
+
+    @Test("Bundle change and generation bumps do not attribute; pending send survives content reset and failed present but cancels on deactivateServer and bundle change")
+    func boundaryAndPendingSendCancellationRules() {
+        withReplyLabEnabled(true) {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+
+            let chatClient = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 0, length: 0),
+                text: ""
+            )
+            let notesClient = FakeIMKTextInputClient(
+                bundleIdentifier: "com.apple.Notes",
+                selection: NSRange(location: 5, length: 0),
+                text: "draft"
+            )
+
+            func presentReply() -> String {
+                let id = UUID().uuidString
+                let response = GhostBrainResponse.suggestion(
+                    "Sounds good",
+                    register: .chat,
+                    source: .cloudPause
+                ).stamped(opportunityID: id, reason: .shown, generated: true)
+                controller.finalizeCloudReplyPresentation(
+                    isVisible: true,
+                    result: response,
+                    expectedReplyID: id,
+                    field: GhostInputController.FieldSnapshot(
+                        selection: chatClient.selection,
+                        bundleIdentifier: "com.example.chat"
+                    )
+                )
+                return id
+            }
+
+            // 1. Content reset bumps generation and clears activeCloudReply -> Return does not attribute.
+            _ = presentReply()
+            let genBeforeReset = controller.replyLabFieldGenerationForTesting
+            controller.noteContentResetForTesting()
+            #expect(controller.replyLabFieldGenerationForTesting != genBeforeReset)
+            #expect(controller.activeCloudReplyIDForTesting == nil)
+            chatClient.setText("different thread")
+            controller.noteCommitKeyForTesting(chatClient, sends: true)
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+
+            // 2. Genuine bundle change at Return clears activeCloudReply and does not attribute.
+            _ = presentReply()
+            controller.noteCommitKeyForTesting(notesClient, sends: true)
+            #expect(controller.activeCloudReplyIDForTesting == nil)
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+
+            // 3. Pending send survives content reset and failed present, then sends on clear.
+            let pendingID = presentReply()
+            chatClient.setText("On my way")
+            controller.noteCommitKeyForTesting(chatClient, sends: true)
+            #expect(controller.hasPendingReplyLabSendForTesting)
+            controller.noteContentResetForTesting()
+            #expect(controller.hasPendingReplyLabSendForTesting)
+            controller.finalizeCloudReplyPresentation(
+                isVisible: false,
+                result: .silence,
+                expectedReplyID: UUID().uuidString,
+                field: GhostInputController.FieldSnapshot(
+                    selection: chatClient.selection,
+                    bundleIdentifier: "com.example.chat"
+                )
+            )
+            #expect(controller.hasPendingReplyLabSendForTesting)
+            chatClient.setText("")
+            controller.resolvePendingReplyLabSendForTesting(client: chatClient, final: false)
+            #expect(events.last?.kind == .sent)
+            #expect(events.last?.replyID == pendingID)
+            #expect(events.last?.sentText == "On my way")
+
+            // 4. deactivateServer cancels pending send.
+            _ = presentReply()
+            chatClient.setText("See you soon")
+            controller.noteCommitKeyForTesting(chatClient, sends: true)
+            #expect(controller.hasPendingReplyLabSendForTesting)
+            controller.handleDeactivateServer(client: chatClient)
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+
+            // 5. Bundle change cancels pending send.
+            _ = presentReply()
+            chatClient.setText("See you at 5")
+            controller.noteCommitKeyForTesting(chatClient, sends: true)
+            #expect(controller.hasPendingReplyLabSendForTesting)
+            controller.resolvePendingReplyLabSendForTesting(client: notesClient, final: false)
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+
+            // 6. Real non-nil -> different non-nil fallbackOwner switch in the same app clears activeCloudReply.
+            chatClient.setText("Sounds good")
+            _ = presentReply()
+            #expect(controller.activeCloudReplyIDForTesting != nil)
+            #expect(controller.fallbackOwnerForTesting == GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 11))
+            let otherFieldSameApp = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 0, length: 0),
+                text: ""
+            )
+            if let keyEvent = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: 0,
+                context: nil,
+                characters: "a",
+                charactersIgnoringModifiers: "a",
+                isARepeat: false,
+                keyCode: 0
+            ) {
+                _ = controller.handle(keyEvent, client: otherFieldSameApp)
+            }
+            #expect(controller.activeCloudReplyIDForTesting == nil)
+        }
+    }
+
+    @Test("Unreadable fields skip Return snapshot and drop pending sends after unreadable final re-read")
+    func unreadableFieldDoesNotFabricateSent() {
+        withReplyLabEnabled(true) {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+
+            let replyID = UUID().uuidString
+            let response = GhostBrainResponse.suggestion(
+                "Sounds good",
+                register: .chat,
+                source: .cloudPause
+            ).stamped(opportunityID: replyID, reason: .shown, generated: true)
+            controller.finalizeCloudReplyPresentation(
+                isVisible: true,
+                result: response,
+                expectedReplyID: replyID,
+                field: GhostInputController.FieldSnapshot(
+                    selection: NSRange(location: 0, length: 0),
+                    bundleIdentifier: "com.example.chat"
+                )
+            )
+
+            // Unreadable at Return (caret > 0, attributedSubstring nil) -> no pending send.
+            let unreadableClient = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 11, length: 0),
+                text: nil
+            )
+            controller.noteCommitKeyForTesting(unreadableClient, sends: true)
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+
+            // Readable at Return, then unreadable at intermediate re-read (waits) and final re-read (drops).
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 0, length: 0),
+                text: "Sounds good"
+            )
+            controller.noteCommitKeyForTesting(client, sends: true)
+            #expect(controller.hasPendingReplyLabSendForTesting)
+
+            client.text = nil
+            client.selection = NSRange(location: 11, length: 0)
+            controller.resolvePendingReplyLabSendForTesting(client: client, final: false)
+            #expect(controller.hasPendingReplyLabSendForTesting)
+
+            controller.resolvePendingReplyLabSendForTesting(client: client, final: true)
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+            #expect(!events.contains(where: { $0.kind == .sent }))
+        }
+    }
+
+    @Test("When Reply Lab is off, controller sets no activeCloudReply and makes zero Reply Lab host queries at Return")
+    func replyLabOffDoesZeroWorkAndZeroHostQueries() {
+        withReplyLabEnabled(false) {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+
+            let replyID = UUID().uuidString
+            let response = GhostBrainResponse.suggestion(
+                "Sounds good",
+                register: .chat,
+                source: .cloudPause
+            ).stamped(opportunityID: replyID, reason: .shown, generated: true)
+            controller.finalizeCloudReplyPresentation(
+                isVisible: true,
+                result: response,
+                expectedReplyID: replyID,
+                field: GhostInputController.FieldSnapshot(
+                    selection: NSRange(location: 0, length: 0),
+                    bundleIdentifier: "com.example.chat"
+                )
+            )
+            #expect(controller.activeCloudReplyIDForTesting == nil)
+            #expect(events.isEmpty)
+
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 0, length: 0),
+                text: "Sounds good"
+            )
+            client.resetCallCounts()
+            controller.noteCommitKeyForTesting(client, sends: true)
+            #expect(client.selectedRangeCalls == 0)
+            #expect(client.bundleIdentifierCalls == 0)
+            #expect(client.attributedSubstringCalls == 0)
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+            #expect(events.isEmpty)
+        }
+    }
+}
+
 private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     let clientBundleIdentifier: String
     var selection: NSRange
+    var text: String?
+    private(set) var selectedRangeCalls = 0
+    private(set) var bundleIdentifierCalls = 0
+    private(set) var attributedSubstringCalls = 0
 
-    init(bundleIdentifier: String, selection: NSRange) {
+    init(bundleIdentifier: String, selection: NSRange, text: String? = nil) {
         self.clientBundleIdentifier = bundleIdentifier
-        self.selection = selection
+        self.text = text
+        if let text, selection.location == 0, selection.length == 0, !text.isEmpty {
+            self.selection = NSRange(location: text.utf16.count, length: 0)
+        } else {
+            self.selection = selection
+        }
     }
 
-    func insertText(_ string: Any!, replacementRange: NSRange) {}
+    func setText(_ newText: String) {
+        text = newText
+        selection = NSRange(location: newText.utf16.count, length: 0)
+    }
+
+    func resetCallCounts() {
+        selectedRangeCalls = 0
+        bundleIdentifierCalls = 0
+        attributedSubstringCalls = 0
+    }
+
+    func insertText(_ string: Any!, replacementRange: NSRange) {
+        guard let inserted = (string as? String) ?? (string as? NSAttributedString)?.string else { return }
+        if let current = text {
+            text = current + inserted
+            selection = NSRange(location: (current + inserted).utf16.count, length: 0)
+        }
+    }
     func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {}
-    func selectedRange() -> NSRange { selection }
+    func selectedRange() -> NSRange {
+        selectedRangeCalls += 1
+        return selection
+    }
     func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
-    func attributedSubstring(from range: NSRange) -> NSAttributedString! { nil }
-    func length() -> Int { 0 }
+    func attributedSubstring(from range: NSRange) -> NSAttributedString! {
+        attributedSubstringCalls += 1
+        guard let text else { return nil }
+        let ns = text as NSString
+        guard range.location != NSNotFound,
+              range.location >= 0,
+              range.length >= 0,
+              NSMaxRange(range) <= ns.length else {
+            return nil
+        }
+        return NSAttributedString(string: ns.substring(with: range))
+    }
+    func length() -> Int { text?.utf16.count ?? 0 }
     func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
     func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! { nil }
     func validAttributesForMarkedText() -> [Any]! { [] }
     func overrideKeyboard(withKeyboardNamed keyboardUniqueName: String!) {}
     func selectMode(_ modeIdentifier: String!) {}
     func supportsUnicode() -> Bool { true }
-    func bundleIdentifier() -> String! { clientBundleIdentifier }
+    func bundleIdentifier() -> String! {
+        bundleIdentifierCalls += 1
+        return clientBundleIdentifier
+    }
     func windowLevel() -> CGWindowLevel { 0 }
     func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
     func uniqueClientIdentifierString() -> String! { "fake-client" }

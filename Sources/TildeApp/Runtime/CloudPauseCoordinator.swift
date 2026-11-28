@@ -160,7 +160,11 @@ actor CloudPauseCoordinator {
               let app = request.appBundleIdentifier,
               !app.isEmpty,
               let scene = request.scrubbedScene,
-              let sceneKey = Self.makeReadAheadSceneKey(appBundleIdentifier: app, scene: scene) else {
+              let sceneKey = Self.makeReadAheadSceneKey(
+                  appBundleIdentifier: app,
+                  scene: scene,
+                  windowTitleDigest: request.windowTitleDigest
+              ) else {
             return
         }
         if let cached = cachedReadAhead, cached.sceneKey.matches(sceneKey) {
@@ -374,7 +378,11 @@ actor CloudPauseCoordinator {
               let scene = request.scrubbedScene,
               let app = request.appBundleIdentifier,
               !app.isEmpty,
-              let sceneKey = Self.makeReadAheadSceneKey(appBundleIdentifier: app, scene: scene) else {
+              let sceneKey = Self.makeReadAheadSceneKey(
+                  appBundleIdentifier: app,
+                  scene: scene,
+                  windowTitleDigest: request.windowTitleDigest
+              ) else {
             recordReadAheadOutcome("skipped")
             return
         }
@@ -424,7 +432,8 @@ actor CloudPauseCoordinator {
             register: request.register,
             scrubbedScene: scene,
             appBundleIdentifier: app,
-            fieldSessionIdentifier: nil
+            fieldSessionIdentifier: nil,
+            windowTitleDigest: request.windowTitleDigest
         )
 
         let task = Task<CloudPauseProviderResponse?, Never> { [weak self] in
@@ -519,7 +528,11 @@ actor CloudPauseCoordinator {
                       let scene = request.scrubbedScene else {
                     return nil
                 }
-                return Self.makeReadAheadSceneKey(appBundleIdentifier: app, scene: scene)
+                return Self.makeReadAheadSceneKey(
+                    appBundleIdentifier: app,
+                    scene: scene,
+                    windowTitleDigest: request.windowTitleDigest
+                )
             }()
             emptyCursorSceneKey = sceneKey
 
@@ -856,11 +869,13 @@ actor CloudPauseCoordinator {
     /// read-ahead caching. Delegates to `CloudPausePolicy.emptyCursorThreadSignature`.
     static func makeReadAheadSceneKey(
         appBundleIdentifier: String,
-        scene: ScreenScene.Scene
+        scene: ScreenScene.Scene,
+        windowTitleDigest: String? = nil
     ) -> CloudPausePolicy.EmptyCursorThreadSignature? {
         CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: appBundleIdentifier,
-            scene: scene
+            scene: scene,
+            windowTitleDigest: windowTitleDigest
         )
     }
 

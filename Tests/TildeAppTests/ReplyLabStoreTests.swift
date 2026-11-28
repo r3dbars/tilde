@@ -180,7 +180,7 @@ struct ReplyLabStoreTests {
             runtime: runtime,
             personalHistory: ReplyLabStubIngester(),
             cloudPauseProvider: { _ in nil },
-            replyLabOutcomeRecorder: { outcomes.append($0) },
+            replyLabOutcomeRecorder: { event, _ in outcomes.append(event) },
             replyLabGate: { true },
             cloudPauseGate: { true },
             diagnostics: .disabled,
@@ -203,8 +203,16 @@ struct ReplyLabStoreTests {
         let mixedPayloads: [String] = [
             // Personal History + replyOutcomeEvent
             #"{"v":1,"context":"","personalHistoryEvents":[{"text":"hi","source":"typed","appBundleIdentifier":"com.apple.MobileSMS","sessionIdentifier":"\#(sessionID)","occurredAt":0}],"replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"shown"}}"#,
+            // Personal History + opportunityID
+            #"{"v":1,"context":"","opportunityID":"\#(replyID)","personalHistoryEvents":[{"text":"hi","source":"typed","appBundleIdentifier":"com.apple.MobileSMS","sessionIdentifier":"\#(sessionID)","occurredAt":0}]}"#,
+            // Personal History + streamResponses
+            #"{"v":1,"context":"","streamResponses":true,"personalHistoryEvents":[{"text":"hi","source":"typed","appBundleIdentifier":"com.apple.MobileSMS","sessionIdentifier":"\#(sessionID)","occurredAt":0}]}"#,
             // Screen Memory + replyOutcomeEvent
             #"{"v":1,"context":"","screenMemoryEvent":{"kind":"textFieldFocused","sessionIdentifier":"\#(sessionID)"},"replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"shown"}}"#,
+            // Screen Memory + opportunityID
+            #"{"v":1,"context":"","opportunityID":"\#(replyID)","screenMemoryEvent":{"kind":"textFieldFocused","sessionIdentifier":"\#(sessionID)"}}"#,
+            // Screen Memory + streamResponses
+            #"{"v":1,"context":"","streamResponses":true,"screenMemoryEvent":{"kind":"textFieldFocused","sessionIdentifier":"\#(sessionID)"}}"#,
             // replyOutcomeEvent + opportunityID
             #"{"v":1,"context":"","opportunityID":"\#(replyID)","replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"shown"}}"#,
             // replyOutcomeEvent + streamResponses
@@ -230,27 +238,177 @@ struct ReplyLabStoreTests {
         let url = root.appendingPathComponent("ReplyLab/reply-lab.jsonl")
         let store = ReplyLabStore(fileURL: url, isEnabled: { true })
 
-        let preDeleteGeneration = ReplyLabStore.currentGeneration(for: url)
-        await store.recordServed(servedRecord(), expectedGeneration: preDeleteGeneration)
+        let preDeleteGeneration = store.currentGeneration
+        #expect(preDeleteGeneration == ReplyLabStore.currentGeneration(for: url))
+        let preDeleteReplyID = UUID().uuidString
+        await store.recordServed(servedRecord(replyID: preDeleteReplyID), expectedGeneration: preDeleteGeneration)
         #expect(FileManager.default.fileExists(atPath: url.path))
 
-        // Delete through the actor (bumps generation and removes file).
+        // Delete through the actor (bumps generation, clears served IDs, and removes file).
         #expect(await store.deleteAll())
         #expect(!FileManager.default.fileExists(atPath: url.path))
 
         // A late write carrying the pre-delete generation is dropped and does not recreate the file.
         await store.recordServed(servedRecord(), expectedGeneration: preDeleteGeneration)
         await store.recordOutcome(
-            ReplyOutcomeEvent(replyID: UUID().uuidString, kind: .shown),
+            ReplyOutcomeEvent(replyID: preDeleteReplyID, kind: .shown),
             expectedGeneration: preDeleteGeneration
+        )
+        // Even with the post-delete generation, an outcome for a pre-delete reply ID
+        // (held by the IME during its 10-minute window) is dropped and never recreates the file.
+        let postDeleteGeneration = store.currentGeneration
+        #expect(postDeleteGeneration != preDeleteGeneration)
+        await store.recordOutcome(
+            ReplyOutcomeEvent(replyID: preDeleteReplyID, kind: .sent, sentText: "see you at 10"),
+            expectedGeneration: postDeleteGeneration
         )
         #expect(!FileManager.default.fileExists(atPath: url.path))
 
         // Fresh writes after deletion still work normally.
-        let postDeleteGeneration = ReplyLabStore.currentGeneration(for: url)
-        #expect(postDeleteGeneration != preDeleteGeneration)
-        await store.recordServed(servedRecord(), expectedGeneration: postDeleteGeneration)
-        #expect(try lines(at: url).count == 1)
+        let freshReplyID = UUID().uuidString
+        await store.recordServed(servedRecord(replyID: freshReplyID), expectedGeneration: postDeleteGeneration)
+        await store.recordOutcome(
+            ReplyOutcomeEvent(replyID: freshReplyID, kind: .shown),
+            expectedGeneration: postDeleteGeneration
+        )
+        #expect(try lines(at: url).count == 2)
+    }
+
+    @Test("Outcome allowlist drops unknown/disabled-capture reply IDs, clears on static delete, and evicts oldest past cap")
+    func outcomeAllowlistDropsUnservedClearedAndEvictedIDs() async throws {
+        let home = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let url = ReplyLabStore.fileURL(homeDirectory: home, profile: .production)
+        let enabled = FlagBox(false)
+        let store = ReplyLabStore(
+            fileURL: url,
+            isEnabled: { enabled.current },
+            maximumTrackedReplyIDs: 3
+        )
+
+        // Reply served while capture was OFF is not tracked; turning capture ON
+        // later must still drop its outcomes.
+        let servedWhileOff = UUID().uuidString
+        await store.recordServed(servedRecord(replyID: servedWhileOff))
+        enabled.current = true
+        await store.recordOutcome(ReplyOutcomeEvent(replyID: servedWhileOff, kind: .shown))
+        await store.recordOutcome(ReplyOutcomeEvent(replyID: UUID().uuidString, kind: .dismissed))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        // Serving 4 replies with cap 3 evicts the oldest (r1) while keeping r2, r3, r4.
+        let r1 = UUID().uuidString
+        let r2 = UUID().uuidString
+        let r3 = UUID().uuidString
+        let r4 = UUID().uuidString
+        for id in [r1, r2, r3, r4] {
+            await store.recordServed(servedRecord(replyID: id), expectedGeneration: store.currentGeneration)
+        }
+        #expect(try lines(at: url).count == 4)
+
+        await store.recordOutcome(ReplyOutcomeEvent(replyID: r1, kind: .shown), expectedGeneration: store.currentGeneration)
+        #expect(try lines(at: url).count == 4)
+
+        await store.recordOutcome(ReplyOutcomeEvent(replyID: r2, kind: .shown), expectedGeneration: store.currentGeneration)
+        await store.recordOutcome(ReplyOutcomeEvent(replyID: r4, kind: .sent, sentText: "sounds good"), expectedGeneration: store.currentGeneration)
+        #expect(try lines(at: url).count == 6)
+
+        // Static Delete Learning Data (`TildeLocalOutcomeStores.deleteAll`) clears
+        // the allowlist and bumps the store generation synchronously.
+        let genBeforeStaticDelete = store.currentGeneration
+        #expect(TildeLocalOutcomeStores.deleteAll(homeDirectory: home, profile: .production))
+        #expect(store.currentGeneration != genBeforeStaticDelete)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        await store.recordOutcome(ReplyOutcomeEvent(replyID: r4, kind: .dismissed), expectedGeneration: store.currentGeneration)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test("handleCloudPause returns without awaiting disk write and drops stale write if deleted in flight")
+    func serverDoesNotAwaitDiskWriteAndRespectsGenerationAfterDelete() async throws {
+        final class AsyncLatch: @unchecked Sendable {
+            private let lock = NSLock()
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func wait() async {
+                await withCheckedContinuation { cont in
+                    let alreadyOpen = lock.withLock { () -> Bool in
+                        if opened { return true }
+                        waiters.append(cont)
+                        return false
+                    }
+                    if alreadyOpen { cont.resume() }
+                }
+            }
+            func signal() {
+                let toResume = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    opened = true
+                    let current = waiters
+                    waiters.removeAll()
+                    return current
+                }
+                for cont in toResume { cont.resume() }
+            }
+        }
+
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("ReplyLab/reply-lab.jsonl")
+        let store = ReplyLabStore(fileURL: url, isEnabled: { true })
+
+        let recorderStarted = AsyncLatch()
+        let releaseRecorder = AsyncLatch()
+        let recorderFinished = AsyncLatch()
+
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Are we still on for Thursday?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Messages"
+        )
+        let runtime = LlamaServerProcessHost(port: 19_917, assetResolver: { nil })
+        let host = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            sceneProvider: { _, _, _, _ in scene },
+            suggestionsGate: { true },
+            screenMemoryToggleGate: { true },
+            cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "Thursday works for me.") },
+            replyLabGenerationProvider: { store.currentGeneration },
+            replyLabServedRecorder: { record, expectedGeneration in
+                recorderStarted.signal()
+                await releaseRecorder.wait()
+                await store.recordServed(record, expectedGeneration: expectedGeneration)
+                recorderFinished.signal()
+            },
+            replyLabGate: { true },
+            cloudPauseGate: { true },
+            excludedAppsProvider: { [] },
+            secureEventInputChecker: { false },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+
+        let replyID = UUID().uuidString
+        // Must return immediately even though `replyLabServedRecorder` is blocked on `releaseRecorder`.
+        let response = await host.handleCloudPause(GhostBrainRequest(
+            context: "",
+            app: "com.apple.MobileSMS",
+            opportunityID: replyID,
+            requestKind: .emptyCursor
+        ))
+        #expect(response.outcome == .suggestion)
+        #expect(response.opportunityID == replyID)
+
+        await recorderStarted.wait()
+        // Delete Learning Data fires before the detached utility write completes.
+        #expect(await store.deleteAll())
+        releaseRecorder.signal()
+        await recorderFinished.wait()
+
+        // The stale write was dropped and did not recreate the file.
+        #expect(!FileManager.default.fileExists(atPath: url.path))
     }
 
     @Test("Reply Lab file stops appending once the byte cap is reached and preserves existing data")
@@ -398,7 +556,7 @@ struct ReplyLabStoreTests {
             suggestionsGate: { true },
             screenMemoryToggleGate: { true },
             cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "Thursday afternoon works for me.") },
-            replyLabServedRecorder: { box.append($0) },
+            replyLabServedRecorder: { record, _ in box.append(record) },
             cloudPauseGate: { true },
             excludedAppsProvider: { [] },
             secureEventInputChecker: { false },

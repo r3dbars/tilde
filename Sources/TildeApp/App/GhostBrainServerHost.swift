@@ -46,6 +46,10 @@ struct CloudPauseRequest: Equatable, Sendable {
     let scrubbedScene: ScreenScene.Scene?
     let appBundleIdentifier: String?
     public let fieldSessionIdentifier: String?
+    /// In-memory SHA-256 digest of the raw window title before scrubbing so
+    /// phone-number threads that scrub to identical redaction markers never
+    /// collide in read-ahead caching. Never sent off-device or stored.
+    let windowTitleDigest: String?
 
     init(
         kind: GhostBrainRequestKind,
@@ -53,7 +57,8 @@ struct CloudPauseRequest: Equatable, Sendable {
         register: ContinuationRegister,
         scrubbedScene: ScreenScene.Scene? = nil,
         appBundleIdentifier: String? = nil,
-        fieldSessionIdentifier: String? = nil
+        fieldSessionIdentifier: String? = nil,
+        windowTitleDigest: String? = nil
     ) {
         self.kind = kind
         self.scrubbedContext = scrubbedContext
@@ -61,6 +66,7 @@ struct CloudPauseRequest: Equatable, Sendable {
         self.scrubbedScene = scrubbedScene
         self.appBundleIdentifier = appBundleIdentifier
         self.fieldSessionIdentifier = fieldSessionIdentifier
+        self.windowTitleDigest = windowTitleDigest
     }
 }
 
@@ -143,10 +149,11 @@ final class GhostBrainServerHost: @unchecked Sendable {
     private let cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse?)?
     private let cloudPauseRejectionHandler: (@Sendable (CloudPauseRequest) async -> Void)?
     /// Owner-approved Reply Lab capture (local-only answer key): one record
-    /// per served cloud reply, and the writer's outcome events for it. Both
+    /// per served cloud reply, and the writer's outcome events for it. All
     /// `nil` by default, so tests and default installs persist nothing.
-    private let replyLabServedRecorder: (@Sendable (ReplyLabServedRecord) async -> Void)?
-    private let replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent) async -> Void)?
+    private let replyLabGenerationProvider: (@Sendable () -> UInt64)?
+    private let replyLabServedRecorder: (@Sendable (ReplyLabServedRecord, UInt64?) async -> Void)?
+    private let replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent, UInt64?) async -> Void)?
     private let replyLabGate: (@Sendable () -> Bool)?
     private let cloudPauseGate: (@Sendable () -> Bool)?
     /// Injectable excluded-app lookup for Tier-2 Cloud Pause gating. Defaults
@@ -185,8 +192,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
         personalPhraseMatchProvider: (@Sendable (String, ContinuationRegister, String?) -> PersonalPhraseMatch?)? = nil,
         cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse?)? = nil,
         cloudPauseRejectionHandler: (@Sendable (CloudPauseRequest) async -> Void)? = nil,
-        replyLabServedRecorder: (@Sendable (ReplyLabServedRecord) async -> Void)? = nil,
-        replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent) async -> Void)? = nil,
+        replyLabGenerationProvider: (@Sendable () -> UInt64)? = nil,
+        replyLabServedRecorder: (@Sendable (ReplyLabServedRecord, UInt64?) async -> Void)? = nil,
+        replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent, UInt64?) async -> Void)? = nil,
         replyLabGate: (@Sendable () -> Bool)? = nil,
         cloudPauseGate: (@Sendable () -> Bool)? = nil,
         excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
@@ -229,6 +237,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.personalPhraseMatchProvider = personalPhraseMatchProvider
         self.cloudPauseProvider = cloudPauseProvider
         self.cloudPauseRejectionHandler = cloudPauseRejectionHandler
+        self.replyLabGenerationProvider = replyLabGenerationProvider
         self.replyLabServedRecorder = replyLabServedRecorder
         self.replyLabOutcomeRecorder = replyLabOutcomeRecorder
         self.replyLabGate = replyLabGate
@@ -387,7 +396,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 return
             }
             if case let .replyOutcome(event) = request {
-                await self.replyLabOutcomeRecorder?(event)
+                if let recorder = self.replyLabOutcomeRecorder {
+                    let expectedGeneration = self.replyLabGenerationProvider?()
+                    await recorder(event, expectedGeneration)
+                }
                 _ = Self.write(
                     GhostBrainResponse.recorded.stamped(
                         cloudPauseEnabled: self.isCloudPauseEnabled,
@@ -1095,13 +1107,18 @@ final class GhostBrainServerHost: @unchecked Sendable {
             hostBundleIdentifier: completionRequest.app
         )
 
+        let rawTitleDigest = CloudPausePolicy.emptyCursorTitleDigest(
+            appBundleIdentifier: appBundle,
+            windowTitle: scene?.windowTitle
+        )
         let cloudRequest = CloudPauseRequest(
             kind: kind,
             scrubbedContext: scrubbedContext,
             register: register,
             scrubbedScene: scrubbedScene,
             appBundleIdentifier: appBundle,
-            fieldSessionIdentifier: completionRequest.fieldSessionIdentifier
+            fieldSessionIdentifier: completionRequest.fieldSessionIdentifier,
+            windowTitleDigest: rawTitleDigest
         )
 
         // Re-check every safety/privacy gate immediately before dispatching to
@@ -1311,6 +1328,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         if let replyLabServedRecorder,
            let replyID = opportunityID,
            UUID(uuidString: replyID) != nil {
+            let expectedGeneration = replyLabGenerationProvider?()
             let record = ReplyLabServedRecord(
                 replyID: replyID,
                 app: appBundle,
@@ -1321,7 +1339,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 context: scrubbedContext,
                 reply: served
             )
-            await replyLabServedRecorder(record)
+            Task.detached(priority: .utility) {
+                await replyLabServedRecorder(record, expectedGeneration)
+            }
         }
         return GhostBrainResponse.suggestion(
             served,
@@ -1601,7 +1621,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
         ) else {
             return .invalidRequest
         }
-        await replyLabOutcomeRecorder?(event)
+        if let recorder = replyLabOutcomeRecorder {
+            let expectedGeneration = replyLabGenerationProvider?()
+            await recorder(event, expectedGeneration)
+        }
         return GhostBrainResponse.recorded.stamped(
             cloudPauseEnabled: isCloudPauseEnabled,
             replyLabEnabled: isReplyLabEnabled
@@ -1676,6 +1699,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.replyOutcomeEvent == nil,
                   request.fieldSessionIdentifier == nil,
                   request.experimentArm == nil,
+                  request.opportunityID == nil,
+                  request.streamResponses == nil,
                   request.requestKind == nil,
                   PersonalHistoryEvent.validBatch(events) else {
                 return .failure(WireError.invalid)
@@ -1702,6 +1727,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.replyOutcomeEvent == nil,
                   request.fieldSessionIdentifier == nil,
                   request.experimentArm == nil,
+                  request.opportunityID == nil,
+                  request.streamResponses == nil,
                   request.requestKind == nil,
                   UUID(uuidString: event.sessionIdentifier) != nil else {
                 return .failure(WireError.invalid)

@@ -725,9 +725,9 @@ struct CloudPausePolicyTests {
                 windowTitle: "Slack - #infra-deploy"
             )
         ))
-        // Unread badge counts in window titles (parenthesized, bracketed, or
-        // standalone number tokens) normalize away so badge clearing on focus
-        // produces the exact same titleDigest and matches.
+        // Unread badge counts in window titles (parenthesized and bracketed
+        // forms only) normalize away so badge clearing on focus produces the
+        // exact same titleDigest and matches.
         let badgeTitledThread = try #require(CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: app,
             scene: ScreenScene.Scene(
@@ -746,18 +746,8 @@ struct CloudPausePolicyTests {
                 windowTitle: "Slack - [12] #infra-deploy"
             )
         ))
-        let standaloneNumberTitledThread = try #require(CloudPausePolicy.emptyCursorThreadSignature(
-            appBundleIdentifier: app,
-            scene: ScreenScene.Scene(
-                mode: .replying,
-                conversationTurns: windowCapture.conversationTurns,
-                referenceSnippets: [],
-                windowTitle: "4 Slack - #infra-deploy"
-            )
-        ))
         #expect(badgeTitledThread.titleDigest == signature.titleDigest)
         #expect(bracketBadgeTitledThread.titleDigest == signature.titleDigest)
-        #expect(standaloneNumberTitledThread.titleDigest == signature.titleDigest)
 
         // Different channel titles MUST NOT match even when the last two turns
         // are identical (prevents cross-conversation cache leaks).
@@ -902,7 +892,6 @@ struct CloudPausePolicyTests {
         #expect(badgeTitledThread.matches(signature))
         #expect(signature.matches(badgeTitledThread))
         #expect(bracketBadgeTitledThread.matches(signature))
-        #expect(standaloneNumberTitledThread.matches(signature))
 
         // Non-matches: different app, new message, different channel title,
         // different previous turn, one side missing previous turn, or
@@ -960,10 +949,16 @@ struct CloudPausePolicyTests {
             ))
         }
 
-        // Badge forms still normalize away cleanly.
+        // Only parenthesized and bracketed badge forms normalize away cleanly.
+        #expect(try sig("(3) #infra").titleDigest == sig("#infra").titleDigest)
         #expect(try sig("Slack - (3) #infra-deploy").titleDigest == sig("Slack - #infra-deploy").titleDigest)
         #expect(try sig("Slack - [12] #infra-deploy").titleDigest == sig("Slack - #infra-deploy").titleDigest)
-        #expect(try sig("3 Messages").titleDigest == sig("Messages").titleDigest)
+
+        // Leading numbers (such as years) are NOT stripped, so "2025 Planning" != "2026 Planning".
+        let planning2025 = try sig("2025 Planning")
+        let planning2026 = try sig("2026 Planning")
+        #expect(planning2025.titleDigest != planning2026.titleDigest)
+        #expect(!planning2025.matches(planning2026))
 
         // Numbered channels and rooms stay distinct.
         let team1 = try sig("Slack - #team-1")
@@ -992,6 +987,47 @@ struct CloudPausePolicyTests {
         #expect(!phoneA.matches(phoneC))
         #expect(!phoneA.matches(noTitle))
         #expect(!noTitle.matches(phoneA))
+
+        // Raw title digest override preserves phone-number distinction even when
+        // scrubbed scenes carry identical redaction markers.
+        let rawSceneA = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: singleTurn,
+            referenceSnippets: [],
+            windowTitle: "+1 (555) 123-4567"
+        )
+        let rawSceneB = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: singleTurn,
+            referenceSnippets: [],
+            windowTitle: "+1 (555) 987-6543"
+        )
+        let scrubbedA = try #require(CloudPausePolicy.scrubScene(rawSceneA, config: .forPersistence))
+        let scrubbedB = try #require(CloudPausePolicy.scrubScene(rawSceneB, config: .forPersistence))
+        #expect(scrubbedA.windowTitle == scrubbedB.windowTitle)
+        let rawDigestA = try #require(CloudPausePolicy.emptyCursorTitleDigest(
+            appBundleIdentifier: app,
+            windowTitle: rawSceneA.windowTitle
+        ))
+        let rawDigestB = try #require(CloudPausePolicy.emptyCursorTitleDigest(
+            appBundleIdentifier: app,
+            windowTitle: rawSceneB.windowTitle
+        ))
+        #expect(rawDigestA != rawDigestB)
+        #expect(rawDigestA == phoneA.titleDigest)
+        #expect(rawDigestB == phoneB.titleDigest)
+        let overrideSigA = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: scrubbedA,
+            windowTitleDigest: rawDigestA
+        ))
+        let overrideSigB = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: scrubbedB,
+            windowTitleDigest: rawDigestB
+        ))
+        #expect(!overrideSigA.matches(overrideSigB))
+        #expect(!overrideSigB.matches(overrideSigA))
 
         // A non-empty title made solely of a badge form falls back to raw
         // signature text rather than becoming nil.

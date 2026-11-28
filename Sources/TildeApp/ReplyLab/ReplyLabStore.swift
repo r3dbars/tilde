@@ -35,6 +35,9 @@ actor ReplyLabStore {
     /// would exceed this limit, new lines are dropped while keeping existing
     /// data intact.
     static let defaultMaximumFileBytes: Int64 = 50 * 1_024 * 1_024
+    /// Maximum number of served reply IDs kept in memory since the last delete
+    /// to authorize subsequent outcome events; oldest entries are evicted.
+    static let defaultMaximumTrackedReplyIDs = 2_000
 
     /// Process-wide store used by the app so writes and deletes serialize cleanly.
     static let shared = ReplyLabStore(isEnabled: {
@@ -57,11 +60,45 @@ actor ReplyLabStore {
     }
 
     /// Serializes file writes against synchronous `deleteAll` calls and tracks
-    /// a monotonic delete generation per canonical file path so an in-flight
-    /// write captured before Delete Learning Data can never recreate the file.
+    /// a monotonic delete generation and bounded served-reply-ID allowlist per
+    /// canonical file path so an in-flight write or delayed outcome captured
+    /// before Delete Learning Data (or while capture was off) can never
+    /// recreate or pollute the file.
     private final class FileCoordinator: @unchecked Sendable {
+        enum RecordKind {
+            case served(replyID: String, maximumTrackedReplyIDs: Int)
+            case outcome(replyID: String)
+        }
+
+        private struct BoundedReplyIDSet {
+            private var set: Set<String> = []
+            private var order: [String] = []
+            private var head = 0
+
+            mutating func insert(_ replyID: String, limit: Int) {
+                guard limit > 0 else { return }
+                if set.insert(replyID).inserted {
+                    order.append(replyID)
+                    while set.count > limit, head < order.count {
+                        let oldest = order[head]
+                        head += 1
+                        set.remove(oldest)
+                    }
+                    if head > 256, head * 2 >= order.count {
+                        order.removeFirst(head)
+                        head = 0
+                    }
+                }
+            }
+
+            func contains(_ replyID: String) -> Bool {
+                set.contains(replyID)
+            }
+        }
+
         private let lock = NSLock()
         private var generations: [String: UInt64] = [:]
+        private var servedReplyIDs: [String: BoundedReplyIDSet] = [:]
 
         private func key(for url: URL) -> String {
             // Pure lexical normalization (no filesystem calls) so the key
@@ -83,6 +120,7 @@ actor ReplyLabStore {
             lock.withLock {
                 let pathKey = key(for: url)
                 generations[pathKey] = (generations[pathKey] ?? 0) &+ 1
+                servedReplyIDs.removeValue(forKey: pathKey)
                 guard FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path) else {
                     return true
                 }
@@ -93,6 +131,7 @@ actor ReplyLabStore {
 
         func append(
             _ payload: Data,
+            kind: RecordKind,
             to url: URL,
             maximumFileBytes: Int64,
             expectedGeneration: UInt64?
@@ -101,6 +140,11 @@ actor ReplyLabStore {
                 let pathKey = key(for: url)
                 if let expectedGeneration, expectedGeneration != (generations[pathKey] ?? 0) {
                     return
+                }
+                if case let .outcome(replyID) = kind {
+                    guard servedReplyIDs[pathKey]?.contains(replyID) == true else {
+                        return
+                    }
                 }
                 let currentSize = ReplyLabStore.regularFileSize(at: url)
                 guard currentSize < maximumFileBytes,
@@ -120,7 +164,16 @@ actor ReplyLabStore {
                         return
                     }
                 }
-                try? handle.write(contentsOf: payload)
+                do {
+                    try handle.write(contentsOf: payload)
+                } catch {
+                    return
+                }
+                if case let .served(replyID, maximumTrackedReplyIDs) = kind {
+                    var tracked = servedReplyIDs[pathKey] ?? BoundedReplyIDSet()
+                    tracked.insert(replyID, limit: maximumTrackedReplyIDs)
+                    servedReplyIDs[pathKey] = tracked
+                }
             }
         }
     }
@@ -129,6 +182,12 @@ actor ReplyLabStore {
 
     nonisolated static func currentGeneration(for url: URL = ReplyLabStore.fileURL()) -> UInt64 {
         coordinator.currentGeneration(for: url)
+    }
+
+    /// Lock-protected delete generation for this store's file. Safe to read
+    /// synchronously from any thread at the moment the host decides to record.
+    nonisolated var currentGeneration: UInt64 {
+        Self.coordinator.currentGeneration(for: fileURL)
     }
 
     private static func regularFileSize(at url: URL) -> Int64 {
@@ -140,6 +199,7 @@ actor ReplyLabStore {
     private let fileURL: URL
     private let isEnabled: @Sendable () -> Bool
     private let maximumFileBytes: Int64
+    private let maximumTrackedReplyIDs: Int
     private let now: @Sendable () -> Date
     private let timestampFormatter = ISO8601DateFormatter()
 
@@ -147,11 +207,13 @@ actor ReplyLabStore {
         fileURL: URL = ReplyLabStore.fileURL(),
         isEnabled: @escaping @Sendable () -> Bool,
         maximumFileBytes: Int64 = ReplyLabStore.defaultMaximumFileBytes,
+        maximumTrackedReplyIDs: Int = ReplyLabStore.defaultMaximumTrackedReplyIDs,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.fileURL = fileURL
         self.isEnabled = isEnabled
         self.maximumFileBytes = max(0, maximumFileBytes)
+        self.maximumTrackedReplyIDs = max(0, maximumTrackedReplyIDs)
         self.now = now
     }
 
@@ -175,7 +237,11 @@ actor ReplyLabStore {
             if let title = scene.windowTitle { sceneObject["title"] = title }
             line["scene"] = sceneObject
         }
-        append(line, expectedGeneration: expectedGeneration)
+        append(
+            line,
+            kind: .served(replyID: record.replyID, maximumTrackedReplyIDs: maximumTrackedReplyIDs),
+            expectedGeneration: expectedGeneration
+        )
     }
 
     func recordOutcome(_ event: ReplyOutcomeEvent, expectedGeneration: UInt64? = nil) {
@@ -191,7 +257,11 @@ actor ReplyLabStore {
             // applies, so a pasted secret never reaches the answer key.
             line["sentText"] = SecretRules.scrub(sent, config: .forPersistence).clean
         }
-        append(line, expectedGeneration: expectedGeneration)
+        append(
+            line,
+            kind: .outcome(replyID: event.replyID),
+            expectedGeneration: expectedGeneration
+        )
     }
 
     /// Actor-serialized deletion for this store's file.
@@ -200,7 +270,11 @@ actor ReplyLabStore {
         Self.coordinator.delete(at: fileURL)
     }
 
-    private func append(_ object: [String: Any], expectedGeneration: UInt64?) {
+    private func append(
+        _ object: [String: Any],
+        kind: FileCoordinator.RecordKind,
+        expectedGeneration: UInt64?
+    ) {
         guard isEnabled() else { return }
         var stamped = object
         stamped["ts"] = timestampFormatter.string(from: now())
@@ -210,6 +284,7 @@ actor ReplyLabStore {
         }
         Self.coordinator.append(
             data + Data([0x0A]),
+            kind: kind,
             to: fileURL,
             maximumFileBytes: maximumFileBytes,
             expectedGeneration: expectedGeneration

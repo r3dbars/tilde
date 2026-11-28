@@ -336,14 +336,14 @@ public enum CloudPausePolicy {
     }
 
     /// Window-title normalization for `titleDigest`. Strips only badge forms:
-    /// parenthesized counts (`"(3)"`), bracketed counts (`"[12]"`), and at
-    /// most one leading standalone number token (such as `"3 Messages"`).
-    /// Keeps every other digit so distinct channels/rooms (`"#team-1"` vs
-    /// `"#team-2"`, `"Room 101"` vs `"Room 102"`) and phone-number titles
-    /// remain distinct. When a non-empty raw title would normalize to empty
-    /// after badge stripping (or has no letters, such as a phone number),
-    /// falls back to `normalizedSignatureText` of the raw title rather than
-    /// returning empty.
+    /// parenthesized counts (`"(3)"`) and bracketed counts (`"[12]"`).
+    /// Keeps every other digit — including leading years such as
+    /// `"2025 Planning"` vs `"2026 Planning"`, numbered channels/rooms
+    /// (`"#team-1"` vs `"#team-2"`, `"Room 101"` vs `"Room 102"`), and
+    /// phone-number titles — distinct. When a non-empty raw title would
+    /// normalize to empty after badge stripping (or has no letters, such as a
+    /// phone number), falls back to `normalizedSignatureText` of the raw title
+    /// rather than returning empty.
     static func normalizedTitleText(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -355,13 +355,24 @@ public enum CloudPausePolicy {
             with: " ",
             options: .regularExpression
         )
-        let withoutLeadingBadge = withoutBracketedBadges.replacingOccurrences(
-            of: #"^\s*\d+\+?(?=\s)"#,
-            with: "",
-            options: .regularExpression
-        )
-        let normalized = normalizedSignatureText(withoutLeadingBadge)
+        let normalized = normalizedSignatureText(withoutBracketedBadges)
         return normalized.isEmpty ? normalizedSignatureText(trimmed) : normalized
+    }
+
+    /// Privacy-safe SHA-256 digest of a raw window title scoped to an app
+    /// bundle, after badge stripping via `normalizedTitleText`. Computed in
+    /// memory from the raw title before scrubbing so titles that scrub to
+    /// identical redaction markers (such as phone-number threads) stay
+    /// distinct without ever storing or transmitting the raw title.
+    public static func emptyCursorTitleDigest(
+        appBundleIdentifier: String,
+        windowTitle: String?
+    ) -> String? {
+        let normalizedApp = appBundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedApp.isEmpty, let windowTitle else { return nil }
+        let normalizedTitle = normalizedTitleText(windowTitle)
+        guard !normalizedTitle.isEmpty else { return nil }
+        return sha256Hex(fields: ["title-v2", normalizedApp, normalizedTitle])
     }
 
     private static func sha256Hex(fields: [String]) -> String {
@@ -379,9 +390,14 @@ public enum CloudPausePolicy {
     /// when the app is empty, the scene is not `.replying`, the newest
     /// non-empty-after-trimming turn is not an incoming (`.other`) message,
     /// or that newest turn has no letters or digits (e.g. `"?"` or an emoji).
+    ///
+    /// Pass a precomputed `windowTitleDigest` (from `emptyCursorTitleDigest` on
+    /// the raw title before scrubbing) so conversations whose scrubbed titles
+    /// collapse to identical redaction markers never collide.
     public static func emptyCursorThreadSignature(
         appBundleIdentifier: String,
-        scene: ScreenScene.Scene
+        scene: ScreenScene.Scene,
+        windowTitleDigest: String? = nil
     ) -> EmptyCursorThreadSignature? {
         let normalizedApp = appBundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedApp.isEmpty, scene.mode == .replying else {
@@ -417,10 +433,15 @@ public enum CloudPausePolicy {
                 normalizedPrevious,
             ])
         }()
-        let normalizedTitle = normalizedTitleText(scene.windowTitle ?? "")
-        let titleDigest = normalizedTitle.isEmpty
-            ? nil
-            : sha256Hex(fields: ["title-v2", normalizedApp, normalizedTitle])
+        let titleDigest: String?
+        if let override = windowTitleDigest, !override.isEmpty {
+            titleDigest = override
+        } else {
+            titleDigest = emptyCursorTitleDigest(
+                appBundleIdentifier: normalizedApp,
+                windowTitle: scene.windowTitle
+            )
+        }
         return EmptyCursorThreadSignature(
             threadDigest: threadDigest,
             previousTurnDigest: previousTurnDigest,

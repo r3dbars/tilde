@@ -214,6 +214,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cloudPauseRejectionHandler: launchMode == .production
             ? Self.cloudPauseRejectionHandler(for: self)
             : nil,
+        replyLabGenerationProvider: launchMode == .production
+            ? Self.replyLabGenerationProvider
+            : nil,
         replyLabServedRecorder: launchMode == .production
             ? Self.replyLabServedRecorder
             : nil,
@@ -231,12 +234,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         productProfile: completionProductProfile
     )
 
-    @Sendable private nonisolated static func replyLabServedRecorder(_ record: ReplyLabServedRecord) async {
-        await ReplyLabStore.shared.recordServed(record)
+    @Sendable private nonisolated static func replyLabGenerationProvider() -> UInt64 {
+        ReplyLabStore.shared.currentGeneration
     }
 
-    @Sendable private nonisolated static func replyLabOutcomeRecorder(_ event: ReplyOutcomeEvent) async {
-        await ReplyLabStore.shared.recordOutcome(event)
+    @Sendable private nonisolated static func replyLabServedRecorder(
+        _ record: ReplyLabServedRecord,
+        expectedGeneration: UInt64?
+    ) async {
+        await ReplyLabStore.shared.recordServed(
+            record,
+            expectedGeneration: expectedGeneration
+        )
+    }
+
+    @Sendable private nonisolated static func replyLabOutcomeRecorder(
+        _ event: ReplyOutcomeEvent,
+        expectedGeneration: UInt64?
+    ) async {
+        await ReplyLabStore.shared.recordOutcome(
+            event,
+            expectedGeneration: expectedGeneration
+        )
     }
 
     private nonisolated static func replyLabGate() -> Bool {
@@ -376,13 +395,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 scene: scene,
                 hostBundleIdentifier: bundleIdentifier
             )
+            let rawTitleDigest = CloudPausePolicy.emptyCursorTitleDigest(
+                appBundleIdentifier: bundleIdentifier,
+                windowTitle: scene.windowTitle
+            )
             let request = CloudPauseRequest(
                 kind: .emptyCursor,
                 scrubbedContext: "",
                 register: register,
                 scrubbedScene: scrubbedScene,
                 appBundleIdentifier: bundleIdentifier,
-                fieldSessionIdentifier: nil
+                fieldSessionIdentifier: nil,
+                windowTitleDigest: rawTitleDigest
             )
             Task(priority: .utility) { [weak appDelegate] in
                 guard Self.cloudPauseGate(),
