@@ -1395,8 +1395,36 @@ struct HybridCloudPauseIntegrationTests {
         // 2. Subsequent .emptyCursor complete() hits cache with 0 extra cloud calls!
         let hit = await coordinator.complete(reqA)
         #expect(hit?.text == "Staging Redis moved to port 6380 in us-west. Let's hold until Tuesday.")
+        #expect(hit?.origin == .readAheadHit)
         #expect(await spyClient.completeCount == 1)
-        #expect(await !coordinator.hasCachedReadAheadForTesting)
+        // The reply stays cached for the same unanswered message, so a blur
+        // and refocus re-pops it instantly with zero extra cloud calls.
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+        let rehit = await coordinator.complete(reqA)
+        #expect(rehit?.origin == .readAheadHit)
+        #expect(await spyClient.completeCount == 1)
+
+        // A capture of the same thread with OCR drift (punctuation, case,
+        // extra older turn, no title) still hits the cached reply.
+        let driftedA = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Older turn from a taller capture"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "where did staging redis move"),
+                ],
+                referenceSnippets: ["Unrelated reference from another window"],
+                windowTitle: nil
+            ),
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+        #expect(await coordinator.complete(driftedA)?.origin == .readAheadHit)
+        #expect(await spyClient.completeCount == 1)
+        await coordinator.clearReadAheadCache()
 
         // 3. TTL expiry: advance clock past 45 s, re-prefetch, then advance past 45 s again -> cache miss!
         clock.current += 46_000_000_000
@@ -1435,6 +1463,58 @@ struct HybridCloudPauseIntegrationTests {
         let missB = await coordinator.complete(reqB)
         #expect(missB != nil)
         #expect(await spyClient.completeCount == 5)
+    }
+
+    @Test("13b. A live empty-cursor reply is cached so refocusing the same unanswered message re-pops it with zero extra calls")
+    func liveEmptyCursorReplyIsCachedForRefocus() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        let spyClient = ReadAheadSpyClient(replyText: "Yes, Thursday at 3 works.")
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { true },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+        let request = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: "Still on for Thursday at 3?")],
+                referenceSnippets: [],
+                windowTitle: "Messages"
+            ),
+            appBundleIdentifier: "com.apple.MobileSMS",
+            fieldSessionIdentifier: sessionID
+        )
+        let live = await coordinator.complete(request)
+        #expect(live?.origin == .live)
+        #expect(await spyClient.completeCount == 1)
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+        let refocus = await coordinator.complete(request)
+        #expect(refocus?.text == "Yes, Thursday at 3 works.")
+        #expect(refocus?.origin == .readAheadHit)
+        #expect(await spyClient.completeCount == 1)
+        // Pause escalation never populates the empty-cursor cache.
+        await coordinator.clearReadAheadCache()
+        _ = await coordinator.complete(CloudPauseRequest(
+            kind: .pauseEscalation,
+            scrubbedContext: "Thursday at",
+            register: .chat,
+            scrubbedScene: request.scrubbedScene,
+            appBundleIdentifier: "com.apple.MobileSMS",
+            fieldSessionIdentifier: sessionID
+        ))
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
     }
 
     @Test("14. Concurrent .emptyCursor complete() joins in-flight read-ahead (1 total cloud call) and .pauseEscalation cancels read-ahead")
@@ -1493,8 +1573,10 @@ struct HybridCloudPauseIntegrationTests {
         await release1.signal()
         let joinedResponse = await joinTask.value
         #expect(joinedResponse?.text == "Joined single in-flight reply cleanly.")
+        #expect(joinedResponse?.origin == .readAheadJoined)
         #expect(await spyClient.completeCount == 1)
-        #expect(await !coordinator.hasCachedReadAheadForTesting)
+        // The joined reply is retained for an instant re-pop on refocus.
+        #expect(await coordinator.hasCachedReadAheadForTesting)
 
         // Now test .pauseEscalation cancelling an in-flight read-ahead immediately.
         let scene2 = ScreenScene.Scene(

@@ -25,7 +25,10 @@ import TildeCore
 ///   unconditionally `nil`.
 actor CloudPauseCoordinator {
     static let defaultTurnTimeoutNanoseconds: UInt64 = 6_000_000_000
-    static let defaultReadAheadTTLNanoseconds: UInt64 = 45_000_000_000
+    /// A read-ahead reply stays valid while the same incoming message is the
+    /// newest turn in the thread (the key is content-based), so it can be
+    /// held for a long read before the click.
+    static let defaultReadAheadTTLNanoseconds: UInt64 = 180_000_000_000
     static let defaultMemoryResultLimit = 4
     static let maxRetrievalQueryCharacters = 600
 
@@ -51,18 +54,18 @@ actor CloudPauseCoordinator {
 
     // Strictly memory-only read-ahead state (never persisted to disk).
     private var cachedReadAhead: (
-        sceneKey: String,
+        sceneKey: CloudPausePolicy.EmptyCursorThreadSignature,
         backend: CloudPauseBackendChoice,
         response: CloudPauseProviderResponse,
         createdAtNanos: UInt64
     )?
     private var inFlightReadAhead: (
-        sceneKey: String,
+        sceneKey: CloudPausePolicy.EmptyCursorThreadSignature,
         backend: CloudPauseBackendChoice,
         token: UUID,
         task: Task<CloudPauseProviderResponse?, Never>
     )?
-    private var lastPrefetchedSceneKey: (key: String, atNanos: UInt64)?
+    private var lastPrefetchedSceneKey: (key: CloudPausePolicy.EmptyCursorThreadSignature, atNanos: UInt64)?
 
     init(
         isEnabled: @escaping @Sendable () -> Bool,
@@ -349,7 +352,7 @@ actor CloudPauseCoordinator {
         let now = nowNanoseconds()
 
         if let cached = cachedReadAhead,
-           cached.sceneKey == sceneKey,
+           cached.sceneKey.matches(sceneKey),
            cached.backend == backend,
            isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
             recordReadAheadOutcome("skipped")
@@ -357,14 +360,14 @@ actor CloudPauseCoordinator {
         }
 
         if let inFlight = inFlightReadAhead,
-           inFlight.sceneKey == sceneKey,
+           inFlight.sceneKey.matches(sceneKey),
            inFlight.backend == backend {
             recordReadAheadOutcome("skipped")
             return
         }
 
         if let last = lastPrefetchedSceneKey,
-           last.key == sceneKey,
+           last.key.matches(sceneKey),
            isWithinReadAheadTTL(last.atNanos, now: now) {
             recordReadAheadOutcome("skipped")
             return
@@ -375,7 +378,7 @@ actor CloudPauseCoordinator {
             inFlightReadAhead = nil
         }
         if let cached = cachedReadAhead,
-           cached.sceneKey != sceneKey || cached.backend != backend || !isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
+           !cached.sceneKey.matches(sceneKey) || cached.backend != backend || !isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
             cachedReadAhead = nil
         }
 
@@ -414,7 +417,7 @@ actor CloudPauseCoordinator {
     private func runReadAheadTurn(
         _ request: CloudPauseRequest,
         expectedBackend: CloudPauseBackendChoice,
-        sceneKey: String,
+        sceneKey: CloudPausePolicy.EmptyCursorThreadSignature,
         token: UUID,
         epoch: UInt64
     ) async -> CloudPauseProviderResponse? {
@@ -438,8 +441,10 @@ actor CloudPauseCoordinator {
               activeBackend == expectedBackend,
               tokenMatches,
               let response else {
+            recordReadAheadOutcome("dropped")
             return nil
         }
+        recordReadAheadOutcome("stored")
 
         cachedReadAhead = (
             sceneKey: sceneKey,
@@ -457,13 +462,13 @@ actor CloudPauseCoordinator {
         }
 
         let promptKind: CloudPauseRequestKind
-        var emptyCursorSceneKey: String?
+        var emptyCursorSceneKey: CloudPausePolicy.EmptyCursorThreadSignature?
         switch request.kind {
         case .emptyCursor:
             promptKind = .emptyCursor
             let backend = desiredBackend()
             let now = nowNanoseconds()
-            let sceneKey: String? = {
+            let sceneKey: CloudPausePolicy.EmptyCursorThreadSignature? = {
                 guard let app = request.appBundleIdentifier,
                       !app.isEmpty,
                       let scene = request.scrubbedScene else {
@@ -474,19 +479,21 @@ actor CloudPauseCoordinator {
             emptyCursorSceneKey = sceneKey
 
             if screenMemoryEnabled(), let sceneKey {
-                // 1. Instant cache hit (~0 ms).
+                // 1. Instant cache hit (~0 ms). The entry stays cached so a
+                // blur-and-refocus on the same unanswered message pops the
+                // same reply again instantly; it is replaced as soon as the
+                // newest incoming message changes and expires with the TTL.
                 if let cached = cachedReadAhead,
-                   cached.sceneKey == sceneKey,
+                   cached.sceneKey.matches(sceneKey),
                    cached.backend == backend,
                    isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
-                    cachedReadAhead = nil
                     recordReadAheadOutcome("hit")
-                    return cached.response
+                    return cached.response.withOrigin(.readAheadHit)
                 }
 
                 // 2. Join matching in-flight read-ahead without firing a duplicate cloud request.
                 if let inFlight = inFlightReadAhead,
-                   inFlight.sceneKey == sceneKey,
+                   inFlight.sceneKey.matches(sceneKey),
                    inFlight.backend == backend {
                     activeJoinedReadAheadCount += 1
                     defer { activeJoinedReadAheadCount -= 1 }
@@ -502,11 +509,7 @@ actor CloudPauseCoordinator {
                         if !screenMemoryEnabled() { clearReadAheadState() }
                         return nil
                     }
-                    if cachedReadAhead?.sceneKey == sceneKey,
-                       cachedReadAhead?.backend == backend {
-                        cachedReadAhead = nil
-                    }
-                    return joinedResponse
+                    return joinedResponse?.withOrigin(.readAheadJoined)
                 }
             }
 
@@ -532,18 +535,37 @@ actor CloudPauseCoordinator {
         if promptKind == .emptyCursor,
            let cached = cachedReadAhead,
            !screenMemoryEnabled()
-               || cached.sceneKey != emptyCursorSceneKey
+               || emptyCursorSceneKey.map({ !cached.sceneKey.matches($0) }) ?? true
                || cached.backend != desiredBackend()
                || !isWithinReadAheadTTL(cached.createdAtNanos, now: nowNanoseconds()) {
             cachedReadAhead = nil
         }
 
-        return await executeCloudTurn(
+        let liveBackend = desiredBackend()
+        let liveResponse = await executeCloudTurn(
             request,
             promptKind: promptKind,
             useStandbyScope: false,
             requiredBackend: nil
         )
+        // A live empty-cursor reply is cached exactly like a read-ahead one,
+        // so blurring and refocusing the same unanswered message re-pops it
+        // instantly instead of paying for (and waiting on) a second turn.
+        if promptKind == .emptyCursor,
+           let liveResponse,
+           let emptyCursorSceneKey,
+           isEnabled(),
+           screenMemoryEnabled(),
+           !Task.isCancelled,
+           activeBackend == liveBackend {
+            cachedReadAhead = (
+                sceneKey: emptyCursorSceneKey,
+                backend: liveBackend,
+                response: liveResponse,
+                createdAtNanos: nowNanoseconds()
+            )
+        }
+        return liveResponse
     }
 
     private func executeCloudTurn(
@@ -743,12 +765,12 @@ actor CloudPauseCoordinator {
     }
 
     /// Privacy-safe SHA-256 scene fingerprint for memory-only empty-cursor
-    /// read-ahead caching. Delegates to `CloudPausePolicy.emptyCursorSceneKey`.
+    /// read-ahead caching. Delegates to `CloudPausePolicy.emptyCursorThreadSignature`.
     static func makeReadAheadSceneKey(
         appBundleIdentifier: String,
         scene: ScreenScene.Scene
-    ) -> String? {
-        CloudPausePolicy.emptyCursorSceneKey(
+    ) -> CloudPausePolicy.EmptyCursorThreadSignature? {
+        CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: appBundleIdentifier,
             scene: scene
         )

@@ -255,64 +255,88 @@ public enum CloudPausePolicy {
         )
     }
 
-    /// Deterministic SHA-256 scene fingerprint for memory-only empty-cursor
-    /// read-ahead caching.
+    /// Memory-only identity of "the unanswered incoming message this reply
+    /// answers", used to match an empty-cursor read-ahead to the click that
+    /// consumes it. Holds SHA-256 digests only, never raw text.
     ///
-    /// Hashes `appBundleIdentifier`, normalized `windowTitle`, the last 4
-    /// non-empty conversation turns (`speaker` + trimmed text), and normalized
-    /// non-empty `referenceSnippets`. Returns `nil` when `appBundleIdentifier`
-    /// is empty, `scene.mode != .replying`, or `scene.conversationTurns` has no
-    /// non-empty turns. Never returns raw text.
-    public static func emptyCursorSceneKey(
-        appBundleIdentifier: String,
-        scene: ScreenScene.Scene
-    ) -> String? {
-        let normalizedApp = appBundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedApp.isEmpty, scene.mode == .replying else {
-            return nil
-        }
-        let nonEmptyTurns: [(speaker: ScreenScene.Speaker, text: String)] = scene.conversationTurns.compactMap { turn in
-            let trimmed = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return (turn.speaker, trimmed)
-        }
-        guard !nonEmptyTurns.isEmpty else {
-            return nil
+    /// The 2026-11-27 dogfood showed exact whole-scene hashing never matched
+    /// live: window and display captures of the same thread disagree on
+    /// older turns, reference snippets, and OCR punctuation. A reply is
+    /// still the right reply as long as the newest incoming message in the
+    /// same app is unchanged, so only that turn (normalized to lowercase
+    /// letters and digits) keys the thread. The window title acts as a
+    /// tiebreaker that blocks a match only when both sides captured one and
+    /// they differ (two threads ending in the same short message).
+    public struct EmptyCursorThreadSignature: Equatable, Sendable {
+        public let threadDigest: String
+        public let titleDigest: String?
+
+        public init(threadDigest: String, titleDigest: String?) {
+            self.threadDigest = threadDigest
+            self.titleDigest = titleDigest
         }
 
-        let normalizedTitle = (scene.windowTitle ?? "")
-            .split(whereSeparator: \.isWhitespace)
+        public func matches(_ other: EmptyCursorThreadSignature) -> Bool {
+            guard threadDigest == other.threadDigest else { return false }
+            guard let titleDigest, let otherTitle = other.titleDigest else { return true }
+            return titleDigest == otherTitle
+        }
+    }
+
+    /// Lowercased letters and digits separated by single spaces, so OCR
+    /// punctuation, curly quotes, and whitespace jitter cannot split a key.
+    static func normalizedSignatureText(_ text: String) -> String {
+        text.lowercased()
+            .split { !$0.isLetter && !$0.isNumber }
             .joined(separator: " ")
-        let normalizedSnippets: [String] = scene.referenceSnippets.compactMap { snippet in
-            let collapsed = snippet
-                .split(whereSeparator: \.isWhitespace)
-                .joined(separator: " ")
-            return collapsed.isEmpty ? nil : collapsed
-        }
+    }
 
+    private static func sha256Hex(fields: [String]) -> String {
         var hasher = SHA256()
-        func feedField(_ value: String) {
+        for value in fields {
             let utf8 = Array(value.utf8)
             var length = UInt64(utf8.count).bigEndian
             withUnsafeBytes(of: &length) { hasher.update(bufferPointer: $0) }
             hasher.update(data: utf8)
         }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
 
-        feedField(normalizedApp)
-        feedField(normalizedTitle)
-        let recentTurns = Array(nonEmptyTurns.suffix(4))
-        feedField("turns:\(recentTurns.count)")
-        for turn in recentTurns {
-            feedField(turn.speaker.rawValue)
-            feedField(turn.text)
+    /// Thread signature for an actionable `.replying` scene. Returns `nil`
+    /// when the app is empty, the scene is not `.replying`, or the newest
+    /// non-empty turn is not an incoming (`.other`) message.
+    public static func emptyCursorThreadSignature(
+        appBundleIdentifier: String,
+        scene: ScreenScene.Scene
+    ) -> EmptyCursorThreadSignature? {
+        let normalizedApp = appBundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedApp.isEmpty, scene.mode == .replying else {
+            return nil
         }
-        feedField("refs:\(normalizedSnippets.count)")
-        for snippet in normalizedSnippets {
-            feedField(snippet)
+        guard let newest = scene.conversationTurns.last(where: {
+            !normalizedSignatureText($0.text).isEmpty
+        }), newest.speaker == .other else {
+            return nil
         }
+        let threadDigest = sha256Hex(fields: [
+            "thread-v2",
+            normalizedApp,
+            normalizedSignatureText(newest.text),
+        ])
+        let normalizedTitle = normalizedSignatureText(scene.windowTitle ?? "")
+        let titleDigest = normalizedTitle.isEmpty
+            ? nil
+            : sha256Hex(fields: ["title-v2", normalizedApp, normalizedTitle])
+        return EmptyCursorThreadSignature(threadDigest: threadDigest, titleDigest: titleDigest)
+    }
 
-        let digest = hasher.finalize()
-        return digest.map { String(format: "%02x", $0) }.joined()
+    /// Backward-compatible single-string form of
+    /// `emptyCursorThreadSignature` (thread digest only).
+    public static func emptyCursorSceneKey(
+        appBundleIdentifier: String,
+        scene: ScreenScene.Scene
+    ) -> String? {
+        emptyCursorThreadSignature(appBundleIdentifier: appBundleIdentifier, scene: scene)?.threadDigest
     }
 
     /// Explicit allowlist of Tier-1 completion-quality silence reasons that may

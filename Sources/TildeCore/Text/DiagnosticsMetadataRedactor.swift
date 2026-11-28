@@ -79,7 +79,11 @@ public enum DiagnosticsMetadataRedactor {
         // `cloud-pause-readahead`'s outcome vocabulary (`CloudPauseCoordinator`):
         // fixed status tokens only ("skipped" is already allowlisted above).
         // Never logs scene keys, prompts, or reply text.
-        "started", "hit", "joined",
+        "started", "hit", "joined", "stored", "dropped",
+        // `cloud-pause-funnel`'s `origin` and `stage` vocabulary
+        // (`GhostBrainServerHost.handleCloudPause`): where a Tier-2 reply came
+        // from and the last gate it reached. Fixed tokens only, never text.
+        "live", "none", "served", "scene-waited",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {
@@ -111,7 +115,10 @@ public enum DiagnosticsMetadataRedactor {
              // (readiness + target + scene lookup before llama-server).
              "preInferenceMilliseconds",
              // `personal-stream-hold`: how long the first prefix was held.
-             "heldMilliseconds":
+             "heldMilliseconds",
+             // `cloud-pause-funnel`: how long an empty-cursor request waited
+             // for focus to settle (target + focus capture) before gating.
+             "sceneWaitMilliseconds":
             safe = matches(value, #"^(?:[0-9]+(?:\.[0-9]+)?|none|unknown)$"#)
         case "willRestart", "firstInstall", "lora",
              // `llama-completion-timing`: whether the stream was cut once the
@@ -120,7 +127,9 @@ public enum DiagnosticsMetadataRedactor {
              // `cloud-pause-timing`: whether the warm Codex thread rotated.
              "rotatedThread":
             safe = value == "true" || value == "false"
-        case "reason", "status", "mode", "source", "kind", "outcome", "ocrScope":
+        case "reason", "status", "mode", "source", "kind", "outcome", "ocrScope",
+             // `cloud-pause-funnel`: last gate reached and reply origin.
+             "stage", "origin":
             safe = enumValues.contains(value)
         case "app":
             safe = value == "unknown"

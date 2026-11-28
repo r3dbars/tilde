@@ -1177,4 +1177,85 @@ struct HybridPauseEscalationTests {
         #expect(!logged.contains("SECRET_SCENE_CANARY"))
         #expect(!logged.contains("SECRET_OUTPUT_CANARY"))
     }
+
+    @Test("Empty-cursor waits for the focus-triggered target and capture instead of silencing the click")
+    func emptyCursorWaitsForFocusSettle() async throws {
+        final class LateBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var calls = 0
+            /// Returns `nil` for the first `nilCalls` reads, then `value`.
+            func next<T>(_ value: T, nilCalls: Int) -> T? {
+                lock.lock(); defer { lock.unlock() }
+                calls += 1
+                return calls > nilCalls ? value : nil
+            }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return calls }
+        }
+        let logDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("tilde-funnel-diag-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: logDir) }
+        let logURL = logDir.appendingPathComponent("diagnostics.log")
+        let diagnostics = DiagnosticsLog(logURL: logURL, enabled: true)
+
+        let target = TypingTargetIdentity(
+            bundleIdentifier: "com.apple.MobileSMS",
+            processIdentifier: 42,
+            windowIdentifier: 100,
+            fieldSessionIdentifier: validSessionID,
+            generation: 1
+        )
+        let targets = LateBox()
+        let scenes = LateBox()
+        let scene = replyingScene()
+        let runtime = LlamaServerProcessHost(port: 19_913, assetResolver: { nil })
+        let host = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: StubPersonalHistoryIngester(),
+            sceneProvider: { _, _, _, _ in scenes.next(scene, nilCalls: 3) },
+            targetProvider: { _, _ in targets.next(target, nilCalls: 2) },
+            suggestionsGate: { true },
+            screenMemoryToggleGate: { true },
+            cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "Thursday afternoon works for me.") },
+            cloudPauseGate: { true },
+            excludedAppsProvider: { [] },
+            secureEventInputChecker: { false },
+            diagnostics: diagnostics,
+            productProfile: .production
+        )
+
+        let response = await host.handleCloudPause(GhostBrainRequest(
+            context: "",
+            app: "com.apple.MobileSMS",
+            fieldSessionIdentifier: validSessionID,
+            requestKind: .emptyCursor
+        ))
+        #expect(response.outcome == .suggestion)
+        #expect(response.suggestion == "Thursday afternoon works for me.")
+        #expect(scenes.count >= 4)
+
+        diagnostics.flush()
+        let logged = try String(contentsOf: logURL, encoding: .utf8)
+        let funnel = try #require(logged.split(separator: "\n").first { $0.contains("cloud-pause-funnel") })
+        #expect(funnel.contains("kind=empty-cursor"))
+        #expect(funnel.contains("stage=served"))
+        #expect(funnel.contains("origin=live"))
+        #expect(funnel.contains("sceneWaitMilliseconds="))
+        #expect(!funnel.contains("Thursday"))
+
+        // A scene that never arrives still fails closed after the bounded wait.
+        let neverHost = makeHost(
+            scene: nil,
+            cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "should never serve") }
+        )
+        let started = ProcessInfo.processInfo.systemUptime
+        let silent = await neverHost.handleCloudPause(GhostBrainRequest(
+            context: "",
+            app: "com.apple.MobileSMS",
+            requestKind: .emptyCursor
+        ))
+        let waited = ProcessInfo.processInfo.systemUptime - started
+        #expect(silent.outcome == .silence)
+        #expect(waited < GhostBrainServerHost.emptyCursorFocusSettleSeconds + 0.5)
+    }
 }

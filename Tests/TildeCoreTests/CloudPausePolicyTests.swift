@@ -565,129 +565,124 @@ struct CloudPausePolicyTests {
         #expect(TextFreeCandidateSource(rawValue: "cloud-pause") == .cloudPause)
     }
 
-    @Test("emptyCursorSceneKey produces deterministic SHA-256 fingerprints over app, normalized title, and last 4 turns")
-    func emptyCursorSceneKeyDeterministicAndPrivacySafe() throws {
-        let replyingScene = ScreenScene.Scene(
+    @Test("emptyCursorThreadSignature keys the newest incoming message and survives OCR jitter")
+    func emptyCursorThreadSignatureSurvivesOCRJitter() throws {
+        let app = "com.tinyspeck.slackmacgap"
+        let windowCapture = ScreenScene.Scene(
             mode: .replying,
             conversationTurns: [
-                ScreenScene.ConversationTurn(speaker: .other, text: "Older turn 0 that should roll off"),
                 ScreenScene.ConversationTurn(speaker: .other, text: "Turn 1"),
                 ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Turn 2"),
                 ScreenScene.ConversationTurn(speaker: .other, text: "   "),
-                ScreenScene.ConversationTurn(speaker: .other, text: "Turn 3"),
                 ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
             ],
             referenceSnippets: [],
             windowTitle: "  Slack   -   #infra-deploy  "
         )
 
-        // Missing app, non-replying mode, or empty turns -> nil.
-        #expect(CloudPausePolicy.emptyCursorSceneKey(appBundleIdentifier: "", scene: replyingScene) == nil)
-        #expect(CloudPausePolicy.emptyCursorSceneKey(appBundleIdentifier: "   ", scene: replyingScene) == nil)
-        #expect(CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
-            scene: ScreenScene.Scene(mode: .composing, conversationTurns: replyingScene.conversationTurns, referenceSnippets: [])
+        // Missing app, non-replying mode, empty turns, or self-latest -> nil.
+        #expect(CloudPausePolicy.emptyCursorThreadSignature(appBundleIdentifier: "", scene: windowCapture) == nil)
+        #expect(CloudPausePolicy.emptyCursorThreadSignature(appBundleIdentifier: "   ", scene: windowCapture) == nil)
+        #expect(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(mode: .composing, conversationTurns: windowCapture.conversationTurns, referenceSnippets: [])
         ) == nil)
-        #expect(CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+        #expect(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
             scene: ScreenScene.Scene(mode: .replying, conversationTurns: [], referenceSnippets: [])
         ) == nil)
-        #expect(CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+        #expect(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
             scene: ScreenScene.Scene(
                 mode: .replying,
                 conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: " \n\t ")],
                 referenceSnippets: []
             )
         ) == nil)
-
-        let key1 = try #require(CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
-            scene: replyingScene
-        ))
-        #expect(key1.count == 64)
-        #expect(!key1.contains("Redis"))
-        #expect(!key1.contains("#infra-deploy"))
-        #expect(!key1.contains("slackmacgap"))
-
-        // Same last 4 non-empty turns with different older turn 0 and normalized whitespace title -> identical key.
-        let equivalentScene = ScreenScene.Scene(
-            mode: .replying,
-            conversationTurns: [
-                ScreenScene.ConversationTurn(speaker: .other, text: "Completely different ancient turn"),
-                ScreenScene.ConversationTurn(speaker: .other, text: "  Turn 1  "),
-                ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Turn 2"),
-                ScreenScene.ConversationTurn(speaker: .other, text: "Turn 3"),
-                ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
-            ],
-            referenceSnippets: [],
-            windowTitle: "Slack - #infra-deploy"
-        )
-        #expect(CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
-            scene: equivalentScene
-        ) == key1)
-
-        // Changing app, window title, speaker, or turn text changes the fingerprint.
-        let differentApp = CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.apple.MobileSMS",
-            scene: replyingScene
-        )
-        let differentTitle = CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
-            scene: ScreenScene.Scene(
-                mode: .replying,
-                conversationTurns: replyingScene.conversationTurns,
-                referenceSnippets: [],
-                windowTitle: "Slack - #general"
-            )
-        )
-        let differentSpeaker = CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+        #expect(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
             scene: ScreenScene.Scene(
                 mode: .replying,
                 conversationTurns: [
-                    ScreenScene.ConversationTurn(speaker: .other, text: "Turn 1"),
-                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Turn 2"),
-                    ScreenScene.ConversationTurn(speaker: .other, text: "Turn 3"),
-                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Where did staging Redis move?"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Port 6380 now"),
+                ],
+                referenceSnippets: []
+            )
+        ) == nil)
+
+        let signature = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: windowCapture
+        ))
+        #expect(signature.threadDigest.count == 64)
+        #expect(!signature.threadDigest.contains("Redis"))
+        #expect(signature.titleDigest?.contains("infra") == false)
+        #expect(CloudPausePolicy.emptyCursorSceneKey(appBundleIdentifier: app, scene: windowCapture) == signature.threadDigest)
+
+        // A display capture of the same thread: different older turns,
+        // reference snippets from other windows, OCR punctuation/case drift,
+        // and no window title. Still the same unanswered message.
+        let displayCapture = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Completely different ancient turn"),
+                ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Turn 2."),
+                ScreenScene.ConversationTurn(speaker: .other, text: "where did staging  Redis move ?"),
+            ],
+            referenceSnippets: ["Staging Redis is now on port 6380 in us-west."],
+            windowTitle: nil
+        )
+        let displaySignature = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: displayCapture
+        ))
+        #expect(displaySignature.matches(signature))
+        #expect(signature.matches(displaySignature))
+
+        // Same title after whitespace normalization still matches.
+        let retitled = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: windowCapture.conversationTurns,
+                referenceSnippets: [],
+                windowTitle: "Slack - #infra-deploy"
+            )
+        ))
+        #expect(retitled.matches(signature))
+
+        // A different app, a new incoming message, or a different thread
+        // title (two threads ending in the same words) never matches.
+        let otherApp = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: "com.apple.MobileSMS",
+            scene: windowCapture
+        ))
+        let newMessage = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: windowCapture.conversationTurns + [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Also, is the deploy frozen?"),
                 ],
                 referenceSnippets: [],
                 windowTitle: "Slack - #infra-deploy"
             )
-        )
-        let differentReferenceSnippets = CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+        ))
+        let otherThread = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
             scene: ScreenScene.Scene(
                 mode: .replying,
-                conversationTurns: replyingScene.conversationTurns,
-                referenceSnippets: ["Staging Redis is now on port 6380 in us-west."],
-                windowTitle: "Slack - #infra-deploy"
+                conversationTurns: windowCapture.conversationTurns,
+                referenceSnippets: [],
+                windowTitle: "Slack - #general"
             )
-        )
-        let equivalentReferenceSnippets = CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
-            scene: ScreenScene.Scene(
-                mode: .replying,
-                conversationTurns: replyingScene.conversationTurns,
-                referenceSnippets: ["  ", "  Staging   Redis is now on port 6380 in us-west.  "],
-                windowTitle: "Slack - #infra-deploy"
-            )
-        )
-        let whitespaceOnlySnippets = CloudPausePolicy.emptyCursorSceneKey(
-            appBundleIdentifier: "com.tinyspeck.slackmacgap",
-            scene: ScreenScene.Scene(
-                mode: .replying,
-                conversationTurns: replyingScene.conversationTurns,
-                referenceSnippets: ["   \n\t  "],
-                windowTitle: "Slack - #infra-deploy"
-            )
-        )
-        #expect(differentApp != key1)
-        #expect(differentTitle != key1)
-        #expect(differentSpeaker != key1)
-        #expect(differentReferenceSnippets != key1)
-        #expect(differentReferenceSnippets == equivalentReferenceSnippets)
-        #expect(whitespaceOnlySnippets == key1)
+        ))
+        #expect(!otherApp.matches(signature))
+        #expect(!newMessage.matches(signature))
+        #expect(!otherThread.matches(signature))
+        // A title-less capture of the other thread cannot be told apart by
+        // title, so the newest-message digest decides on its own.
+        #expect(otherThread.matches(displaySignature))
     }
 }
