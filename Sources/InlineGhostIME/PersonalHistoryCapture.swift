@@ -13,15 +13,23 @@ final class PersonalHistoryCapture: @unchecked Sendable {
     static let defaultFlushDelay: TimeInterval = 0.75
     private static let retryDelay: TimeInterval = 5
 
+    /// Optional timer scheduler seam for deterministic tests. Returns a
+    /// cancellation closure for the scheduled flush.
+    typealias FlushScheduler = @Sendable (
+        _ delay: TimeInterval,
+        _ action: @escaping @Sendable () -> Void
+    ) -> @Sendable () -> Void
+
     private let queue = DispatchQueue(label: "bar.r3d.inputmethod.personal-history", qos: .utility)
     private let defaults: UserDefaults
     private let policy = PersonalHistoryCapturePolicy()
     private let now: @Sendable () -> Date
     private let sender: @Sendable ([PersonalHistoryEvent]) async -> GhostBrainResponse
+    private let flushScheduler: FlushScheduler?
     private let maximumBufferedEvents: Int
     private let flushDelay: TimeInterval
     private var pending: [PersonalHistoryEvent] = []
-    private var scheduledFlush: DispatchWorkItem?
+    private var cancelScheduledFlush: (@Sendable () -> Void)?
     private var sending = false
     private var attemptedEventIDs: Set<String> = []
     private var sendWaiters: [CheckedContinuation<Void, Never>] = []
@@ -64,6 +72,7 @@ final class PersonalHistoryCapture: @unchecked Sendable {
         now: @escaping @Sendable () -> Date = { Date() },
         maximumBufferedEvents: Int = PersonalHistoryCapture.defaultMaximumBufferedEvents,
         flushDelay: TimeInterval = PersonalHistoryCapture.defaultFlushDelay,
+        flushScheduler: FlushScheduler? = nil,
         sender: @escaping @Sendable ([PersonalHistoryEvent]) async -> GhostBrainResponse = {
             await GhostBrainClient.recordPersonalHistory($0)
         }
@@ -72,6 +81,7 @@ final class PersonalHistoryCapture: @unchecked Sendable {
         self.now = now
         self.maximumBufferedEvents = max(1, maximumBufferedEvents)
         self.flushDelay = max(0, flushDelay)
+        self.flushScheduler = flushScheduler
         self.sender = sender
     }
 
@@ -177,8 +187,8 @@ final class PersonalHistoryCapture: @unchecked Sendable {
     func flushAndWait() async {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
-                scheduledFlush?.cancel()
-                scheduledFlush = nil
+                cancelScheduledFlush?()
+                cancelScheduledFlush = nil
                 sendWaiters.append(continuation)
                 sendNextBatch()
                 if !sending { resumeSendWaiters() }
@@ -194,8 +204,8 @@ final class PersonalHistoryCapture: @unchecked Sendable {
         queue.async { [self] in
             heldSessionIdentifiers.insert(sessionIdentifier)
             if !hasUnheldPendingEvents() {
-                scheduledFlush?.cancel()
-                scheduledFlush = nil
+                cancelScheduledFlush?()
+                cancelScheduledFlush = nil
             }
         }
     }
@@ -270,8 +280,8 @@ final class PersonalHistoryCapture: @unchecked Sendable {
             if hasUnheldPendingEvents() {
                 scheduleFlush(after: flushDelay)
             } else {
-                scheduledFlush?.cancel()
-                scheduledFlush = nil
+                cancelScheduledFlush?()
+                cancelScheduledFlush = nil
             }
         }
     }
@@ -308,15 +318,15 @@ final class PersonalHistoryCapture: @unchecked Sendable {
         }
         retainAttemptedIDsStillPending()
         if !hasUnheldPendingEvents() {
-            scheduledFlush?.cancel()
-            scheduledFlush = nil
+            cancelScheduledFlush?()
+            cancelScheduledFlush = nil
         }
     }
 
     func sensitiveInputBegan() {
         queue.async { [self] in
-            scheduledFlush?.cancel()
-            scheduledFlush = nil
+            cancelScheduledFlush?()
+            cancelScheduledFlush = nil
             pending.removeAll(keepingCapacity: true)
             attemptedEventIDs.removeAll(keepingCapacity: true)
             discardedStreams.removeAll(keepingCapacity: true)
@@ -338,10 +348,19 @@ final class PersonalHistoryCapture: @unchecked Sendable {
 
     private func scheduleFlush(after delay: TimeInterval) {
         guard hasUnheldPendingEvents() else { return }
-        scheduledFlush?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.sendNextBatch() }
-        scheduledFlush = work
-        queue.asyncAfter(deadline: .now() + delay, execute: work)
+        cancelScheduledFlush?()
+        if let flushScheduler {
+            cancelScheduledFlush = flushScheduler(delay) { [weak self] in
+                guard let self else { return }
+                self.queue.async { [weak self] in
+                    self?.sendNextBatch()
+                }
+            }
+        } else {
+            let work = DispatchWorkItem { [weak self] in self?.sendNextBatch() }
+            cancelScheduledFlush = { work.cancel() }
+            queue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     }
 
     private func sendNextBatch() {
