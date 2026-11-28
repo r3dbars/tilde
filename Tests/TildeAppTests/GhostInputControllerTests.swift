@@ -1841,6 +1841,263 @@ struct GhostInputControllerClickAndTypeThroughTests {
             #expect(events.contains { $0.kind == .acceptedWord && $0.replyID == replyID })
         }
     }
+
+    private final class SpeculativePrefetchGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var startedContinuation: CheckedContinuation<String, Never>?
+        private var startedContext: String?
+        private var releaseContinuation: CheckedContinuation<GhostBrainResponse, Never>?
+        private var queuedResponse: GhostBrainResponse?
+        private(set) var callCount = 0
+
+        func handle(context: String) async -> GhostBrainResponse {
+            let notify: CheckedContinuation<String, Never>? = lock.withLock {
+                callCount += 1
+                startedContext = context
+                let cont = startedContinuation
+                startedContinuation = nil
+                return cont
+            }
+            notify?.resume(returning: context)
+            return await withCheckedContinuation { continuation in
+                let immediate: GhostBrainResponse? = lock.withLock {
+                    if let response = queuedResponse {
+                        queuedResponse = nil
+                        return response
+                    }
+                    releaseContinuation = continuation
+                    return nil
+                }
+                if let immediate {
+                    continuation.resume(returning: immediate)
+                }
+            }
+        }
+
+        func waitForStart() async -> String {
+            await withCheckedContinuation { continuation in
+                let already: String? = lock.withLock {
+                    if let context = startedContext {
+                        return context
+                    }
+                    startedContinuation = continuation
+                    return nil
+                }
+                if let already {
+                    continuation.resume(returning: already)
+                }
+            }
+        }
+
+        func complete(with response: GhostBrainResponse) {
+            let cont: CheckedContinuation<GhostBrainResponse, Never>? = lock.withLock {
+                if let existing = releaseContinuation {
+                    releaseContinuation = nil
+                    return existing
+                }
+                queuedResponse = response
+                return nil
+            }
+            cont?.resume(returning: response)
+        }
+    }
+
+    @Test("Exhausting a ghost while its continuation prefetch is still in flight reveals the continuation after the pause")
+    func exhaustionWhilePrefetchInFlightRevealsContinuationAfterPause() async throws {
+        GhostInputController.resetCadenceForTesting()
+        GhostOutcomeLedger.resetForTesting()
+        ServedConfiguration.adopt(
+            GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: true)
+        )
+        defer {
+            ServedConfiguration.adopt(
+                GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: false)
+            )
+        }
+
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.apple.Notes",
+            selection: NSRange(location: 0, length: 0),
+            text: "Meet "
+        )
+        controller.clientOverrideForTesting = .client(client)
+
+        let gate = SpeculativePrefetchGate()
+        controller.localCompletionForTesting = { context, _, _, _, _, _ in
+            await gate.handle(context: context)
+        }
+
+        controller.presentGhostForTesting("in ten", client: client)
+
+        // Type through "in" so only one word ("ten") remains and triggers continuation prefetch.
+        #expect(controller.handle(try #require(key("i", keyCode: 34)), client: client))
+        #expect(controller.handle(try #require(key("n", keyCode: 45)), client: client))
+        let prefetchedContext = await gate.waitForStart()
+        #expect(prefetchedContext == "Meet in ten ")
+        #expect(gate.callCount == 1)
+        #expect(controller.hasActiveSpeculativeChainForTesting)
+
+        // Exhaust the rest of the ghost while the prefetch is still pending.
+        for (character, code) in [(" ", UInt16(49)), ("t", 17), ("e", 14), ("n", 45)] {
+            #expect(controller.handle(try #require(key(character, keyCode: code)), client: client))
+        }
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(!controller.hasBufferedRevealForTesting)
+        #expect(client.text == "Meet in ten")
+        #expect(gate.callCount == 1)
+
+        // Complete the in-flight prefetch: it must be buffered behind typingRevealNotBefore, never instant.
+        gate.complete(with: GhostBrainResponse.suggestion("minutes", register: .prose, source: .baseModel))
+        for _ in 0..<40 where !controller.hasBufferedRevealForTesting && !controller.isGhostVisibleForTesting {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(controller.hasBufferedRevealForTesting)
+        #expect(gate.callCount == 1)
+
+        // Wait past the native reveal delay floor and verify the continuation becomes visible.
+        try await Task.sleep(nanoseconds: 140_000_000)
+        #expect(gate.callCount == 1)
+        #expect(controller.isGhostVisibleForTesting)
+        #expect(controller.visibleGhostTextForTesting == " minutes")
+        #expect(client.markedText == " minutes")
+        #expect(controller.activeLocalReplyIDForTesting == nil)
+        #expect(GhostOutcomeLedger.liveOpportunityForTesting?.candidateSource == TextFreeCandidateSource.baseModel.rawValue)
+    }
+
+    @Test("In-flight exhausted continuation handles space follow-up and drops silently on field change, click, or visible ghost")
+    func inFlightExhaustedContinuationGuards() async throws {
+        GhostInputController.resetCadenceForTesting()
+
+        // 1. Typing a trailing space while the prefetch is still in flight consumes `.hit` without starting a second request.
+        do {
+            let controller = GhostInputController()
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.apple.Notes",
+                selection: NSRange(location: 0, length: 0),
+                text: "Meet "
+            )
+            controller.clientOverrideForTesting = .client(client)
+            let gate = SpeculativePrefetchGate()
+            controller.localCompletionForTesting = { context, _, _, _, _, _ in
+                await gate.handle(context: context)
+            }
+
+            controller.presentGhostForTesting("in ten", client: client)
+            #expect(controller.handle(try #require(key("i", keyCode: 34)), client: client))
+            #expect(controller.handle(try #require(key("n", keyCode: 45)), client: client))
+            _ = await gate.waitForStart()
+            for (character, code) in [(" ", UInt16(49)), ("t", 17), ("e", 14), ("n", 45)] {
+                #expect(controller.handle(try #require(key(character, keyCode: code)), client: client))
+            }
+            // Type the separator while the prefetch is still running.
+            #expect(controller.handle(try #require(key(" ", keyCode: 49)), client: client))
+            #expect(client.text == "Meet in ten ")
+            #expect(gate.callCount == 1)
+
+            gate.complete(with: GhostBrainResponse.suggestion("minutes", register: .prose, source: .baseModel))
+            for _ in 0..<40 where !controller.hasBufferedRevealForTesting && !controller.isGhostVisibleForTesting {
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+            #expect(!controller.isGhostVisibleForTesting)
+            #expect(controller.hasBufferedRevealForTesting)
+
+            try await Task.sleep(nanoseconds: 140_000_000)
+            #expect(gate.callCount == 1)
+            #expect(controller.isGhostVisibleForTesting)
+            #expect(controller.visibleGhostTextForTesting == "minutes")
+            #expect(client.markedText == "minutes")
+        }
+
+        // 2. If the field changes before the prefetch completes, drop it silently.
+        do {
+            let controller = GhostInputController()
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.apple.Notes",
+                selection: NSRange(location: 0, length: 0),
+                text: "Meet "
+            )
+            controller.clientOverrideForTesting = .client(client)
+            let gate = SpeculativePrefetchGate()
+            controller.localCompletionForTesting = { context, _, _, _, _, _ in
+                await gate.handle(context: context)
+            }
+
+            controller.presentGhostForTesting("in ten", client: client)
+            #expect(controller.handle(try #require(key("i", keyCode: 34)), client: client))
+            #expect(controller.handle(try #require(key("n", keyCode: 45)), client: client))
+            _ = await gate.waitForStart()
+            for (character, code) in [(" ", UInt16(49)), ("t", 17), ("e", 14), ("n", 45)] {
+                #expect(controller.handle(try #require(key(character, keyCode: code)), client: client))
+            }
+            // Mutate the field underneath before the prefetch resolves.
+            client.setText("Meet in ten!")
+            gate.complete(with: GhostBrainResponse.suggestion("minutes", register: .prose, source: .baseModel))
+            try await Task.sleep(nanoseconds: 25_000_000)
+            #expect(!controller.isGhostVisibleForTesting)
+            #expect(!controller.hasBufferedRevealForTesting)
+            #expect(client.markedText.isEmpty)
+            #expect(gate.callCount == 1)
+        }
+
+        // 3. Never overwrite another ghost that became visible while the prefetch was in flight.
+        do {
+            let controller = GhostInputController()
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.apple.Notes",
+                selection: NSRange(location: 0, length: 0),
+                text: "Meet "
+            )
+            controller.clientOverrideForTesting = .client(client)
+            let gate = SpeculativePrefetchGate()
+            controller.localCompletionForTesting = { context, _, _, _, _, _ in
+                await gate.handle(context: context)
+            }
+
+            controller.presentGhostForTesting("in ten", client: client)
+            #expect(controller.handle(try #require(key("i", keyCode: 34)), client: client))
+            #expect(controller.handle(try #require(key("n", keyCode: 45)), client: client))
+            _ = await gate.waitForStart()
+            for (character, code) in [(" ", UInt16(49)), ("t", 17), ("e", 14), ("n", 45)] {
+                #expect(controller.handle(try #require(key(character, keyCode: code)), client: client))
+            }
+            controller.presentGhostForTesting(" sharp", client: client)
+            gate.complete(with: GhostBrainResponse.suggestion("minutes", register: .prose, source: .baseModel))
+            try await Task.sleep(nanoseconds: 25_000_000)
+            #expect(controller.isGhostVisibleForTesting)
+            #expect(controller.visibleGhostTextForTesting == " sharp")
+            #expect(!controller.hasBufferedRevealForTesting)
+        }
+
+        // 4. A mouse click while the prefetch is in flight disarms the late reveal.
+        do {
+            let controller = GhostInputController()
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.apple.Notes",
+                selection: NSRange(location: 0, length: 0),
+                text: "Meet "
+            )
+            controller.clientOverrideForTesting = .client(client)
+            let gate = SpeculativePrefetchGate()
+            controller.localCompletionForTesting = { context, _, _, _, _, _ in
+                await gate.handle(context: context)
+            }
+
+            controller.presentGhostForTesting("in ten", client: client)
+            #expect(controller.handle(try #require(key("i", keyCode: 34)), client: client))
+            #expect(controller.handle(try #require(key("n", keyCode: 45)), client: client))
+            _ = await gate.waitForStart()
+            for (character, code) in [(" ", UInt16(49)), ("t", 17), ("e", 14), ("n", 45)] {
+                #expect(controller.handle(try #require(key(character, keyCode: code)), client: client))
+            }
+            controller.handleMouseDown(client: client)
+            gate.complete(with: GhostBrainResponse.suggestion("minutes", register: .prose, source: .baseModel))
+            try await Task.sleep(nanoseconds: 25_000_000)
+            #expect(!controller.isGhostVisibleForTesting)
+            #expect(!controller.hasBufferedRevealForTesting)
+        }
+    }
 }
 
 /// Where a request may start, and what the flight recorder files it under.

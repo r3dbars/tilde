@@ -201,6 +201,7 @@ final class GhostInputController: IMKInputController {
         var completedResponse: GhostBrainResponse?
         var latestPartial: GhostBrainResponse?
         var onPartial: (@MainActor (GhostBrainResponse) -> Void)?
+        var onComplete: (@MainActor (GhostBrainResponse) -> Void)?
 
         var isInFlight: Bool {
             task != nil && completedResponse == nil
@@ -412,6 +413,7 @@ final class GhostInputController: IMKInputController {
     /// an empty-cursor prefetch. Idempotent.
     func handleMouseDown(client: IMKTextInput?) {
         typeThroughChain.reset()
+        speculativeChain?.onComplete = nil
         guard state.isVisible || bufferedReveal != nil else {
             removeClickMonitor()
             return
@@ -1809,6 +1811,7 @@ final class GhostInputController: IMKInputController {
            let reach = speculativeChainReach(context: postKey.context, selectionLocation: postKey.selectionLocation) {
             switch reach {
             case .hit:
+                chain.onComplete = nil
                 speculativeChain = nil
                 let revealNotBefore = typingRevealNotBefore(
                     afterUserTyped: grapheme,
@@ -1833,6 +1836,7 @@ final class GhostInputController: IMKInputController {
                    response.outcome == .suggestion,
                    let suggestion = response.suggestion,
                    !suggestion.isEmpty {
+                    chain.onComplete = nil
                     speculativeChain = nil
                     let text = suggestion.first?.isWhitespace == true ? suggestion : " " + suggestion
                     presentCachedContinuation(
@@ -1849,7 +1853,34 @@ final class GhostInputController: IMKInputController {
                 if chain.isInFlight {
                     // Never schedule a second local request while the
                     // speculative prefetch is still running on the helper's
-                    // single slot; the upcoming separator key will consume it.
+                    // single slot. When this key just exhausted a ghost, arm
+                    // the in-flight prefetch to present through normal reveal
+                    // timing once it completes while keeping it in
+                    // `speculativeChain` so a following separator key can still
+                    // consume it via `.hit`.
+                    if let exhaustedTicket {
+                        let expectedRevision = scheduleRevision
+                        let expectedFieldGeneration = replyLabFieldGeneration
+                        let revealNotBefore = typingRevealNotBefore(
+                            afterUserTyped: grapheme,
+                            bundleIdentifier: exhaustedTicket.bundleIdentifier,
+                            chained: false
+                        )
+                        chain.onComplete = { [weak self, weak chain] response in
+                            guard let self, let chain else { return }
+                            self.completeInFlightExhaustedContinuation(
+                                response,
+                                chain: chain,
+                                expectedRevision: expectedRevision,
+                                expectedFieldGeneration: expectedFieldGeneration,
+                                exhaustedTicket: exhaustedTicket,
+                                context: postKey.context,
+                                priorChain: priorChain,
+                                afterUserTyped: grapheme,
+                                revealNotBefore: revealNotBefore
+                            )
+                        }
+                    }
                     return
                 }
                 if chain.completedResponse?.outcome == .suggestion {
@@ -1863,6 +1894,96 @@ final class GhostInputController: IMKInputController {
         scheduleSuggestion(for: client, afterUserTyped: grapheme)
     }
 
+    /// Presents the continuation of a speculative prefetch that was still in
+    /// flight when the writer exhausted the ghost one separator short of its
+    /// key. Verifies the live field still matches the exhausted ticket (never
+    /// instant, never over another ghost, never under Secure Input or field
+    /// change) and drops silently if anything moved on.
+    @MainActor
+    private func completeInFlightExhaustedContinuation(
+        _ response: GhostBrainResponse,
+        chain: SpeculativeChainState,
+        expectedRevision: Int,
+        expectedFieldGeneration: Int,
+        exhaustedTicket: InlineSuggestionTicket,
+        context: String,
+        priorChain: TypeThroughFieldChain,
+        afterUserTyped grapheme: String,
+        revealNotBefore: Date
+    ) {
+        guard speculativeChain === chain,
+              scheduleRevision == expectedRevision,
+              replyLabFieldGeneration == expectedFieldGeneration else {
+            return
+        }
+        speculativeChain = nil
+        ServedConfiguration.adopt(response)
+        guard Self.suggestionsActiveInDefaults(),
+              !state.isVisible,
+              bufferedReveal == nil,
+              let liveClient = activeClient(),
+              !stopForSecureInput(liveClient) else {
+            return
+        }
+        let field = fieldSnapshot(liveClient)
+        guard field.bundleIdentifier == exhaustedTicket.bundleIdentifier,
+              field.selection.location != NSNotFound,
+              field.selection.length == 0 else {
+            return
+        }
+        let liveContext = contextBeforeCaret(liveClient, selection: field.selection)
+        let liveTicket = ticket(context: liveContext, field: field)
+        let fieldMatches = liveTicket.matchesFieldState(of: exhaustedTicket)
+        let settlingCalmHost = !fieldMatches
+            && usesCalmReveal(for: field.bundleIdentifier)
+            && Date() < revealNotBefore
+            && priorChain.containsFieldState(matching: liveTicket)
+        guard fieldMatches || settlingCalmHost else {
+            return
+        }
+        guard SuggestionActivationPolicy.isAtGrowingEdge(
+            trailingTextAfterCaret: trailingTextAfterCaret(liveClient, selection: field.selection)
+        ) else {
+            return
+        }
+        switch response.outcome {
+        case .suggestion:
+            guard let suggestion = response.suggestion, !suggestion.isEmpty else { return }
+            let text = suggestion.first?.isWhitespace == true ? suggestion : " " + suggestion
+            presentCachedContinuation(
+                text,
+                response: response,
+                client: liveClient,
+                expected: exhaustedTicket,
+                context: context,
+                priorChain: priorChain,
+                afterUserTyped: grapheme,
+                revealNotBefore: revealNotBefore,
+                fallbackToScheduleOnNonGrowingEdge: false
+            )
+        case .unavailable:
+            Self.summonBrainIfNeeded()
+        case .error, .timeout, .invalidRequest:
+            GhostStats.recordFailure(response.outcome)
+        case .silence:
+            guard fieldMatches else { return }
+            let receipt = GhostDecisionReceipt(response)
+            schedulePauseEscalationIfEligible(
+                expectedRevision: expectedRevision,
+                expectedBundle: exhaustedTicket.bundleIdentifier,
+                expectedContext: liveContext,
+                boundary: Self.opportunityBoundary(
+                    context: liveContext,
+                    allowsPunctuation: Self.requestsAfterPunctuation,
+                    allowsMidWordContinuation: false
+                ),
+                receiptReason: receipt.reason
+            )
+        case .recorded:
+            break
+        }
+    }
+
     /// Routes a completed speculative continuation through normal flow-reveal
     /// timing when the writer types the last character of the ghost it
     /// continues.
@@ -1873,16 +1994,20 @@ final class GhostInputController: IMKInputController {
         expected: InlineSuggestionTicket,
         context: String,
         priorChain: TypeThroughFieldChain,
-        afterUserTyped grapheme: String
+        afterUserTyped grapheme: String,
+        revealNotBefore providedRevealNotBefore: Date? = nil,
+        fallbackToScheduleOnNonGrowingEdge: Bool = true
     ) {
         guard !stopForSecureInput(client) else { return }
         guard SuggestionActivationPolicy.isAtGrowingEdge(
             trailingTextAfterCaret: trailingTextAfterCaret(client)
         ) else {
-            scheduleSuggestion(for: client, afterUserTyped: grapheme)
+            if fallbackToScheduleOnNonGrowingEdge {
+                scheduleSuggestion(for: client, afterUserTyped: grapheme)
+            }
             return
         }
-        let revealNotBefore = typingRevealNotBefore(
+        let revealNotBefore = providedRevealNotBefore ?? typingRevealNotBefore(
             afterUserTyped: grapheme,
             bundleIdentifier: expected.bundleIdentifier,
             chained: false
@@ -2003,10 +2128,15 @@ final class GhostInputController: IMKInputController {
             }
             let box = stateBox
             await MainActor.run {
+                let onComplete = box?.onComplete
+                box?.onComplete = nil
                 if !Task.isCancelled {
                     box?.completedResponse = response
                 }
                 box?.task = nil
+                if !Task.isCancelled {
+                    onComplete?(response)
+                }
             }
             return response
         }
@@ -2041,6 +2171,7 @@ final class GhostInputController: IMKInputController {
             context: projected
         )
         if let hit = speculativeChain, hit.key == expectedKey {
+            hit.onComplete = nil
             speculativeChain = nil
             presentSpeculativeOrOverlappedChain(
                 client: client,
@@ -3325,6 +3456,7 @@ final class GhostInputController: IMKInputController {
 
     private func cancelSpeculativeChain() {
         speculativeChain?.onPartial = nil
+        speculativeChain?.onComplete = nil
         speculativeChain?.task?.cancel()
         speculativeChain?.task = nil
         speculativeChain = nil
@@ -3955,7 +4087,26 @@ final class GhostInputController: IMKInputController {
             context: context
         )
         let stateBox = SpeculativeChainState(key: key)
-        stateBox.task = task
+        stateBox.task = Task<GhostBrainResponse, Never> { [weak stateBox] in
+            let response = await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            let box = stateBox
+            await MainActor.run {
+                let onComplete = box?.onComplete
+                box?.onComplete = nil
+                if !Task.isCancelled {
+                    box?.completedResponse = response
+                }
+                box?.task = nil
+                if !Task.isCancelled {
+                    onComplete?(response)
+                }
+            }
+            return response
+        }
         speculativeChain = stateBox
     }
 
