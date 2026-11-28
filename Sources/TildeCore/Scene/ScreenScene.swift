@@ -186,8 +186,16 @@ public enum ScreenScene {
                 guard let targetWindowIdentifier else { return true }
                 return $0.windowIdentifier == targetWindowIdentifier
             }
-            if looksLikeMessageList(ownWindowBlocks) {
-                let turns = conversationTurns(from: ownWindowBlocks, normalizedField: normalizedField)
+            // A split-view chat window (Messages: conversation list on the
+            // left, transcript on the right) is read from its transcript
+            // pane only, with speaker alignment measured against that pane;
+            // service labels, delivery receipts, centered timestamps and
+            // reaction notices are chrome, not turns. See
+            // `ScreenSceneLayout.swift`.
+            let transcriptBlocks = transcriptPaneBlocks(of: ownWindowBlocks)
+                .filter { !isConversationChrome($0) }
+            if looksLikeMessageList(transcriptBlocks) {
+                let turns = conversationTurns(from: transcriptBlocks, normalizedField: normalizedField)
                 if !turns.isEmpty {
                     return Scene(
                         mode: .replying,
@@ -225,8 +233,8 @@ public enum ScreenScene {
     /// still measures wider than a sidebar label at typical UI font sizes;
     /// `bubbleMinWidth` is the evidence-of-an-actual-message-column signal
     /// the plan calls for, not just "narrow enough to not be a banner."
-    private static let bubbleMinWidth = 0.12
-    private static let bubbleMaxWidth = 0.85
+    static let bubbleMinWidth = 0.12
+    static let bubbleMaxWidth = 0.85
     private static let verticalBandCount = 10
 
     /// Width is measured against the block's own window when the frame is
@@ -235,7 +243,7 @@ public enum ScreenScene {
     /// display and would fail `bubbleMinWidth` while being a perfectly
     /// ordinary message. Without a window frame the display is the only
     /// reference there is.
-    private static func isBubbleCandidate(_ block: OCRBlock) -> Bool {
+    static func isBubbleCandidate(_ block: OCRBlock) -> Bool {
         var width = block.boundingBox.width
         if let windowFrame = block.windowFrame, windowFrame.width > 0 {
             width = block.boundingBox.width / windowFrame.width
@@ -268,8 +276,11 @@ public enum ScreenScene {
     /// as `self`. When the window's frame isn't known, there's no honest
     /// way to recover window-relative position from a display-relative
     /// coordinate — guessing risks exactly that mislabeling, so this stays
-    /// unknown rather than assuming the window is fullscreen.
-    private static func speaker(for block: OCRBlock) -> Speaker {
+    /// unknown rather than assuming the window is fullscreen. In a
+    /// split-view window `transcriptPaneBlocks(of:)` has already replaced
+    /// the frame with the transcript pane's bounds, so incoming bubbles that
+    /// start a third of the way across the window still read as left.
+    static func speaker(for block: OCRBlock) -> Speaker {
         guard let windowFrame = block.windowFrame, windowFrame.width > 0 else { return .unknown }
         let relativeCenter = (block.boundingBox.centerX - windowFrame.x) / windowFrame.width
         if relativeCenter >= rightBucketMin { return .selfSpeaker }
