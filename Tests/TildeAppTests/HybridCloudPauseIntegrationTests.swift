@@ -2276,6 +2276,91 @@ struct HybridCloudPauseIntegrationTests {
         #expect(readAheadLines.filter { $0.contains("outcome=skipped") }.count == 1)
         #expect(readAheadLines.filter { $0.contains("outcome=hit") }.count == 2)
     }
+
+    @Test("25. Alternating captures with and without previous turn do not cancel or restart an in-flight read-ahead prefetch")
+    func prefetchDedupesSameThreadWhenPreviousTurnAlternatesInFlight() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let entered = SwitchAsyncSignal()
+        let release = SwitchAsyncSignal()
+        let spyClient = ReadAheadSpyClient(replyText: "Yes, 2pm works for the walkthrough.")
+        await spyClient.armNextComplete(entered: entered, release: release)
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { true },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let sceneWithPrevious = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Sent over the checklist."),
+                ScreenScene.ConversationTurn(speaker: .other, text: "Are we still on for the Friday walkthrough?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #infra-deploy"
+        )
+        let sceneWithoutPrevious = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Are we still on for the Friday walkthrough?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #infra-deploy"
+        )
+
+        let reqWithPrevious = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: sceneWithPrevious,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: nil
+        )
+        let reqWithoutPrevious = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: sceneWithoutPrevious,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: nil
+        )
+
+        // 1. Start prefetch with the previous turn present and hold it in flight.
+        await coordinator.prefetchEmptyCursorIfNeeded(reqWithPrevious)
+        await entered.wait()
+        #expect(await spyClient.completeCount == 1)
+        #expect(await coordinator.hasInFlightReadAheadForTesting)
+
+        // 2. While in flight, a second capture of the same thread omits the
+        //    previous turn. Prefetch dedupe must keep the first call running
+        //    with zero cancellations and no second cloud call.
+        await coordinator.prefetchEmptyCursorIfNeeded(reqWithoutPrevious)
+        #expect(await spyClient.completeCount == 1)
+        #expect(await spyClient.cancelledCount == 0)
+        #expect(await coordinator.hasInFlightReadAheadForTesting)
+
+        await release.signal()
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await spyClient.completeCount == 1)
+        #expect(await spyClient.cancelledCount == 0)
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+
+        // 3. Another prefetch without the previous turn still skips against the cached entry.
+        await coordinator.prefetchEmptyCursorIfNeeded(reqWithoutPrevious)
+        #expect(await spyClient.completeCount == 1)
+        #expect(await spyClient.cancelledCount == 0)
+    }
 }
 
 private final class AtomicUInt64Box: @unchecked Sendable {

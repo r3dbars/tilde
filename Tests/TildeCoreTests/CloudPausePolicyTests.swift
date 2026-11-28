@@ -725,11 +725,10 @@ struct CloudPausePolicyTests {
                 windowTitle: "Slack - #infra-deploy"
             )
         ))
-        // (d) Both previous-turn digests present and equal with different titles
-        // (e.g. an unread-count badge cleared from the title on focus) DO match;
-        // titles are ignored when both previousTurnDigest values are non-nil
-        // (intentionally changed from the old rule that rejected title changes).
-        let otherTitledThread = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+        // Unread badge counts in window titles (parenthesized, bracketed, or
+        // standalone number tokens) normalize away so badge clearing on focus
+        // produces the exact same titleDigest and matches.
+        let badgeTitledThread = try #require(CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: app,
             scene: ScreenScene.Scene(
                 mode: .replying,
@@ -738,7 +737,93 @@ struct CloudPausePolicyTests {
                 windowTitle: "Slack - (3) #infra-deploy"
             )
         ))
-        // (e) Both previous-turn digests present and different MUST NOT match,
+        let bracketBadgeTitledThread = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: windowCapture.conversationTurns,
+                referenceSnippets: [],
+                windowTitle: "Slack - [12] #infra-deploy"
+            )
+        ))
+        let standaloneNumberTitledThread = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: windowCapture.conversationTurns,
+                referenceSnippets: [],
+                windowTitle: "4 Slack - #infra-deploy"
+            )
+        ))
+        #expect(badgeTitledThread.titleDigest == signature.titleDigest)
+        #expect(bracketBadgeTitledThread.titleDigest == signature.titleDigest)
+        #expect(standaloneNumberTitledThread.titleDigest == signature.titleDigest)
+
+        // Different channel titles MUST NOT match even when the last two turns
+        // are identical (prevents cross-conversation cache leaks).
+        let differentChannelSameTurns = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: windowCapture.conversationTurns,
+                referenceSnippets: [],
+                windowTitle: "Slack - #general"
+            )
+        ))
+        #expect(differentChannelSameTurns.threadDigest == signature.threadDigest)
+        #expect(differentChannelSameTurns.previousTurnDigest == signature.previousTurnDigest)
+        #expect(differentChannelSameTurns.titleDigest != signature.titleDigest)
+        #expect(!differentChannelSameTurns.matches(signature))
+        #expect(!signature.matches(differentChannelSameTurns))
+
+        // Explicit same-two-turns different-channel case (common short turns).
+        let channelGeneralShort = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "sounds good"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "great, see you then"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack - #general"
+            )
+        ))
+        let channelInfraShort = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "sounds good"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "great, see you then"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack - #infra-deploy"
+            )
+        ))
+        #expect(channelGeneralShort.threadDigest == channelInfraShort.threadDigest)
+        #expect(channelGeneralShort.previousTurnDigest == channelInfraShort.previousTurnDigest)
+        #expect(!channelGeneralShort.matches(channelInfraShort))
+        #expect(!channelInfraShort.matches(channelGeneralShort))
+
+        // Turn-text normalization keeps numbers intact (only title normalization
+        // strips badge counts and standalone numbers).
+        let differentNumberTurn = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Turn 3"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack - #infra-deploy"
+            )
+        ))
+        #expect(differentNumberTurn.previousTurnDigest != signature.previousTurnDigest)
+        #expect(!differentNumberTurn.matches(signature))
+
+        // Both previous-turn digests present and different MUST NOT match,
         // regardless of whether titles differ, match, or are nil.
         let otherThreadDifferentPrevious = try #require(CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: app,
@@ -776,7 +861,7 @@ struct CloudPausePolicyTests {
                 windowTitle: "Slack - #infra-deploy"
             )
         ))
-        // (a) & (b) Title-less single-turn captures: matches is reflexive, and
+        // Title-less single-turn captures: matches is reflexive, and
         // two title-less single-turn captures with the same last message DO
         // match because they are indistinguishable (both previousTurnDigest and
         // titleDigest are nil).
@@ -809,16 +894,19 @@ struct CloudPausePolicyTests {
         #expect(titledSingleTurn.matches(titledSingleTurn))
         #expect(titlelessSingleTurn.matches(titlelessSingleTurn))
 
-        // (b) Two title-less single-turn threads with the same last message match.
+        // Two title-less single-turn threads with the same last message match.
         #expect(titlelessSingleTurn.matches(secondTitlelessSingleTurn))
         #expect(secondTitlelessSingleTurn.matches(titlelessSingleTurn))
 
-        // (d) Equal previous-turn digests with different titles match.
-        #expect(otherTitledThread.matches(signature))
-        #expect(signature.matches(otherTitledThread))
+        // Unread badge title variants match.
+        #expect(badgeTitledThread.matches(signature))
+        #expect(signature.matches(badgeTitledThread))
+        #expect(bracketBadgeTitledThread.matches(signature))
+        #expect(standaloneNumberTitledThread.matches(signature))
 
-        // Non-matches: different app, new message, different previous turn,
-        // one side missing previous turn, or single-turn title vs title-less.
+        // Non-matches: different app, new message, different channel title,
+        // different previous turn, one side missing previous turn, or
+        // single-turn title vs title-less.
         #expect(!otherApp.matches(signature))
         #expect(!newMessage.matches(signature))
         #expect(!otherThreadDifferentPrevious.matches(displaySignature))
@@ -834,5 +922,22 @@ struct CloudPausePolicyTests {
         #expect(!titledSingleTurn.matches(titlelessSingleTurn))
         #expect(!titledSingleTurn.matches(displaySignature))
         #expect(!displaySignature.matches(titledSingleTurn))
+
+        // Prefetch-only looser relation: tolerates one side omitting
+        // previousTurnDigest when threadDigest matches and titles do not
+        // conflict, while still rejecting conflicting titles or differing
+        // non-nil previous turns.
+        #expect(signature.isSameThreadForPrefetch(titledSingleTurn))
+        #expect(titledSingleTurn.isSameThreadForPrefetch(signature))
+        #expect(signature.isSameThreadForPrefetch(titlelessSingleTurn))
+        #expect(titlelessSingleTurn.isSameThreadForPrefetch(signature))
+        #expect(displaySignature.isSameThreadForPrefetch(titledSingleTurn))
+        #expect(badgeTitledThread.isSameThreadForPrefetch(titledSingleTurn))
+        #expect(!differentChannelSameTurns.isSameThreadForPrefetch(signature))
+        #expect(!signature.isSameThreadForPrefetch(differentChannelSameTurns))
+        #expect(!otherTitledSingleTurn.isSameThreadForPrefetch(signature))
+        #expect(!otherThreadDifferentPreviousSameTitle.isSameThreadForPrefetch(signature))
+        #expect(!otherApp.isSameThreadForPrefetch(signature))
+        #expect(!newMessage.isSameThreadForPrefetch(signature))
     }
 }

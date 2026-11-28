@@ -119,26 +119,69 @@ struct WindowAttributionTests {
         #expect(WindowAttribution.mapWindowRelativeBox(box, windowFrame: windowFrame) == box)
     }
 
-    @Test("The Dock's invisible full-display window never wins attribution over the chat window under it")
+    @Test("Dock and ownerless full-display overlays are skipped while third-party full-display overlays stay attributable")
     func systemChromeOverlaysAreNotAttributable() {
         let fullDisplay = rect(0, 0, 1, 1)
         // Live 2026-11-27 window stack: Dock at layer 20 spanning the whole
-        // display, ranked ahead of every layer-0 app window.
-        #expect(!WindowAttribution.isAttributable(layer: 20, frame: fullDisplay))
-        // Any non-zero-layer overlay spanning at least 90% of the display is skipped.
-        #expect(!WindowAttribution.isAttributable(layer: 25, frame: rect(-0.01, 0, 1.02, 1)))
-        #expect(!WindowAttribution.isAttributable(layer: -2_147_483_601, frame: fullDisplay))
+        // display, ranked ahead of every layer-0 app window, is skipped.
+        #expect(!WindowAttribution.isAttributable(
+            bundleIdentifier: "com.apple.dock",
+            layer: 20,
+            frame: fullDisplay
+        ))
+        // An ownerless full-display non-zero-layer window is skipped.
+        #expect(!WindowAttribution.isAttributable(
+            bundleIdentifier: nil,
+            layer: 25,
+            frame: rect(-0.01, 0, 1.02, 1)
+        ))
+        #expect(!WindowAttribution.isAttributable(
+            bundleIdentifier: nil,
+            layer: -2_147_483_601,
+            frame: fullDisplay
+        ))
+        // A third-party app's full-display overlay at layer 25 is kept so it
+        // owns its own text instead of leaking it to the window beneath.
+        #expect(WindowAttribution.isAttributable(
+            bundleIdentifier: "com.example.overlay",
+            layer: 25,
+            frame: fullDisplay
+        ))
         // Small system chrome (menu bar, Notification Center banner, Control Center)
-        // and ownerless windows stay in the list so they occlude their own region
-        // rather than letting their text fall through to an app window underneath.
-        #expect(WindowAttribution.isAttributable(layer: 24, frame: rect(0, 0, 1, 0.04)))
-        #expect(WindowAttribution.isAttributable(layer: 20, frame: rect(0.7, 0.04, 0.28, 0.12)))
-        #expect(WindowAttribution.isAttributable(layer: -2_147_483_601, frame: rect(0.1, 0.1, 0.3, 0.3)))
+        // and small ownerless windows stay in the list so they occlude their own
+        // region rather than letting their text fall through to an app window underneath.
+        #expect(WindowAttribution.isAttributable(
+            bundleIdentifier: "com.apple.WindowServer",
+            layer: 24,
+            frame: rect(0, 0, 1, 0.04)
+        ))
+        #expect(WindowAttribution.isAttributable(
+            bundleIdentifier: "com.apple.notificationcenterui",
+            layer: 20,
+            frame: rect(0.7, 0.04, 0.28, 0.12)
+        ))
+        #expect(WindowAttribution.isAttributable(
+            bundleIdentifier: nil,
+            layer: -2_147_483_601,
+            frame: rect(0.1, 0.1, 0.3, 0.3)
+        ))
         // Normal app windows always count, even full-screen ones.
-        #expect(WindowAttribution.isAttributable(layer: 0, frame: rect(0.16, 0.08, 0.67, 0.74)))
-        #expect(WindowAttribution.isAttributable(layer: 0, frame: fullDisplay))
+        #expect(WindowAttribution.isAttributable(
+            bundleIdentifier: "com.apple.MobileSMS",
+            layer: 0,
+            frame: rect(0.16, 0.08, 0.67, 0.74)
+        ))
+        #expect(WindowAttribution.isAttributable(
+            bundleIdentifier: "com.apple.MobileSMS",
+            layer: 0,
+            frame: fullDisplay
+        ))
         // A real app's floating panel or menu keeps its own text.
-        #expect(WindowAttribution.isAttributable(layer: 101, frame: rect(0.3, 0.3, 0.2, 0.3)))
+        #expect(WindowAttribution.isAttributable(
+            bundleIdentifier: "com.example.panel",
+            layer: 101,
+            frame: rect(0.3, 0.3, 0.2, 0.3)
+        ))
 
         let messages = WindowAttribution.WindowInfo(
             bundleIdentifier: "com.apple.MobileSMS",
@@ -152,14 +195,44 @@ struct WindowAttributionTests {
             title: nil,
             frame: fullDisplay
         )
+        let ownerless = WindowAttribution.WindowInfo(
+            bundleIdentifier: nil,
+            windowIdentifier: 8,
+            title: nil,
+            frame: fullDisplay
+        )
+        let thirdPartyOverlay = WindowAttribution.WindowInfo(
+            bundleIdentifier: "com.example.overlay",
+            windowIdentifier: 501,
+            title: "Spotlight HUD",
+            frame: fullDisplay
+        )
         let bubble = rect(0.25, 0.5, 0.2, 0.03)
         // Unfiltered, front-to-back order hands the bubble to the Dock...
         #expect(WindowAttribution.attribute(boundingBox: bubble, frontToBackWindows: [dock, messages])?.bundleIdentifier == "com.apple.dock")
-        // ...so the capture path drops non-attributable full-display overlays first.
-        let attributable = [(dock, 20), (messages, 0)].filter {
-            WindowAttribution.isAttributable(layer: $0.1, frame: $0.0.frame)
+        // ...so the capture path drops Dock and ownerless full-display overlays first.
+        let attributable = [(dock, 20), (ownerless, 25), (messages, 0)].filter {
+            WindowAttribution.isAttributable(
+                bundleIdentifier: $0.0.bundleIdentifier,
+                layer: $0.1,
+                frame: $0.0.frame
+            )
         }.map(\.0)
         #expect(WindowAttribution.attribute(boundingBox: bubble, frontToBackWindows: attributable)?.windowIdentifier == 412)
+
+        // When a third-party app presents a full-display layer-25 overlay, it
+        // stays in the list and owns blocks in its region instead of passing
+        // them through to Messages underneath.
+        let withThirdPartyOverlay = [(dock, 20), (thirdPartyOverlay, 25), (messages, 0)].filter {
+            WindowAttribution.isAttributable(
+                bundleIdentifier: $0.0.bundleIdentifier,
+                layer: $0.1,
+                frame: $0.0.frame
+            )
+        }.map(\.0)
+        let overlayOwner = WindowAttribution.attribute(boundingBox: bubble, frontToBackWindows: withThirdPartyOverlay)
+        #expect(overlayOwner?.bundleIdentifier == "com.example.overlay")
+        #expect(overlayOwner?.windowIdentifier == 501)
     }
 
     @Test("A positive-layer banner over a chat window occludes its own text while bubbles beside it stay with the chat window")
@@ -184,7 +257,11 @@ struct WindowAttributionTests {
         )
 
         let attributable = [(dock, 20), (banner, 20), (messages, 0)].filter {
-            WindowAttribution.isAttributable(layer: $0.1, frame: $0.0.frame)
+            WindowAttribution.isAttributable(
+                bundleIdentifier: $0.0.bundleIdentifier,
+                layer: $0.1,
+                frame: $0.0.frame
+            )
         }.map(\.0)
 
         let bannerText = rect(0.70, 0.08, 0.20, 0.04)

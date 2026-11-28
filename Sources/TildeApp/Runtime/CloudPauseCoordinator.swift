@@ -376,7 +376,7 @@ actor CloudPauseCoordinator {
         let now = nowNanoseconds()
 
         if let cached = cachedReadAhead,
-           cached.sceneKey.matches(sceneKey),
+           cached.sceneKey.isSameThreadForPrefetch(sceneKey),
            cached.backend == backend,
            isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
             recordReadAheadOutcome("skipped")
@@ -384,14 +384,14 @@ actor CloudPauseCoordinator {
         }
 
         if let inFlight = inFlightReadAhead,
-           inFlight.sceneKey.matches(sceneKey),
+           inFlight.sceneKey.isSameThreadForPrefetch(sceneKey),
            inFlight.backend == backend {
             recordReadAheadOutcome("skipped")
             return
         }
 
         if let last = lastPrefetchedSceneKey,
-           last.key.matches(sceneKey),
+           last.key.isSameThreadForPrefetch(sceneKey),
            isWithinReadAheadTTL(last.atNanos, now: now) {
             recordReadAheadOutcome("skipped")
             return
@@ -402,7 +402,7 @@ actor CloudPauseCoordinator {
             inFlightReadAhead = nil
         }
         if let cached = cachedReadAhead,
-           !cached.sceneKey.matches(sceneKey) || cached.backend != backend || !isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
+           !cached.sceneKey.isSameThreadForPrefetch(sceneKey) || cached.backend != backend || !isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
             cachedReadAhead = nil
         }
 

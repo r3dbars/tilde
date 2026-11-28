@@ -266,16 +266,17 @@ public enum CloudPausePolicy {
     /// `threadDigest`. To prevent cross-conversation collisions between two
     /// threads ending in the same short message, `previousTurnDigest` hashes
     /// the previous non-empty turn (speaker plus normalized text) and
-    /// `titleDigest` hashes the normalized window title. Two signatures match
-    /// under this reflexive rule:
+    /// `titleDigest` hashes the badge-stripped normalized window title. Two
+    /// signatures match under this reflexive rule:
     /// 1. If `threadDigest` differs, return `false`.
-    /// 2. If both `previousTurnDigest` values are non-`nil`, return whether
-    ///    they are equal; window titles are ignored so focus-time title changes
-    ///    (such as clearing an unread-count badge) do not cause a miss.
-    /// 3. If both `previousTurnDigest` values are `nil`, return
+    /// 2. If both `titleDigest` values are non-`nil` and differ, return
+    ///    `false`.
+    /// 3. If both `previousTurnDigest` values are non-`nil`, return whether
+    ///    they are equal.
+    /// 4. If both `previousTurnDigest` values are `nil`, return
     ///    `titleDigest == other.titleDigest` (two `nil` titles count as equal,
     ///    so `matches` is reflexive for title-less single-turn captures).
-    /// 4. If exactly one `previousTurnDigest` is `nil`, return `false` (an
+    /// 5. If exactly one `previousTurnDigest` is `nil`, return `false` (an
     ///    equal app-level title cannot decide a match on its own).
     public struct EmptyCursorThreadSignature: Equatable, Sendable {
         public let threadDigest: String
@@ -294,6 +295,9 @@ public enum CloudPausePolicy {
 
         public func matches(_ other: EmptyCursorThreadSignature) -> Bool {
             guard threadDigest == other.threadDigest else { return false }
+            if let lhsTitle = titleDigest, let rhsTitle = other.titleDigest, lhsTitle != rhsTitle {
+                return false
+            }
             switch (previousTurnDigest, other.previousTurnDigest) {
             case let (lhs?, rhs?):
                 return lhs == rhs
@@ -303,6 +307,24 @@ public enum CloudPausePolicy {
                 return false
             }
         }
+
+        /// Looser identity check used ONLY by background read-ahead prefetch
+        /// deduplication so alternating captures that include or omit the
+        /// previous turn do not cancel and restart an in-flight prefetch.
+        /// Never used to serve a cached hit or join an in-flight turn; serving
+        /// always requires strict `matches(_:)`.
+        public func isSameThreadForPrefetch(_ other: EmptyCursorThreadSignature) -> Bool {
+            guard threadDigest == other.threadDigest else { return false }
+            if let lhsTitle = titleDigest, let rhsTitle = other.titleDigest, lhsTitle != rhsTitle {
+                return false
+            }
+            switch (previousTurnDigest, other.previousTurnDigest) {
+            case let (lhs?, rhs?):
+                return lhs == rhs
+            case (nil, _), (_, nil):
+                return true
+            }
+        }
     }
 
     /// Lowercased letters and digits separated by single spaces, so OCR
@@ -310,6 +332,22 @@ public enum CloudPausePolicy {
     static func normalizedSignatureText(_ text: String) -> String {
         text.lowercased()
             .split { !$0.isLetter && !$0.isNumber }
+            .joined(separator: " ")
+    }
+
+    /// Window-title normalization for `titleDigest`. Strips parenthesized or
+    /// bracketed unread badge counts (such as `"(3)"` or `"[12]"`) and drops
+    /// standalone number-only tokens so unread badge clearing does not cause a
+    /// miss while distinct channel or thread names remain distinct.
+    static func normalizedTitleText(_ text: String) -> String {
+        let withoutBadges = text.replacingOccurrences(
+            of: #"\(\s*\d+\+?\s*\)|\[\s*\d+\+?\s*\]"#,
+            with: " ",
+            options: .regularExpression
+        )
+        return withoutBadges.lowercased()
+            .split { !$0.isLetter && !$0.isNumber }
+            .filter { !$0.allSatisfy(\.isNumber) }
             .joined(separator: " ")
     }
 
@@ -366,7 +404,7 @@ public enum CloudPausePolicy {
                 normalizedPrevious,
             ])
         }()
-        let normalizedTitle = normalizedSignatureText(scene.windowTitle ?? "")
+        let normalizedTitle = normalizedTitleText(scene.windowTitle ?? "")
         let titleDigest = normalizedTitle.isEmpty
             ? nil
             : sha256Hex(fields: ["title-v2", normalizedApp, normalizedTitle])
