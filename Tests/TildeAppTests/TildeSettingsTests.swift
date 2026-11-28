@@ -115,7 +115,11 @@ struct TildeSettingsTests {
         app.removePersistentDomain(forName: appName)
         let settings = TildeSettings(keyboard: keyboard, app: app)
 
-        #expect(CloudPauseBackendChoice.allCases == [.antigravityHydrogen, .antigravityNeon, .codexSol])
+        #expect(CloudPauseBackendChoice.allCases == [
+            .antigravityHydrogen, .antigravityNeon, .antigravityFlash, .antigravitySonnet, .codexSol,
+        ])
+        #expect(CloudPauseBackendChoice(rawValue: "antigravity-flash") == .antigravityFlash)
+        #expect(CloudPauseBackendChoice(rawValue: "antigravity-sonnet") == .antigravitySonnet)
         #expect(settings.cloudPauseBackend == .antigravityHydrogen)
         #expect(app.object(forKey: "CloudPauseBackend") == nil)
         #expect(!settings.cloudPauseThinkerEnabled)
@@ -137,6 +141,8 @@ struct TildeSettingsTests {
         #expect(CloudPauseBackendChoice.antigravityHydrogen.displayName == "Gemini 4 Hydrogen (Google · Fast)")
         #expect(!CloudPauseBackendChoice.antigravityHydrogen.displayName.contains("~1.1s"))
         #expect(CloudPauseBackendChoice.codexSol.displayName == "GPT-6.2 Sol (OpenAI Codex)")
+        #expect(CloudPauseBackendChoice.antigravityFlash.displayName == "Gemini 3.8 Flash (Google · Quick)")
+        #expect(CloudPauseBackendChoice.antigravitySonnet.displayName == "Claude Sonnet 5.5 (via Antigravity · Fastest)")
     }
 
     @Test("Incremental OCR's toggle lands in the keyboard domain, off by default, explicitly settable either way")

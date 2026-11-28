@@ -4,6 +4,12 @@ import Foundation
 enum CloudPauseBackendChoice: String, CaseIterable, Identifiable, Sendable {
     case antigravityHydrogen = "antigravity-hydrogen"
     case antigravityNeon = "antigravity-neon"
+    /// Gemini 3.8 Flash through the same isolated Antigravity ACP client.
+    case antigravityFlash = "antigravity-flash"
+    /// Claude Sonnet 5.5 through the same isolated Antigravity ACP client
+    /// (measured 2026-11-27: ~0.7 s first word, ~1.6 s full reply on a
+    /// synthetic empty-cursor prompt vs ~2.9 s / ~3.2 s for Hydrogen).
+    case antigravitySonnet = "antigravity-sonnet"
     case codexSol = "codex-sol"
 
     var id: String { rawValue }
@@ -11,6 +17,8 @@ enum CloudPauseBackendChoice: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .antigravityHydrogen: "Gemini 4 Hydrogen (Google · Fast)"
         case .antigravityNeon: "Gemini 4 Neon (Google · Writer)"
+        case .antigravityFlash: "Gemini 3.8 Flash (Google · Quick)"
+        case .antigravitySonnet: "Claude Sonnet 5.5 (via Antigravity · Fastest)"
         case .codexSol: "GPT-6.2 Sol (OpenAI Codex)"
         }
     }

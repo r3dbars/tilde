@@ -40,6 +40,8 @@ import TildeCore
 actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
     static let defaultModel = "gemini-4-neon"
     static let hydrogenModel = "gemini-4-hydrogen"
+    static let flashModel = "gemini-3.8-flash"
+    static let sonnetModel = "claude-sonnet-5-5"
     static let defaultMode = "default"
     static let defaultThoughtLevel = "low"
     static let defaultTimeoutNanoseconds: UInt64 = 6_000_000_000

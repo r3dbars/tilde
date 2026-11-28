@@ -28,7 +28,8 @@ safer, or simpler.
   (`CloudPauseThinkerEnabled == true`), only these three locally scrubbed
   context sources may be sent through the user's selected local authenticated
   CLI subscription (`antigravity`/`agy acp` for Google Gemini 4 Hydrogen
-  [default] or Gemini 4 Neon, or `codex app-server` for OpenAI GPT-6.2 Sol) on
+  [default], Gemini 4 Neon, Gemini 3.8 Flash, or Claude Sonnet 5.5, or
+  `codex app-server` for OpenAI GPT-6.2 Sol) on
   empty-cursor / 500ms-pause fallbacks (with owner-approved 250ms speculative
   pause prefetch behind a strict 500ms pause/reveal gate, and
   empty-cursor read-ahead prefetch in the background when Screen Memory is ON

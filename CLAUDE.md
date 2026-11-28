@@ -11,7 +11,8 @@ cloud subprocesses and zero user-derived network egress while OFF (matching the
 Screen Memory covenant and loopback-only release egress proof). When explicitly
 enabled by the user, only three locally scrubbed context sources may be sent
 through the user's selected local authenticated CLI subscription
-(`antigravity`/`agy acp` for Google Gemini 4 Hydrogen [default] / Neon, or
+(`antigravity`/`agy acp` for Google Gemini 4 Hydrogen [default] / Neon /
+Gemini 3.8 Flash / Claude Sonnet 5.5, or
 `codex app-server` for OpenAI GPT-6.2 Sol) on empty-cursor / 500ms-pause
 fallbacks (with owner-approved 250ms speculative pause prefetch behind a strict
 500ms pause/reveal gate, and empty-cursor read-ahead prefetch when Screen

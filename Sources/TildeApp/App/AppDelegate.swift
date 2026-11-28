@@ -217,6 +217,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 modelId: AntigravityCloudPauseClient.hydrogenModel,
                 isEnabledProvider: clientEnabled
             )
+        case .antigravityFlash:
+            return AntigravityCloudPauseClient(
+                modelId: AntigravityCloudPauseClient.flashModel,
+                isEnabledProvider: clientEnabled
+            )
+        case .antigravitySonnet:
+            return AntigravityCloudPauseClient(
+                modelId: AntigravityCloudPauseClient.sonnetModel,
+                isEnabledProvider: clientEnabled
+            )
         case .codexSol:
             return CodexCloudPauseClient(
                 isEnabledProvider: clientEnabled

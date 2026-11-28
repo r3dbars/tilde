@@ -1024,6 +1024,7 @@ struct HybridCloudPauseIntegrationTests {
                 switch choice {
                 case .antigravityNeon: neonClient
                 case .antigravityHydrogen: hydrogenClient
+                case .antigravityFlash, .antigravitySonnet: hydrogenClient
                 case .codexSol: codexClient
                 }
             }
