@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import TildeCore
 
@@ -102,7 +103,8 @@ struct InlineSuggestionStateTests {
     @Test("Replacement and dismissal clear every older suggestion")
     func replacementAndDismissalClearState() {
         let first = ticket(request: 1)
-        let second = ticket(request: 2)
+        // A request for a different field state replaces the visible ghost.
+        let second = ticket(context: "hello ", location: 6, request: 2)
         var state = InlineSuggestionState()
         _ = state.reduce(.awaitSuggestion(first))
         _ = state.reduce(.present(" first", first))
@@ -116,7 +118,7 @@ struct InlineSuggestionStateTests {
         #expect(!state.isVisible)
     }
 
-    @Test("Matching type-through hides, inserts, and re-marks without scheduling")
+    @Test("Matching type-through inserts and re-marks in one step without scheduling")
     func matchingTypeThroughConsumesOneGrapheme() {
         let current = ticket(context: "caf", location: 3)
         let advanced = current.advancing(with: "é", boundedContext: "caf", utf16Limit: 3_000)
@@ -125,7 +127,7 @@ struct InlineSuggestionStateTests {
         _ = state.reduce(.present("é noir", current))
 
         #expect(state.reduce(.type("é", current: current, advanced: advanced)) == [
-            .hide, .insert("é"), .show(" noir"),
+            .typeThrough("é", remainder: " noir"),
         ])
         #expect(state.visibleTicket == advanced)
         #expect(state.pendingTicket == nil)
@@ -140,7 +142,7 @@ struct InlineSuggestionStateTests {
 
         let afterE = original.advancing(with: "e", boundedContext: "h", utf16Limit: 3_000)
         #expect(state.reduce(.type("e", current: original, advanced: afterE)) == [
-            .hide, .insert("e"), .show("llo"),
+            .typeThrough("e", remainder: "llo"),
         ])
 
         // Scheduling revisions may advance while the visible request remains 7.
@@ -154,7 +156,7 @@ struct InlineSuggestionStateTests {
             utf16Limit: 3_000
         )
         #expect(state.reduce(.type("l", current: matchedAfterE, advanced: afterL)) == [
-            .hide, .insert("l"), .show("lo"),
+            .typeThrough("l", remainder: "lo"),
         ])
 
         let liveAfterL = ticket(context: "hel", location: 3, request: 100)
@@ -185,23 +187,28 @@ struct InlineSuggestionStateTests {
         ])
     }
 
-    @Test("Bounded context rollover keeps type-through valid for Tab")
+    @Test("Bounded context rollover uses the live quantized window and keeps type-through valid for Tab")
     func boundedContextRollover() {
         let context = String(repeating: "a", count: 3_000)
         let current = ticket(context: context, location: 3_000, request: 7)
-        let rolledContext = String((context + "b").suffix(3_000))
+        // The live read past the limit starts on a 250-unit quantum, exactly
+        // as `contextBeforeCaret` reads it, not one character later.
+        let start = RawContinuationPrompt.stableWindowStart(end: 3_001, limit: 3_000)
+        #expect(start == 250)
+        let rolledContext = String((context + "b").dropFirst(start))
         let advanced = current.advancing(
             with: "b",
             boundedContext: context,
             utf16Limit: 3_000
         )
         let live = ticket(context: rolledContext, location: 3_001, request: 99)
+        #expect(advanced.matchesFieldState(of: live))
         var state = InlineSuggestionState()
         _ = state.reduce(.awaitSuggestion(current))
         _ = state.reduce(.present("bc", current))
 
         #expect(state.reduce(.type("b", current: current, advanced: advanced)) == [
-            .hide, .insert("b"), .show("c"),
+            .typeThrough("b", remainder: "c"),
         ])
         let matchedForTab = state.visibleTicket.flatMap {
             $0.matchesFieldState(of: live) ? $0 : nil
@@ -213,7 +220,7 @@ struct InlineSuggestionStateTests {
         )) == [.hide, .insert("c "), .accepted])
     }
 
-    @Test("Non-BMP fallback shares the ticket's UTF-16 context window")
+    @Test("Non-BMP fallback shares the ticket's quantized UTF-16 context window")
     func nonBMPFallbackRollover() {
         var fallback = InlineSuggestionTicket.boundedContext(
             String(repeating: "😀", count: 1_500),
@@ -225,14 +232,21 @@ struct InlineSuggestionStateTests {
             boundedContext: fallback,
             utf16Limit: 3_000
         )
-        fallback = InlineSuggestionTicket.boundedContext(fallback + "b", utf16Limit: 3_000)
+        // The keyboard's typed fallback advances with the same helper.
+        fallback = InlineSuggestionTicket.advancedContext(
+            fallback,
+            appending: "b",
+            selectionLocation: 3_000,
+            utf16Limit: 3_000
+        )
+        #expect((fallback as NSString).length == 2_751)
         let live = ticket(context: fallback, location: 3_001, request: 101)
         var state = InlineSuggestionState()
         _ = state.reduce(.awaitSuggestion(current))
         _ = state.reduce(.present("bc", current))
 
         #expect(state.reduce(.type("b", current: current, advanced: advanced)) == [
-            .hide, .insert("b"), .show("c"),
+            .typeThrough("b", remainder: "c"),
         ])
         let matchedForTab = state.visibleTicket.flatMap {
             $0.matchesFieldState(of: live) ? $0 : nil
@@ -361,7 +375,7 @@ struct InlineSuggestionStateTests {
         // A matching keystroke consumes a character without re-recording shown.
         let advanced = current.advancing(with: " ", boundedContext: "hello", utf16Limit: 3_000)
         #expect(state.reduce(.type(" ", current: current, advanced: advanced)) == [
-            .hide, .insert(" "), .show("world and beyond"),
+            .typeThrough(" ", remainder: "world and beyond"),
         ])
 
         // The first Tab-walk accept of this presentation is recorded once...
@@ -418,7 +432,7 @@ struct InlineSuggestionStateTests {
             "a",
             current: afterAccept,
             advanced: afterTyping
-        )) == [.hide, .insert("a"), .show("gain")])
+        )) == [.typeThrough("a", remainder: "gain")])
     }
 
     @Test("A stale callback cannot dismiss a newer request")
@@ -433,6 +447,196 @@ struct InlineSuggestionStateTests {
         #expect(state.reduce(.dismissTicket(old)).isEmpty)
         #expect(state.pendingTicket == newer)
         #expect(!state.isVisible)
+    }
+
+    @Test("Quantized advancing matches the live window across a 250 boundary past 3,000 UTF-16")
+    func quantizedAdvancingCrossesQuantumBoundary() {
+        let limit = 3_000
+        // A field of 3,249 characters reads a window starting at 250; the
+        // next key moves the caret to 3,250, still in the same quantum, and
+        // the one after to 3,251, which moves the start to 500.
+        let field = String(repeating: "x", count: 3_249)
+        func liveWindow(_ text: String) -> String {
+            let end = (text as NSString).length
+            let start = RawContinuationPrompt.stableWindowStart(end: end, limit: limit)
+            return (text as NSString).substring(from: start)
+        }
+        var text = field
+        var current = ticket(context: liveWindow(text), location: 3_249, request: 3)
+        var context = liveWindow(text)
+        for key in ["y", "z", "w"] {
+            let advanced = current.advancing(with: key, boundedContext: context, utf16Limit: limit)
+            text += key
+            let live = ticket(context: liveWindow(text), location: (text as NSString).length, request: 9)
+            #expect(advanced.matchesFieldState(of: live))
+            context = liveWindow(text)
+            current = advanced
+        }
+        #expect(RawContinuationPrompt.stableWindowStart(end: 3_252, limit: limit) == 500)
+        // The old plain-suffix window would have drifted from the live read.
+        let plain = InlineSuggestionTicket.boundedContext(field + "yz", utf16Limit: limit)
+        #expect(plain != liveWindow(field + "yz"))
+    }
+
+    @Test("Type-through is case-insensitive for letters and folds curly quotes")
+    func tolerantTypeThrough() {
+        #expect(TypeThroughMatch.matches(typed: "T", ghost: "t"))
+        #expect(TypeThroughMatch.matches(typed: "t", ghost: "T"))
+        #expect(TypeThroughMatch.matches(typed: "'", ghost: "\u{2019}"))
+        #expect(TypeThroughMatch.matches(typed: "'", ghost: "\u{2018}"))
+        #expect(TypeThroughMatch.matches(typed: "\"", ghost: "\u{201C}"))
+        #expect(TypeThroughMatch.matches(typed: "\"", ghost: "\u{201D}"))
+        #expect(!TypeThroughMatch.matches(typed: "'", ghost: "\u{201D}"))
+        #expect(!TypeThroughMatch.matches(typed: "a", ghost: "b"))
+        #expect(!TypeThroughMatch.matches(typed: ",", ghost: "."))
+
+        let current = ticket(context: "I ", location: 2, request: 4)
+        var state = InlineSuggestionState()
+        _ = state.reduce(.awaitSuggestion(current))
+        _ = state.reduce(.present("don\u{2019}t know", current))
+        var live = current
+        var context = "I "
+        for key in ["D", "o", "n", "'"] {
+            let advanced = live.advancing(with: key, boundedContext: context, utf16Limit: 3_000)
+            let effects = state.reduce(.type(key, current: live, advanced: advanced))
+            // The writer's own character is inserted; the ghost keeps the rest.
+            guard case let .typeThrough(inserted, _)? = effects.first else {
+                Issue.record("expected a type-through for \(key)")
+                return
+            }
+            #expect(inserted == key)
+            live = advanced
+            context += key
+        }
+        #expect(state.visibleText == "t know")
+        #expect(state.visibleTicket == live)
+    }
+
+    @Test("A typed-through ghost grows only from a rebased frame that extends its remainder")
+    func rebasedGrowOnlyUpdateAfterTypeThrough() {
+        let original = ticket(context: "see ", location: 4, request: 5)
+        var state = InlineSuggestionState()
+        _ = state.reduce(.awaitSuggestion(original))
+        _ = state.reduce(.present("you", original))
+        let afterY = original.advancing(with: "Y", boundedContext: "see ", utf16Limit: 3_000)
+        #expect(state.reduce(.type("Y", current: original, advanced: afterY)) == [
+            .typeThrough("Y", remainder: "ou"),
+        ])
+
+        // The stream's later frame still starts with what was typed
+        // (tolerantly), so its tail grows the visible remainder.
+        let rebased = TypeThroughMatch.rebasedFrame("you soon", consumed: "Y", visibleRemainder: state.visibleText)
+        #expect(rebased == "ou soon")
+        #expect(state.reduce(.update(rebased ?? "", afterY)) == [.show("ou soon")])
+        #expect(state.visibleTicket == afterY)
+
+        // Shorter, repeated, and diverging frames never touch the ghost.
+        #expect(TypeThroughMatch.rebasedFrame("you", consumed: "Y", visibleRemainder: "ou soon") == nil)
+        #expect(TypeThroughMatch.rebasedFrame("you soon", consumed: "Y", visibleRemainder: "ou soon") == nil)
+        #expect(TypeThroughMatch.rebasedFrame("yes indeed", consumed: "Y", visibleRemainder: "ou soon") == nil)
+        #expect(TypeThroughMatch.rebasedFrame("we will", consumed: "Y", visibleRemainder: "ou soon") == nil)
+        #expect(state.reduce(.update("ou", afterY)).isEmpty)
+        #expect(state.reduce(.update("ow then", afterY)).isEmpty)
+        #expect(state.visibleText == "ou soon")
+    }
+
+    @Test("A pending result may only grow a matching visible ghost; shorter, empty, and diverging results are dropped")
+    func pendingResultIsGrowOnlyWhileMatchingGhostVisible() {
+        let first = ticket(request: 1)
+        let second = ticket(request: 2) // same field state, newer request
+        var state = InlineSuggestionState()
+        _ = state.reduce(.awaitSuggestion(first))
+        _ = state.reduce(.present(" world", first))
+
+        // `.awaitSuggestion` keeps a ghost that still matches the field.
+        #expect(state.reduce(.awaitSuggestion(second)).isEmpty)
+        #expect(state.isVisible)
+        #expect(state.visibleText == " world")
+        #expect(state.visibleTicket == first)
+        #expect(state.pendingTicket == second)
+
+        #expect(state.reduce(.update("", second)).isEmpty)
+        #expect(state.reduce(.update(" wor", second)).isEmpty)
+        #expect(state.reduce(.update(" world", second)).isEmpty)
+        #expect(state.reduce(.update(" there", second)).isEmpty)
+        #expect(state.reduce(.present(" there it is", second)).isEmpty)
+        #expect(state.visibleText == " world")
+        #expect(state.pendingTicket == second)
+
+        // A longer result that starts with the visible text replaces it
+        // without a second impression.
+        #expect(state.reduce(.update(" world again", second)) == [.show(" world again")])
+        #expect(state.visibleTicket == second)
+        #expect(state.pendingTicket == nil)
+    }
+
+    @Test("Exhausting a ghost by typing asks for the next words")
+    func exhaustionSchedules() {
+        let current = ticket(context: "hel", location: 3, request: 2)
+        var state = InlineSuggestionState()
+        _ = state.reduce(.awaitSuggestion(current))
+        _ = state.reduce(.present("lo", current))
+        let afterL = current.advancing(with: "l", boundedContext: "hel", utf16Limit: 3_000)
+        #expect(state.reduce(.type("l", current: current, advanced: afterL)) == [
+            .typeThrough("l", remainder: "o"),
+        ])
+        let afterO = afterL.advancing(with: "o", boundedContext: "hell", utf16Limit: 3_000)
+        #expect(state.reduce(.type("o", current: afterL, advanced: afterO)) == [
+            .typeThrough("o", remainder: ""), .schedule(afterTyping: "o"),
+        ])
+        #expect(!state.isVisible)
+    }
+
+    @Test("Type-through settle verdict: settled, still settling, drifted")
+    func typeThroughSettleVerdict() {
+        let t0 = ticket(context: "hel", location: 3, request: 1)
+        let t1 = t0.advancing(with: "l", boundedContext: "hel", utf16Limit: 3_000)
+        let t2 = t1.advancing(with: "o", boundedContext: "hell", utf16Limit: 3_000)
+        // Live reads carry the current schedule revision; only field state counts.
+        let liveT2 = ticket(context: "hello", location: 5, request: 40)
+        let liveT0 = ticket(context: "hel", location: 3, request: 40)
+        let autocorrected = ticket(context: "hellp", location: 5, request: 40)
+
+        #expect(TypeThroughFieldChain.settleVerdict(live: liveT2, expected: t2, earlierExpected: [t0, t1]) == .settled)
+        #expect(TypeThroughFieldChain.settleVerdict(live: liveT0, expected: t2, earlierExpected: [t0, t1]) == .stillSettling)
+        #expect(TypeThroughFieldChain.settleVerdict(live: autocorrected, expected: t2, earlierExpected: [t0, t1]) == .drifted)
+        #expect(TypeThroughFieldChain.settleVerdict(live: liveT0, expected: t2, earlierExpected: []) == .drifted)
+
+        var chain = TypeThroughFieldChain()
+        chain.reset(.init(ticket: t0, context: "hel"))
+        chain.append(.init(ticket: t1, context: "hell"))
+        chain.append(.init(ticket: t2, context: "hello"))
+        // A host still showing "hel" keeps the ghost and advances from the
+        // stored expected context, not the stale live one.
+        let settling = chain.resolve(live: liveT0, liveContext: "hel", visible: t2)
+        #expect(settling.verdict == .stillSettling)
+        #expect(settling.entry?.context == "hello")
+        #expect(chain.resolve(live: autocorrected, liveContext: "hellp", visible: t2).entry == nil)
+        #expect(chain.resolve(live: liveT2, liveContext: "hello", visible: t2).verdict == .settled)
+
+        // At most three expected states are kept.
+        let t3 = t2.advancing(with: " ", boundedContext: "hello", utf16Limit: 3_000)
+        chain.append(.init(ticket: t3, context: "hello "))
+        #expect(chain.entries.count == TypeThroughFieldChain.capacity)
+        #expect(chain.resolve(live: liveT0, liveContext: "hel", visible: t3).entry == nil)
+
+        // A chain that does not describe the visible ghost accepts only an
+        // exact live match.
+        #expect(chain.resolve(live: liveT0, liveContext: "hel", visible: t0).verdict == .settled)
+        #expect(chain.resolve(live: liveT2, liveContext: "hello", visible: t0).entry == nil)
+    }
+
+    @Test("Only a first-character mismatch counts as typed past")
+    func closeReasonsAreHonest() {
+        #expect(GhostCloseReason.afterTypedKey(fieldMatched: true, firstCharacterMatched: false) == .firstCharMismatch)
+        #expect(GhostCloseReason.afterTypedKey(fieldMatched: false, firstCharacterMatched: false) == .fieldDrift)
+        #expect(GhostCloseReason.afterTypedKey(fieldMatched: false, firstCharacterMatched: true) == .fieldDrift)
+        #expect(GhostCloseReason.afterTypedKey(fieldMatched: true, firstCharacterMatched: true) == .exhausted)
+        #expect(GhostCloseReason.allCases.filter(\.countsAsTypedPast) == [.firstCharMismatch])
+        #expect(Set(GhostCloseReason.allCases.map(\.rawValue)) == [
+            "first-char-mismatch", "field-drift", "exhausted", "delete", "nav-key", "click",
+            "commit-composition", "focus-lost", "replaced", "escape", "accepted",
+        ])
     }
 
     private func ticket(

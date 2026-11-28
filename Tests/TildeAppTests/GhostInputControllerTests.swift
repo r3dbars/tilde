@@ -916,6 +916,16 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     private(set) var selectedRangeCalls = 0
     private(set) var bundleIdentifierCalls = 0
     private(set) var attributedSubstringCalls = 0
+    /// Every `setMarkedText` string and `insertText` string, in order.
+    private(set) var setMarkedTextCalls: [String] = []
+    private(set) var insertTextCalls: [String] = []
+    /// Both kinds of call in one ordered log ("mark:…" / "insert:…").
+    private(set) var hostCalls: [String] = []
+    /// The marked text the host currently shows, if any.
+    private(set) var markedText = ""
+    /// A Chromium-style host applies `insertText` later; `settle()` applies it.
+    var appliesInsertsImmediately = true
+    private var pendingInserts: [String] = []
 
     init(bundleIdentifier: String, selection: NSRange, text: String? = nil) {
         self.clientBundleIdentifier = bundleIdentifier
@@ -940,17 +950,49 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
 
     func insertText(_ string: Any!, replacementRange: NSRange) {
         guard let inserted = (string as? String) ?? (string as? NSAttributedString)?.string else { return }
+        insertTextCalls.append(inserted)
+        hostCalls.append("insert:\(inserted)")
+        // `insertText` replaces any marked text.
+        markedText = ""
+        if appliesInsertsImmediately {
+            applyInsert(inserted)
+        } else {
+            pendingInserts.append(inserted)
+        }
+    }
+    private func applyInsert(_ inserted: String) {
         if let current = text {
             text = current + inserted
             selection = NSRange(location: (current + inserted).utf16.count, length: 0)
         }
     }
-    func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {}
+    func settle() {
+        let inserts = pendingInserts
+        pendingInserts = []
+        inserts.forEach(applyInsert)
+    }
+    /// The host finalizes its marked text into real text on its own, the way
+    /// a click outside the composition does in many editors.
+    func simulateHostUnmark() {
+        let committed = markedText
+        markedText = ""
+        applyInsert(committed)
+    }
+    func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
+        let marked = (string as? String) ?? (string as? NSAttributedString)?.string ?? ""
+        setMarkedTextCalls.append(marked)
+        hostCalls.append("mark:\(marked)")
+        markedText = marked
+    }
     func selectedRange() -> NSRange {
         selectedRangeCalls += 1
         return selection
     }
-    func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+    func markedRange() -> NSRange {
+        markedText.isEmpty
+            ? NSRange(location: NSNotFound, length: 0)
+            : NSRange(location: selection.location, length: markedText.utf16.count)
+    }
     func attributedSubstring(from range: NSRange) -> NSAttributedString! {
         attributedSubstringCalls += 1
         guard let text else { return nil }
@@ -979,6 +1021,349 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     func uniqueClientIdentifierString() -> String! { "fake-client" }
     func string(from range: NSRange, actualRange: NSRangePointer!) -> String! { "" }
     func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect { .zero }
+}
+
+/// Clicks never commit an unaccepted ghost, and type-through keeps a ghost
+/// sticky while the writer's letters follow it.
+@Suite("Ghost input controller clicks and type-through", .serialized)
+@MainActor
+struct GhostInputControllerClickAndTypeThroughTests {
+    private func withReplyLab(_ body: () throws -> Void) rethrows {
+        ServedConfiguration.adopt(
+            GhostBrainResponse.recorded.stamped(cloudPauseEnabled: true, replyLabEnabled: true)
+        )
+        defer {
+            ServedConfiguration.adopt(
+                GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: false)
+            )
+        }
+        try body()
+    }
+
+    private func key(_ characters: String, keyCode: UInt16) -> NSEvent? {
+        NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: characters,
+            charactersIgnoringModifiers: characters,
+            isARepeat: false,
+            keyCode: keyCode
+        )
+    }
+
+    private func mouseDown(_ type: NSEvent.EventType = .leftMouseDown) -> NSEvent? {
+        NSEvent.mouseEvent(
+            with: type,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )
+    }
+
+    private func presentCloudReply(
+        _ text: String,
+        controller: GhostInputController,
+        client: FakeIMKTextInputClient
+    ) -> String {
+        controller.presentGhostForTesting(text, client: client, source: .cloudPause)
+        let replyID = UUID().uuidString
+        let response = GhostBrainResponse.suggestion(text, register: .chat, source: .cloudPause)
+            .stamped(opportunityID: replyID, reason: .shown, generated: true)
+        controller.finalizeCloudReplyPresentation(
+            isVisible: true,
+            result: response,
+            expectedReplyID: replyID,
+            field: GhostInputController.FieldSnapshot(
+                selection: client.selection,
+                bundleIdentifier: client.clientBundleIdentifier
+            )
+        )
+        return replyID
+    }
+
+    @Test("The input method asks for key, modifier, and every mouse-down event")
+    func recognizedEventsIncludeMouseDowns() {
+        let mask = NSEvent.EventTypeMask(rawValue: UInt64(GhostInputController().recognizedEvents(nil)))
+        #expect(mask.contains(.keyDown))
+        #expect(mask.contains(.flagsChanged))
+        #expect(mask.contains(.leftMouseDown))
+        #expect(mask.contains(.rightMouseDown))
+        #expect(mask.contains(.otherMouseDown))
+        #expect(!mask.contains(.mouseMoved))
+    }
+
+    @Test("A click while a ghost is visible clears it without inserting, rejecting, or dropping a pending send")
+    func clickClearsVisibleGhost() {
+        withReplyLab {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            var closes: [GhostCloseReason] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+            controller.onGhostClosedForTesting = { closes.append($0) }
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 0, length: 0),
+                text: "Thanks for the update"
+            )
+            controller.noteCommitKeyForTesting(client, sends: true)
+            #expect(controller.hasPendingReplyLabSendForTesting)
+            let replyID = presentCloudReply(" talk soon", controller: controller, client: client)
+            #expect(controller.isGhostVisibleForTesting)
+            #expect(client.markedText == " talk soon")
+            let generation = controller.replyLabFieldGenerationForTesting
+
+            for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
+                let event = mouseDown(type)!
+                #expect(controller.handle(event, client: client) == false)
+            }
+
+            #expect(!controller.isGhostVisibleForTesting)
+            #expect(client.markedText.isEmpty)
+            #expect(client.setMarkedTextCalls.last == "")
+            #expect(client.insertTextCalls.isEmpty)
+            #expect(client.text == "Thanks for the update")
+            #expect(!events.contains { $0.kind == .dismissed || $0.kind == .typedPast })
+            #expect(controller.hasPendingReplyLabSendForTesting)
+            #expect(controller.activeCloudReplyIDForTesting == replyID)
+            #expect(controller.replyLabFieldGenerationForTesting == generation)
+            #expect(controller.refractoryRejectStreakForTesting == 0)
+            // Idempotent: the second and third mouse-downs found nothing to do.
+            #expect(closes == [.click])
+        }
+    }
+
+    @Test("The IMKit mouse-down callback clears the ghost and stops tracking")
+    func mouseDownCallbackClearsGhost() {
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.example.editor",
+            selection: NSRange(location: 0, length: 0),
+            text: "See you"
+        )
+        controller.presentGhostForTesting(" tomorrow", client: client)
+        var keepTracking = ObjCBool(true)
+        let handled = controller.mouseDown(
+            onCharacterIndex: 2,
+            coordinate: .zero,
+            withModifier: 0,
+            continueTracking: &keepTracking,
+            client: client
+        )
+        #expect(handled == false)
+        #expect(keepTracking.boolValue == false)
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(client.markedText.isEmpty)
+        #expect(client.insertTextCalls.isEmpty)
+    }
+
+    @Test("A click with no ghost touches nothing, and a buffered ghost is dropped")
+    func clickWithNothingVisible() throws {
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.example.editor",
+            selection: NSRange(location: 0, length: 0),
+            text: "Draft"
+        )
+        #expect(controller.handle(try #require(mouseDown()), client: client) == false)
+        #expect(client.setMarkedTextCalls.isEmpty)
+        #expect(client.insertTextCalls.isEmpty)
+
+        controller.bufferRevealForTesting(" notes", client: client)
+        #expect(controller.hasBufferedRevealForTesting)
+        #expect(controller.handle(try #require(mouseDown()), client: client) == false)
+        #expect(!controller.hasBufferedRevealForTesting)
+        #expect(client.setMarkedTextCalls.isEmpty)
+    }
+
+    @Test("Tab and backtick after a click-clear insert nothing")
+    func acceptKeysAfterClickInsertNothing() throws {
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.example.editor",
+            selection: NSRange(location: 0, length: 0),
+            text: "Let me "
+        )
+        controller.presentGhostForTesting("check", client: client)
+        _ = controller.handle(try #require(mouseDown()), client: client)
+        #expect(controller.handle(try #require(key("\t", keyCode: 48)), client: client) == false)
+        #expect(controller.handle(try #require(key("`", keyCode: 50)), client: client) == false)
+        #expect(client.insertTextCalls.isEmpty)
+        #expect(client.text == "Let me ")
+    }
+
+    @Test("Composition endings never insert the ghost, and a host that already committed it only clears state")
+    func commitCompositionNeverInserts() {
+        let controller = GhostInputController()
+        var closes: [GhostCloseReason] = []
+        controller.onGhostClosedForTesting = { closes.append($0) }
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.example.editor",
+            selection: NSRange(location: 0, length: 0),
+            text: "I think "
+        )
+        controller.presentGhostForTesting("so", client: client)
+        controller.commitComposition(client)
+        #expect(client.insertTextCalls.isEmpty)
+        #expect(client.markedText.isEmpty)
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(client.text == "I think ")
+
+        // The host finalized the marked text itself before Tilde heard about it.
+        controller.presentGhostForTesting("so", client: client)
+        client.simulateHostUnmark()
+        let markedCalls = client.setMarkedTextCalls.count
+        controller.commitComposition(client)
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(client.setMarkedTextCalls.count == markedCalls)
+        #expect(client.insertTextCalls.isEmpty)
+        #expect(closes == [.commitComposition, .commitComposition])
+
+        // Deactivation detects the same stale state.
+        controller.presentGhostForTesting(" again", client: client)
+        client.simulateHostUnmark()
+        controller.handleDeactivateServer(client: client)
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(client.insertTextCalls.isEmpty)
+        #expect(closes.last == .focusLost)
+    }
+
+    @Test("Typing through a native-host ghost inserts the writer's character and re-marks with no blank frame")
+    func nativeTypeThroughHasNoBlankFrame() throws {
+        let controller = GhostInputController()
+        var closes: [GhostCloseReason] = []
+        controller.onGhostClosedForTesting = { closes.append($0) }
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.example.editor",
+            selection: NSRange(location: 0, length: 0),
+            text: "I "
+        )
+        controller.presentGhostForTesting("don\u{2019}t", client: client)
+        #expect(client.hostCalls == ["mark:don\u{2019}t"])
+        for (character, code) in [("D", UInt16(2)), ("o", 31), ("n", 45), ("'", 39)] {
+            #expect(controller.handle(try #require(key(character, keyCode: code)), client: client))
+        }
+        #expect(client.hostCalls == [
+            "mark:don\u{2019}t",
+            "insert:D", "mark:on\u{2019}t",
+            "insert:o", "mark:n\u{2019}t",
+            "insert:n", "mark:\u{2019}t",
+            "insert:'", "mark:t",
+        ])
+        #expect(controller.visibleGhostTextForTesting == "t")
+        #expect(client.text == "I Don'")
+
+        // Typing the last character exhausts it: no typed-past, no refractory.
+        #expect(controller.handle(try #require(key("t", keyCode: 17)), client: client))
+        #expect(client.hostCalls.last == "insert:t")
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(closes == [.exhausted])
+        #expect(controller.refractoryRejectStreakForTesting == 0)
+    }
+
+    @Test("A host still applying earlier inserts keeps the ghost instead of reading as a mismatch")
+    func laggingHostStillSettles() throws {
+        let controller = GhostInputController()
+        var closes: [GhostCloseReason] = []
+        controller.onGhostClosedForTesting = { closes.append($0) }
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.example.editor",
+            selection: NSRange(location: 0, length: 0),
+            text: "he"
+        )
+        controller.presentGhostForTesting("llo there", client: client)
+        client.appliesInsertsImmediately = false
+        #expect(controller.handle(try #require(key("l", keyCode: 37)), client: client))
+        // The field still reads "he": the host has not applied the first key.
+        #expect(controller.handle(try #require(key("l", keyCode: 37)), client: client))
+        #expect(controller.isGhostVisibleForTesting)
+        #expect(controller.visibleGhostTextForTesting == "o there")
+        client.settle()
+        #expect(client.text == "hell")
+        #expect(controller.handle(try #require(key("o", keyCode: 31)), client: client))
+        #expect(controller.visibleGhostTextForTesting == " there")
+        #expect(closes.isEmpty)
+    }
+
+    @Test("A field drift hides the ghost without typed-past or refractory; a real mismatch reports both")
+    func fieldDriftIsNotTypedPast() {
+        withReplyLab {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            var closes: [GhostCloseReason] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+            controller.onGhostClosedForTesting = { closes.append($0) }
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 0, length: 0),
+                text: "Sounds "
+            )
+            _ = presentCloudReply("good to me", controller: controller, client: client)
+            // The host rewrote the field (autocorrect) under the ghost.
+            client.setText("Sound ")
+            #expect(controller.handle(key("g", keyCode: 5)!, client: client))
+            #expect(!controller.isGhostVisibleForTesting)
+            #expect(closes == [.fieldDrift])
+            #expect(!events.contains { $0.kind == .typedPast })
+            #expect(controller.refractoryRejectStreakForTesting == 0)
+
+            client.setText("Sounds ")
+            _ = presentCloudReply("good to me", controller: controller, client: client)
+            #expect(controller.handle(key("f", keyCode: 3)!, client: client))
+            #expect(closes == [.fieldDrift, .firstCharMismatch])
+            #expect(events.contains { $0.kind == .typedPast })
+            #expect(controller.refractoryRejectStreakForTesting == 1)
+        }
+    }
+
+    @Test("A buffered ghost the key agrees with is promoted, not discarded")
+    func bufferedRevealIsPromoted() throws {
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.example.editor",
+            selection: NSRange(location: 0, length: 0),
+            text: "Let me "
+        )
+        controller.bufferRevealForTesting("check that", client: client)
+        #expect(controller.handle(try #require(key("c", keyCode: 8)), client: client))
+        #expect(controller.isGhostVisibleForTesting)
+        #expect(controller.visibleGhostTextForTesting == "heck that")
+        #expect(!controller.hasBufferedRevealForTesting)
+        #expect(client.hostCalls == ["insert:c", "mark:heck that"])
+    }
+
+    @Test("Chromium hosts get a click monitor only while a ghost is visible")
+    func chromiumClickMonitorIsScoped() {
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.google.Chrome",
+            selection: NSRange(location: 0, length: 0),
+            text: "Meeting at "
+        )
+        #expect(!controller.hasClickMonitorForTesting)
+        controller.presentGhostForTesting("noon", client: client)
+        #expect(controller.hasClickMonitorForTesting)
+        controller.handleMouseDown(client: client)
+        #expect(!controller.hasClickMonitorForTesting)
+        controller.presentGhostForTesting("noon", client: client)
+        #expect(controller.hasClickMonitorForTesting)
+        controller.handleDeactivateServer(client: client)
+        #expect(!controller.hasClickMonitorForTesting)
+        // Calm hosts keep the hide-first type-through sequence.
+        controller.presentGhostForTesting("noon", client: client)
+        _ = controller.handle(key("n", keyCode: 45), client: client)
+        #expect(Array(client.hostCalls.suffix(3)) == ["mark:", "insert:n", "mark:oon"])
+        controller.commitComposition(client)
+        #expect(!controller.hasClickMonitorForTesting)
+    }
 }
 
 /// Where a request may start, and what the flight recorder files it under.

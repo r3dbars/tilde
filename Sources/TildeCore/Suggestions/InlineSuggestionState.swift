@@ -35,6 +35,26 @@ public struct InlineSuggestionTicket: Equatable, Sendable {
         return utf16Text.substring(from: max(0, utf16Text.length - max(0, utf16Limit)))
     }
 
+    /// The bounded context after `text` is inserted at a caret whose window
+    /// was `boundedContext`. When the caret is known (`selectionLocation >=
+    /// 0`) this mirrors `RawContinuationPrompt.stableWindowStart`, the same
+    /// quantized window `contextBeforeCaret` reads from the host, so a long
+    /// field crossing a quantum boundary still matches the live read.
+    public static func advancedContext(
+        _ boundedContext: String,
+        appending text: String,
+        selectionLocation: Int,
+        utf16Limit: Int
+    ) -> String {
+        SpeculativeChainKey.projectedContext(
+            beforeAccept: boundedContext,
+            accepted: text,
+            remainder: "",
+            utf16Limit: utf16Limit,
+            selectionLocation: selectionLocation
+        )
+    }
+
     public func advancing(
         with text: String,
         boundedContext: String,
@@ -42,8 +62,10 @@ public struct InlineSuggestionTicket: Equatable, Sendable {
     ) -> Self {
         let utf16Count = text.utf16.count
         let nextLocation = selectionLocation < 0 ? selectionLocation : selectionLocation + utf16Count
-        let nextContext = Self.boundedContext(
-            boundedContext + text,
+        let nextContext = Self.advancedContext(
+            boundedContext,
+            appending: text,
+            selectionLocation: selectionLocation,
             utf16Limit: utf16Limit
         )
         return Self(
@@ -94,6 +116,11 @@ public struct InlineSuggestionState: Equatable, Sendable {
         case hide
         case insert(String)
         case show(String)
+        /// A matching keystroke: insert the writer's own character, then
+        /// re-mark `remainder` (nothing when it is empty) in place. Unlike a
+        /// `.hide` + `.insert` + `.show` round trip, the host may do this
+        /// without painting a blank frame and the ghost keeps its style.
+        case typeThrough(String, remainder: String)
         case schedule(afterTyping: String)
         /// A fresh presentation became visible: either nothing was visible
         /// before, or a different suggestion was replaced. The re-show of a
@@ -120,6 +147,13 @@ public struct InlineSuggestionState: Equatable, Sendable {
     public mutating func reduce(_ event: Event) -> [Effect] {
         switch event {
         case let .awaitSuggestion(ticket):
+            // A ghost that still matches the live field stays on screen: a
+            // newer request may only grow it (see `presentPending`), never
+            // blank it while the writer is reading or typing through it.
+            if isVisible, let visibleTicket, visibleTicket.matchesFieldState(of: ticket) {
+                pendingTicket = ticket
+                return []
+            }
             let effects: [Effect] = isVisible ? [.hide] : []
             visibleText = ""
             visibleTicket = nil
@@ -128,20 +162,12 @@ public struct InlineSuggestionState: Equatable, Sendable {
 
         case let .present(text, ticket):
             guard !text.isEmpty, pendingTicket == ticket else { return [] }
-            pendingTicket = nil
-            visibleText = text
-            visibleTicket = ticket
-            presentationAccepted = false
-            return [.shown, .show(text)]
+            return presentPending(text, ticket: ticket)
 
         case let .update(text, ticket):
             guard !text.isEmpty else { return [] }
             if pendingTicket == ticket {
-                pendingTicket = nil
-                visibleText = text
-                visibleTicket = ticket
-                presentationAccepted = false
-                return [.shown, .show(text)]
+                return presentPending(text, ticket: ticket)
             }
             guard visibleTicket == ticket else { return [] }
             // A stream may only grow the already-visible prefix. Rewrites,
@@ -159,7 +185,7 @@ public struct InlineSuggestionState: Equatable, Sendable {
                 visibleTicket == current,
                 let advanced,
                 let first = visibleText.first,
-                String(first) == grapheme
+                TypeThroughMatch.matches(typed: grapheme, ghost: first)
             else {
                 let effects: [Effect] = isVisible
                     ? [.hide, .insert(grapheme), .schedule(afterTyping: grapheme)]
@@ -169,12 +195,16 @@ public struct InlineSuggestionState: Equatable, Sendable {
                 return effects
             }
 
+            // The writer's own character is inserted (case and quote style
+            // included); the rest of the ghost stays as predicted.
             let remainder = String(visibleText.dropFirst())
             visibleText = remainder
             visibleTicket = remainder.isEmpty ? nil : advanced
+            // An exhausted ghost asks for the next words, exactly as a key
+            // that diverged would.
             return remainder.isEmpty
-                ? [.hide, .insert(grapheme)]
-                : [.hide, .insert(grapheme), .show(remainder)]
+                ? [.typeThrough(grapheme, remainder: ""), .schedule(afterTyping: grapheme)]
+                : [.typeThrough(grapheme, remainder: remainder)]
 
         case let .acceptNextWord(current, boundedContext, utf16Limit):
             pendingTicket = nil
@@ -240,6 +270,27 @@ public struct InlineSuggestionState: Equatable, Sendable {
             visibleTicket = nil
             return effects
         }
+    }
+
+    /// A result for the pending request. With nothing visible it is a fresh
+    /// presentation. While a ghost that matches the field is visible, the
+    /// result may only replace it by growing it: it must start with the
+    /// visible remainder and be longer. Empty, shorter, and diverging results
+    /// are dropped silently and the request stays pending, so a later, longer
+    /// frame of the same stream can still extend the ghost.
+    private mutating func presentPending(_ text: String, ticket: InlineSuggestionTicket) -> [Effect] {
+        if isVisible {
+            guard text.count > visibleText.count, text.hasPrefix(visibleText) else { return [] }
+            pendingTicket = nil
+            visibleText = text
+            visibleTicket = ticket
+            return [.show(text)]
+        }
+        pendingTicket = nil
+        visibleText = text
+        visibleTicket = ticket
+        presentationAccepted = false
+        return [.shown, .show(text)]
     }
 
     /// Includes whitespace before the first visible word. Acceptance moves the

@@ -291,7 +291,166 @@ final class GhostInputController: IMKInputController {
     private var screenMemoryTypingTask: Task<Void, Never>?
     private var calmRevealByBundle = [String: Bool]()
 
+    /// Ghost lifecycle outcomes: fixed reason tokens, durations, and counts
+    /// only, never typed or suggested text.
+    private static let lifecycleLogger = Logger(
+        subsystem: TildeProductProfile.current.inputMethodBundleIdentifier,
+        category: "ghost-lifecycle"
+    )
+    /// The field states the visible ghost's type-through chain expects, so a
+    /// host that is still applying the previous `insertText` is not mistaken
+    /// for a mismatch.
+    private var typeThroughChain = TypeThroughFieldChain()
+    /// The request the visible ghost came from and what the writer has typed
+    /// through since, so later frames of that same stream can still grow it.
+    private var visibleOrigin: (ticket: InlineSuggestionTicket, consumed: String)?
+    /// The schedule revision of the model request still streaming, if any.
+    private var inFlightModelRevision: Int?
+    /// The presentation now on screen, for the text-free `ghost-closed` line.
+    private var openGhostLog: (shownAtUptime: TimeInterval, typedThroughCharacters: Int, source: String)?
+    /// Why the next `apply` that removes the ghost removes it.
+    private var pendingCloseReason: GhostCloseReason?
+    /// Scoped global mouse-down monitor for Chromium/Electron hosts, which
+    /// may not route clicks through the input context. Installed only while
+    /// a ghost is visible.
+    private var clickMonitor: Any?
+    var onGhostClosedForTesting: ((GhostCloseReason) -> Void)?
+
+    deinit {
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+    }
+
+    private static let mouseDownTypes: Set<NSEvent.EventType> = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+
+    /// Mouse downs reach the input method before the host acts on them, so
+    /// an unaccepted ghost can be cleared before the host finalizes marked
+    /// text into real text.
+    override func recognizedEvents(_ sender: Any!) -> Int {
+        Self.recognizedEventMask
+    }
+
+    static var recognizedEventMask: Int {
+        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        return Int(truncatingIfNeeded: mask.rawValue)
+    }
+
+    override func mouseDown(
+        onCharacterIndex index: Int,
+        coordinate point: NSPoint,
+        withModifier flags: Int,
+        continueTracking keepTracking: UnsafeMutablePointer<ObjCBool>!,
+        client sender: Any!
+    ) -> Bool {
+        keepTracking?.pointee = false
+        handleMouseDown(client: (sender as? IMKTextInput) ?? self.client())
+        return false
+    }
+
+    /// A click moves the caret, so the ghost (and any reply about to appear)
+    /// no longer belongs where it was. Clearing is not a rejection: no
+    /// refractory, no Reply Lab `.dismissed`, and a pending Reply Lab send is
+    /// left alone. With nothing visible or buffered this does nothing, so a
+    /// focus click never cancels an empty-cursor prefetch. Idempotent.
+    func handleMouseDown(client: IMKTextInput?) {
+        guard state.isVisible || bufferedReveal != nil else { return }
+        if state.isVisible, let client, client.markedRange().location == NSNotFound {
+            Self.lifecycleLogger.notice("ghost-host-committed trigger=click")
+        }
+        if let client {
+            dismiss(client, reason: .click)
+        } else {
+            clearGhostWithoutHost(reason: .click)
+        }
+        bufferedReveal = nil
+        cancelCloudPauseWork(cancelInFlight: true)
+        GhostOutcomeLedger.closeOpenGhost()
+        breakHistorySegment()
+        resetFallback()
+        removeClickMonitor()
+    }
+
+    private func handleMonitoredMouseDown() {
+        guard let liveClient = client() else {
+            clearGhostWithoutHost(reason: .click)
+            removeClickMonitor()
+            return
+        }
+        handleMouseDown(client: liveClient)
+    }
+
+    /// Drops ghost state without touching the host: used when there is no
+    /// client to talk to, or when the host already finalized its marked text.
+    private func clearGhostWithoutHost(reason: GhostCloseReason) {
+        emptyCursorFocusUntouchedSince = nil
+        cancelPendingWork()
+        _ = state.reduce(.dismiss)
+        cachedGhostStyle = nil
+        typeThroughChain.reset()
+        visibleOrigin = nil
+        logGhostClosed(reason)
+        pendingCloseReason = nil
+        removeClickMonitor()
+    }
+
+    /// Composition ended by the host. If Tilde still believes a ghost is
+    /// visible but the host has no marked range, the host already finalized
+    /// it; say so (text-free) and clear without inserting anything.
+    private func endComposition(_ client: IMKTextInput?, reason: GhostCloseReason) {
+        guard let client else {
+            clearGhostWithoutHost(reason: reason)
+            return
+        }
+        if state.isVisible, client.markedRange().location == NSNotFound {
+            Self.lifecycleLogger.notice("ghost-host-committed trigger=\(reason.rawValue, privacy: .public)")
+            clearGhostWithoutHost(reason: reason)
+            return
+        }
+        dismiss(client, reason: reason)
+    }
+
+    private func syncClickMonitor(_ client: IMKTextInput) {
+        guard state.isVisible else {
+            removeClickMonitor()
+            return
+        }
+        guard clickMonitor == nil else { return }
+        let bundle = fallbackOwner?.bundle ?? lastObservedBundleIdentifier ?? client.bundleIdentifier() ?? ""
+        guard usesCalmReveal(for: bundle) else { return }
+        // Mouse global monitors need no Accessibility permission.
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMonitoredMouseDown()
+            }
+        }
+    }
+
+    private func removeClickMonitor() {
+        guard let clickMonitor else { return }
+        NSEvent.removeMonitor(clickMonitor)
+        self.clickMonitor = nil
+    }
+
+    private func logGhostClosed(_ reason: GhostCloseReason) {
+        guard let open = openGhostLog else { return }
+        openGhostLog = nil
+        let visibleMilliseconds = max(
+            0,
+            Int(((ProcessInfo.processInfo.systemUptime - open.shownAtUptime) * 1_000).rounded())
+        )
+        Self.lifecycleLogger.notice(
+            "ghost-closed reason=\(reason.rawValue, privacy: .public) visibleMilliseconds=\(visibleMilliseconds, privacy: .public) typedThroughCharacters=\(open.typedThroughCharacters, privacy: .public) source=\(open.source, privacy: .public)"
+        )
+        onGhostClosedForTesting?(reason)
+    }
+
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        if let event, Self.mouseDownTypes.contains(event.type) {
+            // The host still places the caret.
+            handleMouseDown(client: (sender as? IMKTextInput) ?? self.client())
+            return false
+        }
         guard let event, event.type == .keyDown, let client = sender as? IMKTextInput else {
             return false
         }
@@ -317,7 +476,7 @@ final class GhostInputController: IMKInputController {
             GhostOutcomeLedger.markPrivacyExcluded()
             Self.cadence.breakRun()
             breakHistorySegment()
-            dismiss(client)
+            dismiss(client, reason: .focusLost)
             resetFallback()
             return false
         }
@@ -362,7 +521,7 @@ final class GhostInputController: IMKInputController {
             || modifiers.contains(.option) {
             Self.cadence.breakRun()
             breakHistorySegment()
-            dismiss(client)
+            dismiss(client, reason: .navKey)
             resetFallback()
             return false
         }
@@ -426,7 +585,7 @@ final class GhostInputController: IMKInputController {
         case 48: // Plain Tab accepts one word. Shift-Tab remains the host app's key.
             guard !modifiers.contains(.shift) else {
                 breakHistorySegment()
-                dismiss(client)
+                dismiss(client, reason: .navKey)
                 if ownerChanged {
                     scheduleEmptyCursorPrefetch()
                 }
@@ -464,7 +623,7 @@ final class GhostInputController: IMKInputController {
         case 53: // Escape dismisses only when something is visible.
             let wasVisible = state.isVisible
             let dismissedReply = wasVisible ? visibleReplyLabReply : nil
-            dismiss(client)
+            dismiss(client, reason: .escape)
             if let dismissedReply {
                 reportCloudReplyOutcome(.dismissed, replyID: dismissedReply.replyID, shownAt: dismissedReply.shownAt)
             }
@@ -478,7 +637,7 @@ final class GhostInputController: IMKInputController {
 
         case 51: // The host owns deletion; wait for the next typed character.
             breakHistorySegment()
-            dismiss(client)
+            dismiss(client, reason: .delete)
             resetFallback()
             return false
 
@@ -488,24 +647,61 @@ final class GhostInputController: IMKInputController {
 
         if let grapheme = typedGrapheme {
             let match = matchingVisibleState(for: client)
-            let willTypeThrough = match != nil && state.visibleText.first.map(String.init) == grapheme
+            let firstCharacterMatches = state.visibleText.first.map {
+                TypeThroughMatch.matches(typed: grapheme, ghost: $0)
+            } ?? false
+            let willTypeThrough = match != nil && firstCharacterMatches
+            // A ghost waiting out its reveal gate that this key agrees with is
+            // promoted instead of thrown away.
+            let promotion = state.isVisible ? nil : promotableBufferedReveal(typed: grapheme, client: client)
+            let followsGhost = willTypeThrough || promotion != nil
+            let preKey: (context: String, selectionLocation: Int)? = match.map {
+                ($0.context, $0.ticket.selectionLocation)
+            } ?? promotion.map {
+                ($0.context, $0.ticket.selectionLocation)
+            } ?? (speculativeChain != nil ? liveContextAndCaret(client) : nil)
+            let postKey: (context: String, selectionLocation: Int)? = preKey.map {
+                (
+                    InlineSuggestionTicket.advancedContext(
+                        $0.context,
+                        appending: grapheme,
+                        selectionLocation: $0.selectionLocation,
+                        utf16Limit: Self.contextLimit
+                    ),
+                    $0.selectionLocation < 0 ? $0.selectionLocation : $0.selectionLocation + grapheme.utf16.count
+                )
+            }
+            let chainReachable = postKey.map {
+                speculativeChainReach(context: $0.context, selectionLocation: $0.selectionLocation) != nil
+            } ?? false
             let shouldCancelCloudPause = Self.shouldCancelInFlightCloudPauseOnTyping(
                 kind: activeCloudPauseKind,
                 revealNotBefore: activePauseRevealNotBefore,
                 now: ContinuousClock.now
             )
+            // Typing through keeps the stream that produced the ghost alive so
+            // words 2..N still arrive.
             cancelPendingWork(
-                preservingSpeculativeChain: willTypeThrough,
-                preservingInFlightCloudPause: !shouldCancelCloudPause
+                preservingSpeculativeChain: willTypeThrough || chainReachable,
+                preservingInFlightCloudPause: !shouldCancelCloudPause,
+                preservingModelTask: followsGhost
             )
-            let advanced = match.map { match in
-                match.ticket.advancing(
-                    with: grapheme,
-                    boundedContext: match.context,
-                    utf16Limit: Self.contextLimit
-                )
+            if let promotion {
+                revealTask?.cancel()
+                revealTask = nil
+                bufferedReveal = nil
+                promoteBufferedReveal(promotion, client: client)
             }
-            let current = match?.ticket
+            let current = match?.ticket ?? promotion?.ticket
+            let advanced = preKey.flatMap { preKey in
+                current.map {
+                    $0.advancing(
+                        with: grapheme,
+                        boundedContext: preKey.context,
+                        utf16Limit: Self.contextLimit
+                    )
+                }
+            }
             refractory.noteKeystroke(
                 endsSentence: FlowRefractoryState.endsSentence(grapheme),
                 idleBeforeMilliseconds: idleBeforeMilliseconds,
@@ -515,10 +711,18 @@ final class GhostInputController: IMKInputController {
             let replyWasVisible = wasVisible ? visibleReplyLabReply : nil
             if messageStartedAt == nil, ServedConfiguration.replyLabEnabled { messageStartedAt = Date() }
             let effects = state.reduce(.type(grapheme, current: current, advanced: advanced))
-            // Typed past rather than through: the reducer only reschedules
-            // when the key did not follow the ghost. Noted before `apply`,
-            // so the request this key schedules already sees the cooldown.
-            if wasVisible, !state.isVisible, effects.contains(.schedule(afterTyping: grapheme)) {
+            let closeReason: GhostCloseReason? = wasVisible && !state.isVisible
+                ? GhostCloseReason.afterTypedKey(
+                    fieldMatched: current != nil,
+                    firstCharacterMatched: followsGhost
+                )
+                : nil
+            // Only a real rejection is typed past. A field that drifted
+            // (host lag that never settled, autocorrect) or a ghost the
+            // writer typed to its end says nothing against the suggestion.
+            // Noted before `apply`, so the request this key schedules already
+            // sees the cooldown.
+            if let closeReason, closeReason.countsAsTypedPast {
                 if let reply = replyWasVisible {
                     reportCloudReplyOutcome(.typedPast, replyID: reply.replyID, shownAt: reply.shownAt)
                 }
@@ -528,7 +732,36 @@ final class GhostInputController: IMKInputController {
                     policy: Self.flowReveal
                 )
             }
-            apply(effects, to: client)
+            if followsGhost, wasVisible {
+                openGhostLog?.typedThroughCharacters += 1
+                if state.isVisible, let advanced, let postKey {
+                    typeThroughChain.append(.init(ticket: advanced, context: postKey.context))
+                    visibleOrigin?.consumed += grapheme
+                }
+            }
+            if !state.isVisible {
+                visibleOrigin = nil
+            }
+            pendingCloseReason = closeReason
+            let priorChain = typeThroughChain
+            let scheduleEffect = InlineSuggestionState.Effect.schedule(afterTyping: grapheme)
+            apply(effects.filter { $0 != scheduleEffect }, to: client)
+            if effects.contains(scheduleEffect) {
+                scheduleAfterTyping(
+                    grapheme,
+                    client: client,
+                    preKeyContext: preKey?.context,
+                    postKey: postKey,
+                    exhaustedTicket: closeReason == .exhausted ? advanced : nil,
+                    priorChain: priorChain
+                )
+            } else if followsGhost, state.isVisible, let postKey {
+                prefetchContinuationIfRemainderShort(
+                    bundleIdentifier: insertionObservation.bundle,
+                    context: postKey.context,
+                    selectionLocation: postKey.selectionLocation
+                )
+            }
             GhostOutcomeLedger.noteTyped()
             GhostOutcomeLedger.closeIfGhostGone(stillVisible: state.isVisible)
             appendFallback(grapheme, for: client)
@@ -542,7 +775,7 @@ final class GhostInputController: IMKInputController {
             return true
         }
 
-        dismiss(client)
+        dismiss(client, reason: .navKey)
         breakHistorySegment()
         resetFallback()
         if ownerChanged, !isCommitKey {
@@ -553,10 +786,11 @@ final class GhostInputController: IMKInputController {
 
     /// Client-driven composition endings must never commit an unaccepted ghost.
     override func commitComposition(_ sender: Any!) {
+        let liveClient = (sender as? IMKTextInput) ?? self.client()
         bumpReplyLabFieldGeneration()
         emptyCursorFocusUntouchedSince = nil
         cancelCloudPauseWork(cancelInFlight: true)
-        if let client = sender as? IMKTextInput { dismiss(client) }
+        endComposition(liveClient, reason: .commitComposition)
         GhostOutcomeLedger.closeOpenGhost()
         breakHistorySegment()
     }
@@ -589,7 +823,7 @@ final class GhostInputController: IMKInputController {
     }
 
     override func deactivateServer(_ sender: Any!) {
-        handleDeactivateServer(client: sender as? IMKTextInput)
+        handleDeactivateServer(client: (sender as? IMKTextInput) ?? self.client())
         super.deactivateServer(sender)
     }
 
@@ -607,7 +841,8 @@ final class GhostInputController: IMKInputController {
         GhostStats.flush(force: true)
         PersonalHistoryCapture.shared.flush()
         GhostOutcomeLedger.closeSegment()
-        if let client { dismiss(client) }
+        endComposition(client, reason: .focusLost)
+        removeClickMonitor()
         breakHistorySegment()
         resetFallback()
     }
@@ -963,7 +1198,7 @@ final class GhostInputController: IMKInputController {
         PersonalHistoryCapture.shared.sensitiveInputBegan()
         GhostOutcomeLedger.markPrivacyExcluded()
         breakHistorySegment()
-        dismiss(client)
+        dismiss(client, reason: .focusLost)
         resetFallback()
         return true
     }
@@ -1129,8 +1364,12 @@ final class GhostInputController: IMKInputController {
             resetFallback()
             return
         }
-        typedFallback = InlineSuggestionTicket.boundedContext(
-            typedFallback + text,
+        // Same quantized window `contextBeforeCaret` reads from the host, so
+        // a fallback-only field keeps type-through valid past the limit.
+        typedFallback = InlineSuggestionTicket.advancedContext(
+            typedFallback,
+            appending: text,
+            selectionLocation: owner.caret,
             utf16Limit: Self.contextLimit
         )
         fallbackOwner = FallbackOwner(
@@ -1199,6 +1438,31 @@ final class GhostInputController: IMKInputController {
                 )
             case let .insert(text):
                 client.insertText(text, replacementRange: Self.unset)
+            case let .typeThrough(text, remainder):
+                // Native editors replace the marked range with `insertText`
+                // and re-mark the remainder with no blank frame between, and
+                // the cached style means no per-key attribute query. Calm
+                // (Chromium/Electron) hosts keep the hide-first sequence
+                // until it is verified per host.
+                if usesCalmReveal(for: fallbackOwner?.bundle ?? client.bundleIdentifier() ?? "") {
+                    client.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: Self.unset
+                    )
+                }
+                client.insertText(text, replacementRange: Self.unset)
+                if !remainder.isEmpty {
+                    client.setMarkedText(
+                        NSAttributedString(string: remainder, attributes: ghostStyle(client)),
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: Self.unset
+                    )
+                    GhostOutcomeLedger.noteVisibleCandidate(
+                        characters: remainder.count,
+                        wordCount: remainder.split(whereSeparator: \Character.isWhitespace).count
+                    )
+                }
             case let .show(text):
                 client.setMarkedText(
                     NSAttributedString(string: text, attributes: ghostStyle(client)),
@@ -1212,13 +1476,26 @@ final class GhostInputController: IMKInputController {
             case let .schedule(afterTyping: grapheme):
                 scheduleSuggestion(for: client, afterUserTyped: grapheme)
             case .shown:
-                ghostShownAtUptime = ProcessInfo.processInfo.systemUptime
+                let shownAt = ProcessInfo.processInfo.systemUptime
+                ghostShownAtUptime = shownAt
+                let source = presentedProvenance.flatMap { presented in
+                    presented.ticket == state.visibleTicket ? presented.provenance.source.rawValue : nil
+                } ?? TextFreeCandidateSource.unknownLegacy.rawValue
+                openGhostLog = (shownAt, 0, source)
                 GhostStats.recordSuggestionShown()
                 recordOutcomeShown(client)
             case .accepted:
                 GhostStats.recordSuggestionAccepted()
             }
         }
+        if !state.isVisible {
+            cachedGhostStyle = nil
+            typeThroughChain.reset()
+            visibleOrigin = nil
+            logGhostClosed(pendingCloseReason ?? .replaced)
+        }
+        pendingCloseReason = nil
+        syncClickMonitor(client)
     }
 
     private func ghostStyle(_ client: IMKTextInput) -> [NSAttributedString.Key: Any] {
@@ -1268,9 +1545,10 @@ final class GhostInputController: IMKInputController {
         return style
     }
 
-    private func dismiss(_ client: IMKTextInput) {
+    private func dismiss(_ client: IMKTextInput, reason: GhostCloseReason = .replaced) {
         emptyCursorFocusUntouchedSince = nil
         cancelPendingWork()
+        pendingCloseReason = reason
         apply(state.reduce(.dismiss), to: client)
     }
 
@@ -1279,7 +1557,7 @@ final class GhostInputController: IMKInputController {
         observation: InsertionObservation
     ) -> Bool {
         guard canAcceptSuggestion(in: client) else {
-            dismiss(client)
+            dismiss(client, reason: .fieldDrift)
             return false
         }
         let match = matchingVisibleState(for: client)
@@ -1295,9 +1573,25 @@ final class GhostInputController: IMKInputController {
             return false
         }) else {
             cancelSpeculativeChain()
+            pendingCloseReason = .fieldDrift
             apply(effects, to: client)
             return false
         }
+        if let match, let visible = state.visibleTicket {
+            // The pre-accept state stays in the chain: a lagging host may
+            // still report it at the next keystroke.
+            typeThroughChain.append(.init(
+                ticket: visible,
+                context: InlineSuggestionTicket.advancedContext(
+                    match.context,
+                    appending: accepted,
+                    selectionLocation: match.ticket.selectionLocation,
+                    utf16Limit: Self.contextLimit
+                )
+            ))
+        }
+        visibleOrigin = nil
+        pendingCloseReason = .accepted
         apply(effects, to: client)
         appendFallback(accepted, for: client)
         capturePersonalHistory(
@@ -1340,6 +1634,186 @@ final class GhostInputController: IMKInputController {
             )
         }
         return true
+    }
+
+    // MARK: - Type-through continuity
+
+    private struct BufferedPromotion {
+        let text: String
+        let ticket: InlineSuggestionTicket
+        let provenance: GhostProvenance
+        let context: String
+    }
+
+    /// A buffered (not yet revealed) ghost whose first character this key
+    /// follows, while the field is still exactly where it was requested.
+    private func promotableBufferedReveal(typed grapheme: String, client: IMKTextInput) -> BufferedPromotion? {
+        guard let buffered = bufferedReveal,
+              buffered.text.count > 1,
+              let first = buffered.text.first,
+              TypeThroughMatch.matches(typed: grapheme, ghost: first) else { return nil }
+        let field = fieldSnapshot(client)
+        guard field.selection.location != NSNotFound, field.selection.length == 0 else { return nil }
+        let context = contextBeforeCaret(client, selection: field.selection)
+        guard buffered.ticket.matchesFieldState(of: ticket(context: context, field: field)) else { return nil }
+        return BufferedPromotion(
+            text: buffered.text,
+            ticket: buffered.ticket,
+            provenance: buffered.provenance,
+            context: context
+        )
+    }
+
+    /// Makes the buffered ghost the visible presentation (recording its one
+    /// `.shown`) without marking it, so the key being handled types through
+    /// its first character and marks only the remainder.
+    private func promoteBufferedReveal(_ promotion: BufferedPromotion, client: IMKTextInput) {
+        presentedProvenance = (promotion.ticket, promotion.provenance)
+        apply(state.reduce(.awaitSuggestion(promotion.ticket)), to: client)
+        let effects = state.reduce(.present(promotion.text, promotion.ticket))
+        guard state.visibleTicket == promotion.ticket else { return }
+        typeThroughChain.reset(.init(ticket: promotion.ticket, context: promotion.context))
+        visibleOrigin = (promotion.ticket, "")
+        apply(effects.filter { if case .show = $0 { return false } else { return true } }, to: client)
+        cancelCloudPauseWork(cancelInFlight: true)
+    }
+
+    private enum SpeculativeChainReach {
+        /// The chain was keyed on exactly this context.
+        case hit
+        /// The chain was keyed on this context plus one separating space.
+        case oneSeparatorAway
+    }
+
+    private func speculativeChainReach(context: String, selectionLocation: Int) -> SpeculativeChainReach? {
+        guard let chain = speculativeChain,
+              chain.key.clientIdentifier == suggestionSessionIdentifier else { return nil }
+        if chain.key.contextFingerprint == InlineSuggestionTicket.fingerprint(context) { return .hit }
+        let withSeparator = InlineSuggestionTicket.advancedContext(
+            context,
+            appending: " ",
+            selectionLocation: selectionLocation,
+            utf16Limit: Self.contextLimit
+        )
+        if chain.key.contextFingerprint == InlineSuggestionTicket.fingerprint(withSeparator) {
+            return .oneSeparatorAway
+        }
+        return nil
+    }
+
+    /// The request a typed key schedules. A speculative continuation keyed on
+    /// exactly this context is consumed instead of asked for again; one keyed
+    /// one space ahead is shown at once (with that space) when the key just
+    /// exhausted a ghost and the continuation is already complete, and is
+    /// otherwise kept for the space that will reach it.
+    private func scheduleAfterTyping(
+        _ grapheme: String,
+        client: IMKTextInput,
+        preKeyContext: String?,
+        postKey: (context: String, selectionLocation: Int)?,
+        exhaustedTicket: InlineSuggestionTicket?,
+        priorChain: TypeThroughFieldChain
+    ) {
+        if let postKey, let chain = speculativeChain,
+           let reach = speculativeChainReach(context: postKey.context, selectionLocation: postKey.selectionLocation) {
+            switch reach {
+            case .hit:
+                speculativeChain = nil
+                presentSpeculativeOrOverlappedChain(
+                    client: client,
+                    bundleIdentifier: chain.key.bundleIdentifier,
+                    expectedKey: chain.key,
+                    prefetched: chain,
+                    projectedContext: postKey.context,
+                    preAcceptContext: preKeyContext ?? ""
+                )
+                // Typed, not accepted: Tab is not held for this ghost.
+                pendingChainedRevision = nil
+                return
+            case .oneSeparatorAway:
+                if let exhaustedTicket,
+                   let response = chain.completedResponse,
+                   response.outcome == .suggestion,
+                   let suggestion = response.suggestion,
+                   !suggestion.isEmpty {
+                    speculativeChain = nil
+                    let text = suggestion.first?.isWhitespace == true ? suggestion : " " + suggestion
+                    presentCachedContinuation(
+                        text,
+                        response: response,
+                        client: client,
+                        expected: exhaustedTicket,
+                        context: postKey.context,
+                        priorChain: priorChain
+                    )
+                    return
+                }
+                scheduleSuggestion(for: client, afterUserTyped: grapheme, preservingSpeculativeChain: true)
+                return
+            }
+        }
+        scheduleSuggestion(for: client, afterUserTyped: grapheme)
+    }
+
+    /// Shows a completed speculative continuation the moment the writer types
+    /// the last character of the ghost it continues.
+    private func presentCachedContinuation(
+        _ text: String,
+        response: GhostBrainResponse,
+        client: IMKTextInput,
+        expected: InlineSuggestionTicket,
+        context: String,
+        priorChain: TypeThroughFieldChain
+    ) {
+        guard !stopForSecureInput(client) else { return }
+        guard SuggestionActivationPolicy.isAtGrowingEdge(
+            trailingTextAfterCaret: trailingTextAfterCaret(client)
+        ) else {
+            scheduleSuggestion(for: client, afterUserTyped: String(text.suffix(1)))
+            return
+        }
+        cancelPendingWork()
+        let continuationTicket = InlineSuggestionTicket(
+            clientIdentifier: expected.clientIdentifier,
+            bundleIdentifier: expected.bundleIdentifier,
+            contextFingerprint: expected.contextFingerprint,
+            selectionLocation: expected.selectionLocation,
+            selectionLength: 0,
+            requestIdentifier: scheduleRevision
+        )
+        ServedConfiguration.adopt(response)
+        presentedProvenance = (
+            continuationTicket,
+            GhostProvenance(receipt: response, hostBundleIdentifier: expected.bundleIdentifier)
+        )
+        apply(state.reduce(.awaitSuggestion(continuationTicket)), to: client)
+        apply(state.reduce(.present(text, continuationTicket)), to: client)
+        guard state.visibleTicket == continuationTicket else { return }
+        typeThroughChain = priorChain
+        typeThroughChain.append(.init(ticket: continuationTicket, context: context))
+        visibleOrigin = nil
+        cancelCloudPauseWork(cancelInFlight: true)
+        Self.chainLogger.info("chain-prefetch hit=true trigger=type-through")
+    }
+
+    /// With one word or less left and no stream that could still grow it,
+    /// ask for what follows the ghost now, so exhausting it can show the next
+    /// words immediately.
+    private func prefetchContinuationIfRemainderShort(
+        bundleIdentifier: String,
+        context: String,
+        selectionLocation: Int
+    ) {
+        guard state.isVisible, inFlightModelRevision == nil else { return }
+        let words = state.visibleText.split(whereSeparator: \Character.isWhitespace).count
+        guard words <= 1 else { return }
+        prefetchChainedContinuationIfEligible(
+            bundleIdentifier: bundleIdentifier,
+            beforeAccept: context,
+            accepted: "",
+            remainder: state.visibleText,
+            selectionLocation: selectionLocation
+        )
     }
 
     /// Speculatively computes chunk N+1 while the writer is still stepping
@@ -1510,11 +1984,15 @@ final class GhostInputController: IMKInputController {
         let preAcceptFingerprint: UInt64? = preAcceptContext.isEmpty
             ? nil
             : InlineSuggestionTicket.fingerprint(preAcceptContext)
+        inFlightModelRevision = revision
         modelTask = Task { @MainActor [weak self] in
             defer {
                 prefetched.onPartial = nil
                 if let self, self.pendingChainedRevision == revision {
                     self.pendingChainedRevision = nil
+                }
+                if let self, self.inFlightModelRevision == revision {
+                    self.inFlightModelRevision = nil
                 }
             }
             let settledField: FieldSnapshot
@@ -1630,7 +2108,7 @@ final class GhostInputController: IMKInputController {
                     "chain-bailed reason=activation trailingChars=\(trailingText.count, privacy: .public)"
                 )
                 self.endOpenOpportunity(.notAtGrowingEdge, ticket: requestTicket)
-                self.dismiss(liveClient)
+                self.dismiss(liveClient, reason: .fieldDrift)
                 return
             }
             self.apply(self.state.reduce(.awaitSuggestion(requestTicket)), to: liveClient)
@@ -1748,7 +2226,7 @@ final class GhostInputController: IMKInputController {
         observation: InsertionObservation
     ) -> Bool {
         guard canAcceptSuggestion(in: client) else {
-            dismiss(client)
+            dismiss(client, reason: .fieldDrift)
             return false
         }
         let match = matchingVisibleState(for: client)
@@ -1763,9 +2241,12 @@ final class GhostInputController: IMKInputController {
             return false
         }) else {
             cancelSpeculativeChain()
+            pendingCloseReason = .fieldDrift
             apply(effects, to: client)
             return false
         }
+        visibleOrigin = nil
+        pendingCloseReason = .accepted
         apply(effects, to: client)
         appendFallback(accepted, for: client)
         capturePersonalHistory(
@@ -1873,7 +2354,10 @@ final class GhostInputController: IMKInputController {
     }
 
     /// Re-read the bounded context on acceptance so a same-range field change
-    /// cannot commit a stale suggestion.
+    /// cannot commit a stale suggestion. A live field that still shows one of
+    /// the last states this ghost's own type-through chain produced is a host
+    /// that has not finished applying `insertText` yet: the ghost stays and
+    /// advances from the stored expected context. Anything else is a drift.
     private func matchingVisibleState(
         for client: IMKTextInput
     ) -> (ticket: InlineSuggestionTicket, context: String)? {
@@ -1881,7 +2365,19 @@ final class GhostInputController: IMKInputController {
         let field = fieldSnapshot(client)
         let context = contextBeforeCaret(client, selection: field.selection)
         let current = ticket(context: context, field: field)
-        return visible.matchesFieldState(of: current) ? (visible, context) : nil
+        guard let entry = typeThroughChain.resolve(
+            live: current,
+            liveContext: context,
+            visible: visible
+        ).entry else { return nil }
+        return (visible, entry.context)
+    }
+
+    /// The live context and caret, for keys that arrive with no ghost.
+    private func liveContextAndCaret(_ client: IMKTextInput) -> (context: String, selectionLocation: Int)? {
+        let field = fieldSnapshot(client)
+        guard field.selection.location != NSNotFound, field.selection.length == 0 else { return nil }
+        return (contextBeforeCaret(client, selection: field.selection), field.selection.location)
     }
 
     private func contextBeforeCaret(_ client: IMKTextInput) -> String {
@@ -1943,9 +2439,13 @@ final class GhostInputController: IMKInputController {
         for client: IMKTextInput,
         afterUserTyped grapheme: String,
         chained: Bool = false,
-        expectedBundle providedBundle: String? = nil
+        expectedBundle providedBundle: String? = nil,
+        preservingSpeculativeChain: Bool = false
     ) {
-        cancelPendingWork(preservingInFlightCloudPause: !chained)
+        cancelPendingWork(
+            preservingSpeculativeChain: preservingSpeculativeChain,
+            preservingInFlightCloudPause: !chained
+        )
         scheduleRevision += 1
         let revision = scheduleRevision
         let expectedBundle = providedBundle ?? fallbackOwner?.bundle ?? client.bundleIdentifier() ?? ""
@@ -2039,7 +2539,7 @@ final class GhostInputController: IMKInputController {
                 pendingChainedRevision = nil
             }
             breakHistorySegment()
-            dismiss(client)
+            dismiss(client, reason: .fieldDrift)
             resetFallback()
             return
         }
@@ -2079,7 +2579,7 @@ final class GhostInputController: IMKInputController {
                 pendingChainedRevision = nil
             }
             endOpenOpportunity(.notAtGrowingEdge, ticket: requestTicket)
-            dismiss(client)
+            dismiss(client, reason: .fieldDrift)
             return
         }
         if isChainedSchedule {
@@ -2210,11 +2710,15 @@ final class GhostInputController: IMKInputController {
         // Session-pinned, and nil unless the H01 harness is explicitly on.
         let experimentArm = h01SessionArm()?.rawValue
         let revision = scheduleRevision
+        inFlightModelRevision = revision
         modelTask = Task { [weak self] in
             defer {
                 Task { @MainActor [weak self] in
                     if self?.pendingChainedRevision == revision {
                         self?.pendingChainedRevision = nil
+                    }
+                    if self?.inFlightModelRevision == revision {
+                        self?.inFlightModelRevision = nil
                     }
                 }
             }
@@ -2335,7 +2839,25 @@ final class GhostInputController: IMKInputController {
         guard !stopForSecureInput(liveClient) else { return }
         let field = fieldSnapshot(liveClient)
         let currentContext = contextBeforeCaret(liveClient, selection: field.selection)
-        guard ticket(context: currentContext, field: field) == requestTicket else {
+        let liveTicket = ticket(context: currentContext, field: field)
+        // A later frame of the stream the writer is typing through: grow the
+        // visible remainder, never replace or shrink it.
+        if let origin = visibleOrigin,
+           origin.ticket == requestTicket,
+           state.isVisible,
+           state.visibleTicket != requestTicket {
+            presentTypedThroughFrame(
+                text,
+                consumed: origin.consumed,
+                provenance: provenance,
+                client: liveClient,
+                field: field,
+                liveTicket: liveTicket,
+                liveContext: currentContext
+            )
+            return
+        }
+        guard liveTicket == requestTicket else {
             // The answer exists but the writer moved on before it could be
             // shown: generated, and too late.
             endOpenOpportunity(
@@ -2351,7 +2873,7 @@ final class GhostInputController: IMKInputController {
             trailingTextAfterCaret: trailingTextAfterCaret(liveClient, selection: field.selection)
         ) else {
             endOpenOpportunity(.notAtGrowingEdge, ticket: requestTicket, receipt: provenance.receipt)
-            dismiss(liveClient)
+            dismiss(liveClient, reason: .fieldDrift)
             return
         }
         if Date() < revealNotBefore {
@@ -2365,14 +2887,25 @@ final class GhostInputController: IMKInputController {
             return
         }
         if bufferedReveal?.ticket == requestTicket { bufferedReveal = nil }
+        let previousProvenance = presentedProvenance
         presentedProvenance = (requestTicket, provenance)
-        let wasVisible = state.isVisible && state.visibleTicket == requestTicket
+        // Any ghost already on screen: this request's own earlier frame, or
+        // a matching ghost a newer request may only grow.
+        let wasVisible = state.isVisible
+        let wasSameTicket = wasVisible && state.visibleTicket == requestTicket
         let effects = state.reduce(.update(text, requestTicket))
+        if wasVisible, state.visibleTicket != requestTicket {
+            presentedProvenance = previousProvenance
+        }
         apply(effects, to: liveClient)
         if state.isVisible {
             cancelCloudPauseWork(cancelInFlight: true)
         }
         guard state.visibleTicket == requestTicket else { return }
+        if !wasSameTicket || typeThroughChain.expected?.ticket != requestTicket {
+            typeThroughChain.reset(.init(ticket: requestTicket, context: currentContext))
+            visibleOrigin = (requestTicket, "")
+        }
         if wasVisible {
             // A ghost was already on screen for this ticket (the dictionary,
             // or an earlier partial). The model either grew it — one ghost,
@@ -2407,6 +2940,45 @@ final class GhostInputController: IMKInputController {
                 remainder: state.visibleText,
                 selectionLocation: requestTicket.selectionLocation
             )
+        }
+    }
+
+    /// A frame from the request whose ghost the writer has been typing
+    /// through. The frame still starts with what they typed (tolerantly), so
+    /// its tail past that is a candidate remainder; it is shown only when it
+    /// grows the visible remainder and the field still matches the ghost.
+    @MainActor
+    private func presentTypedThroughFrame(
+        _ text: String,
+        consumed: String,
+        provenance: GhostProvenance,
+        client liveClient: IMKTextInput,
+        field: FieldSnapshot,
+        liveTicket: InlineSuggestionTicket,
+        liveContext: String
+    ) {
+        guard let visible = state.visibleTicket,
+              let rebased = TypeThroughMatch.rebasedFrame(
+                  text,
+                  consumed: consumed,
+                  visibleRemainder: state.visibleText
+              ),
+              typeThroughChain.resolve(live: liveTicket, liveContext: liveContext, visible: visible).entry != nil,
+              SuggestionActivationPolicy.isAtGrowingEdge(
+                  trailingTextAfterCaret: trailingTextAfterCaret(liveClient, selection: field.selection)
+              ) else { return }
+        let previousSource = presentedProvenance?.provenance.source
+        let effects = state.reduce(.update(rebased, visible))
+        guard !effects.isEmpty else { return }
+        apply(effects, to: liveClient)
+        guard provenance.source != .dictionary else { return }
+        if let presented = presentedProvenance {
+            presentedProvenance = (presented.ticket, provenance)
+        }
+        if previousSource == .dictionary {
+            GhostOutcomeLedger.noteModelExtendedVisibleCandidate(opportunityID: nil, receipt: provenance.receipt)
+        } else if let receipt = provenance.receipt {
+            GhostOutcomeLedger.noteReceipt(receipt)
         }
     }
 
@@ -2473,23 +3045,30 @@ final class GhostInputController: IMKInputController {
         apply(state.reduce(.dismissTicket(requestTicket)), to: liveClient)
     }
 
+    /// `preservingModelTask` is for a key that types through the visible (or
+    /// promoted) ghost: the request that produced it keeps streaming, its
+    /// opportunity stays open, and the schedule revision does not move.
     private func cancelPendingWork(
         preservingSpeculativeChain: Bool = false,
-        preservingInFlightCloudPause: Bool = false
+        preservingInFlightCloudPause: Bool = false,
+        preservingModelTask: Bool = false
     ) {
-        let bufferedReceipt = bufferedReveal?.provenance.receipt
-        endOpenOpportunity(
-            .supersededByTyping,
-            receipt: bufferedReceipt,
-            deadlineMissed: bufferedReceipt == nil
-        )
-        scheduleRevision += 1
-        pendingChainedRevision = nil
-        revealTask?.cancel()
-        revealTask = nil
-        bufferedReveal = nil
-        modelTask?.cancel()
-        modelTask = nil
+        if !preservingModelTask {
+            let bufferedReceipt = bufferedReveal?.provenance.receipt
+            endOpenOpportunity(
+                .supersededByTyping,
+                receipt: bufferedReceipt,
+                deadlineMissed: bufferedReceipt == nil
+            )
+            scheduleRevision += 1
+            pendingChainedRevision = nil
+            revealTask?.cancel()
+            revealTask = nil
+            bufferedReveal = nil
+            modelTask?.cancel()
+            modelTask = nil
+            inFlightModelRevision = nil
+        }
         if !preservingSpeculativeChain {
             cancelSpeculativeChain()
         }
@@ -2941,6 +3520,10 @@ final class GhostInputController: IMKInputController {
         presentedProvenance = (liveTicket, provenance)
         apply(state.reduce(.awaitSuggestion(liveTicket)), to: liveClient)
         apply(state.reduce(.present(sliced, liveTicket)), to: liveClient)
+        if state.visibleTicket == liveTicket {
+            typeThroughChain.reset(.init(ticket: liveTicket, context: liveContext))
+            visibleOrigin = nil
+        }
         finalizeCloudReplyPresentation(
             isVisible: state.isVisible,
             result: result,
@@ -2991,6 +3574,49 @@ final class GhostInputController: IMKInputController {
     }
 
     var activeCloudReplyIDForTesting: String? { activeCloudReply?.replyID }
+    var isGhostVisibleForTesting: Bool { state.isVisible }
+    var visibleGhostTextForTesting: String { state.visibleText }
+    var hasBufferedRevealForTesting: Bool { bufferedReveal != nil }
+    var refractoryRejectStreakForTesting: Int { refractory.rejectStreak }
+    var hasClickMonitorForTesting: Bool { clickMonitor != nil }
+
+    /// Shows `text` as a fresh ghost for the client's current field, the way
+    /// `present` does once a request answers.
+    func presentGhostForTesting(
+        _ text: String,
+        client: IMKTextInput,
+        source: TextFreeCandidateSource = .baseModel
+    ) {
+        let field = fieldSnapshot(client)
+        let context = contextBeforeCaret(client, selection: field.selection)
+        let requestTicket = ticket(context: context, field: field)
+        presentedProvenance = (
+            requestTicket,
+            GhostProvenance(
+                register: ContinuationRegister.from(bundleIdentifier: field.bundleIdentifier),
+                source: source
+            )
+        )
+        apply(state.reduce(.awaitSuggestion(requestTicket)), to: client)
+        apply(state.reduce(.present(text, requestTicket)), to: client)
+        typeThroughChain.reset(.init(ticket: requestTicket, context: context))
+        visibleOrigin = (requestTicket, "")
+    }
+
+    /// Holds `text` behind the reveal gate for the client's current field.
+    func bufferRevealForTesting(_ text: String, client: IMKTextInput) {
+        let field = fieldSnapshot(client)
+        let context = contextBeforeCaret(client, selection: field.selection)
+        bufferedReveal = (
+            text,
+            ticket(context: context, field: field),
+            GhostProvenance(
+                register: ContinuationRegister.from(bundleIdentifier: field.bundleIdentifier),
+                source: .baseModel
+            ),
+            false
+        )
+    }
     var hasPendingReplyLabSendForTesting: Bool { pendingReplyLabSend != nil }
     var pendingReplyLabSendReplyIDForTesting: String? { pendingReplyLabSend?.replyID }
     var activeLocalReplyIDForTesting: String? { activeLocalReply?.replyID }
