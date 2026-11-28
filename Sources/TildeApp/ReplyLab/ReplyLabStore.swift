@@ -14,7 +14,7 @@ struct ReplyLabServedRecord: Sendable, Equatable {
     let scene: ScreenScene.Scene?
     let context: String
     let reply: String
-    /// `cloud`, `local`, or `personal` (a Personal History word won).
+    /// `cloud`, `local`, `personal`, or `agreed`.
     var source: String = "cloud"
     /// Cloud backend choice or local model identifier that produced it.
     var model: String? = nil
@@ -70,13 +70,18 @@ struct ReplyLabAttemptRecord: Sendable, Equatable {
 /// - Never written to diagnostics.
 actor ReplyLabStore {
     static let fileName = "reply-lab.jsonl"
-    /// Hard cap on the local answer-key file. Once appending the next line
-    /// would exceed this limit, new lines are dropped while keeping existing
-    /// data intact.
+    static let previousFileName = "reply-lab.previous.jsonl"
+    /// Per-file byte cap before rotating `reply-lab.jsonl` to
+    /// `reply-lab.previous.jsonl` (replacing any older previous file) and
+    /// starting a fresh current file.
     static let defaultMaximumFileBytes: Int64 = 200 * 1_024 * 1_024
     /// Maximum number of served reply IDs kept in memory since the last delete
     /// to authorize subsequent outcome events; oldest entries are evicted.
     static let defaultMaximumTrackedReplyIDs = 2_000
+    /// Bounded in-memory holdback for outcomes that arrive before their
+    /// streaming Tier-1 served line is written.
+    static let defaultMaximumPendingOutcomes = 256
+    static let defaultPendingOutcomeTTLSeconds: TimeInterval = 10
 
     /// Process-wide store used by the app so writes and deletes serialize cleanly.
     static let shared = ReplyLabStore(isEnabled: {
@@ -102,11 +107,22 @@ actor ReplyLabStore {
             .appendingPathComponent(fileName)
     }
 
+    static func previousFileURL(for url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(previousFileName)
+    }
+
+    static func previousFileURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        profile: TildeProductProfile = .current
+    ) -> URL {
+        previousFileURL(for: fileURL(homeDirectory: homeDirectory, profile: profile))
+    }
+
     /// Serializes file writes against synchronous `deleteAll` calls and tracks
-    /// a monotonic delete generation and bounded served-reply-ID allowlist per
-    /// canonical file path so an in-flight write or delayed outcome captured
-    /// before Delete Learning Data (or while capture was off) can never
-    /// recreate or pollute the file.
+    /// a monotonic delete generation, bounded served-reply-ID allowlist, and
+    /// short-lived pending-outcome buffer per canonical file path so an
+    /// in-flight write or delayed outcome captured before Delete Learning Data
+    /// (or while capture was off) can never recreate or pollute the file.
     private final class FileCoordinator: @unchecked Sendable {
         enum RecordKind {
             case served(replyID: String, maximumTrackedReplyIDs: Int)
@@ -114,6 +130,12 @@ actor ReplyLabStore {
             /// Attempts and messages: not joined to a served reply, so they
             /// skip the served-ID allowlist but keep the delete generation.
             case standalone
+        }
+
+        private struct PendingOutcome {
+            let replyID: String
+            let payload: Data
+            let receivedAt: Date
         }
 
         private struct BoundedReplyIDSet {
@@ -145,6 +167,7 @@ actor ReplyLabStore {
         private let lock = NSLock()
         private var generations: [String: UInt64] = [:]
         private var servedReplyIDs: [String: BoundedReplyIDSet] = [:]
+        private var pendingOutcomes: [String: [PendingOutcome]] = [:]
 
         private func key(for url: URL) -> String {
             // Pure lexical normalization (no filesystem calls) so the key
@@ -167,11 +190,76 @@ actor ReplyLabStore {
                 let pathKey = key(for: url)
                 generations[pathKey] = (generations[pathKey] ?? 0) &+ 1
                 servedReplyIDs.removeValue(forKey: pathKey)
+                pendingOutcomes.removeValue(forKey: pathKey)
                 guard FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path) else {
                     return true
                 }
-                guard FileManager.default.fileExists(atPath: url.path) else { return true }
-                return SecureLocalStorage.removeOwnerOnlyFile(at: url)
+                let previousURL = ReplyLabStore.previousFileURL(for: url)
+                let currentRemoved = FileManager.default.fileExists(atPath: url.path)
+                    ? SecureLocalStorage.removeOwnerOnlyFile(at: url)
+                    : true
+                let previousRemoved = FileManager.default.fileExists(atPath: previousURL.path)
+                    ? SecureLocalStorage.removeOwnerOnlyFile(at: previousURL)
+                    : true
+                return currentRemoved && previousRemoved
+            }
+        }
+
+        private func writePayloadLocked(
+            _ payload: Data,
+            to url: URL,
+            maximumFileBytes: Int64
+        ) -> Bool {
+            guard maximumFileBytes > 0, Int64(payload.count) <= maximumFileBytes else {
+                return false
+            }
+            let previousURL = ReplyLabStore.previousFileURL(for: url)
+            let currentSize = ReplyLabStore.regularFileSize(at: url)
+            if currentSize > 0, Int64(payload.count) > maximumFileBytes - currentSize {
+                guard SecureLocalStorage.replaceOwnerOnlyFile(at: previousURL, with: url) else {
+                    return false
+                }
+            }
+            guard SecureLocalStorage.ensureOwnerOnlyDirectory(at: url.deletingLastPathComponent()),
+                  var handle = SecureLocalStorage.openFileForAppending(at: url) else {
+                return false
+            }
+            var info = stat()
+            if fstat(handle.fileDescriptor, &info) == 0 {
+                let openSize = Int64(info.st_size)
+                if openSize > 0, Int64(payload.count) > maximumFileBytes - openSize {
+                    try? handle.close()
+                    guard SecureLocalStorage.replaceOwnerOnlyFile(at: previousURL, with: url),
+                          let rotatedHandle = SecureLocalStorage.openFileForAppending(at: url) else {
+                        return false
+                    }
+                    handle = rotatedHandle
+                    if fstat(handle.fileDescriptor, &info) == 0 {
+                        let freshSize = Int64(info.st_size)
+                        guard freshSize < maximumFileBytes,
+                              Int64(payload.count) <= maximumFileBytes - freshSize else {
+                            try? handle.close()
+                            return false
+                        }
+                    }
+                }
+            }
+            defer { try? handle.close() }
+            do {
+                try handle.write(contentsOf: payload)
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        private func pruneExpiredLocked(pathKey: String, now: Date) {
+            guard var entries = pendingOutcomes[pathKey] else { return }
+            entries.removeAll { now.timeIntervalSince($0.receivedAt) > ReplyLabStore.defaultPendingOutcomeTTLSeconds }
+            if entries.isEmpty {
+                pendingOutcomes.removeValue(forKey: pathKey)
+            } else {
+                pendingOutcomes[pathKey] = entries
             }
         }
 
@@ -180,7 +268,8 @@ actor ReplyLabStore {
             kind: RecordKind,
             to url: URL,
             maximumFileBytes: Int64,
-            expectedGeneration: UInt64?
+            expectedGeneration: UInt64?,
+            now: Date
         ) {
             lock.withLock {
                 let pathKey = key(for: url)
@@ -188,37 +277,50 @@ actor ReplyLabStore {
                     return
                 }
                 if case let .outcome(replyID) = kind {
-                    guard servedReplyIDs[pathKey]?.contains(replyID) == true else {
+                    if servedReplyIDs[pathKey]?.contains(replyID) != true {
+                        // Streaming Tier-1 replies can emit `.shown` or an early
+                        // accept before the host writes the terminal served line.
+                        // Buffer briefly in memory and flush only if the served
+                        // line arrives within the TTL.
+                        pruneExpiredLocked(pathKey: pathKey, now: now)
+                        var entries = pendingOutcomes[pathKey] ?? []
+                        entries.append(PendingOutcome(replyID: replyID, payload: payload, receivedAt: now))
+                        if entries.count > ReplyLabStore.defaultMaximumPendingOutcomes {
+                            entries.removeFirst(entries.count - ReplyLabStore.defaultMaximumPendingOutcomes)
+                        }
+                        pendingOutcomes[pathKey] = entries
                         return
                     }
                 }
-                let currentSize = ReplyLabStore.regularFileSize(at: url)
-                guard currentSize < maximumFileBytes,
-                      Int64(payload.count) <= maximumFileBytes - currentSize else {
-                    return
-                }
-                guard SecureLocalStorage.ensureOwnerOnlyDirectory(at: url.deletingLastPathComponent()),
-                      let handle = SecureLocalStorage.openFileForAppending(at: url) else {
-                    return
-                }
-                defer { try? handle.close() }
-                var info = stat()
-                if fstat(handle.fileDescriptor, &info) == 0 {
-                    let openSize = Int64(info.st_size)
-                    guard openSize < maximumFileBytes,
-                          Int64(payload.count) <= maximumFileBytes - openSize else {
-                        return
-                    }
-                }
-                do {
-                    try handle.write(contentsOf: payload)
-                } catch {
+                guard writePayloadLocked(payload, to: url, maximumFileBytes: maximumFileBytes) else {
                     return
                 }
                 if case let .served(replyID, maximumTrackedReplyIDs) = kind {
                     var tracked = servedReplyIDs[pathKey] ?? BoundedReplyIDSet()
                     tracked.insert(replyID, limit: maximumTrackedReplyIDs)
                     servedReplyIDs[pathKey] = tracked
+
+                    pruneExpiredLocked(pathKey: pathKey, now: now)
+                    if let entries = pendingOutcomes[pathKey] {
+                        var toFlush: [Data] = []
+                        var remaining: [PendingOutcome] = []
+                        remaining.reserveCapacity(entries.count)
+                        for entry in entries {
+                            if entry.replyID == replyID {
+                                toFlush.append(entry.payload)
+                            } else {
+                                remaining.append(entry)
+                            }
+                        }
+                        if remaining.isEmpty {
+                            pendingOutcomes.removeValue(forKey: pathKey)
+                        } else {
+                            pendingOutcomes[pathKey] = remaining
+                        }
+                        for bufferedPayload in toFlush {
+                            _ = writePayloadLocked(bufferedPayload, to: url, maximumFileBytes: maximumFileBytes)
+                        }
+                    }
                 }
             }
         }
@@ -278,8 +380,12 @@ actor ReplyLabStore {
         if let scene = record.scene { line["scene"] = Self.sceneObject(scene) }
         if let model = record.model { line["model"] = model }
         if let digest = record.configurationDigest { line["configurationDigest"] = digest }
-        if let prompt = record.prompt { line["prompt"] = Self.scrubbed(prompt, limit: Self.maximumPromptCharacters) }
-        if let raw = record.rawOutput { line["rawOutput"] = Self.scrubbed(raw, limit: Self.maximumRawOutputCharacters) }
+        if let prompt = record.prompt {
+            line["prompt"] = Self.scrubbed(prompt, limit: Self.maximumPromptCharacters, keep: .suffix)
+        }
+        if let raw = record.rawOutput {
+            line["rawOutput"] = Self.scrubbed(raw, limit: Self.maximumRawOutputCharacters, keep: .prefix)
+        }
         if let register = record.register { line["register"] = register }
         if let value = record.requestMilliseconds { line["requestMilliseconds"] = value }
         if let value = record.sceneWaitMilliseconds { line["sceneWaitMilliseconds"] = value }
@@ -330,8 +436,12 @@ actor ReplyLabStore {
         if let model = record.model { line["model"] = model }
         if let context = record.context { line["context"] = context }
         if let scene = record.scene { line["scene"] = Self.sceneObject(scene) }
-        if let prompt = record.prompt { line["prompt"] = Self.scrubbed(prompt, limit: Self.maximumPromptCharacters) }
-        if let raw = record.rawOutput { line["rawOutput"] = Self.scrubbed(raw, limit: Self.maximumRawOutputCharacters) }
+        if let prompt = record.prompt {
+            line["prompt"] = Self.scrubbed(prompt, limit: Self.maximumPromptCharacters, keep: .suffix)
+        }
+        if let raw = record.rawOutput {
+            line["rawOutput"] = Self.scrubbed(raw, limit: Self.maximumRawOutputCharacters, keep: .prefix)
+        }
         append(line, kind: .standalone, expectedGeneration: expectedGeneration)
     }
 
@@ -366,8 +476,17 @@ actor ReplyLabStore {
         return object
     }
 
-    private static func scrubbed(_ text: String, limit: Int) -> String {
-        SecretRules.scrub(String(text.suffix(limit)), config: .forPersistence).clean
+    private enum TruncationEdge {
+        case prefix
+        case suffix
+    }
+
+    private static func scrubbed(_ text: String, limit: Int, keep: TruncationEdge) -> String {
+        let bounded: Substring = switch keep {
+        case .prefix: text.prefix(limit)
+        case .suffix: text.suffix(limit)
+        }
+        return SecretRules.scrub(String(bounded), config: .forPersistence).clean
     }
 
     /// Actor-serialized deletion for this store's file.
@@ -382,8 +501,9 @@ actor ReplyLabStore {
         expectedGeneration: UInt64?
     ) {
         guard isEnabled() else { return }
+        let timestamp = now()
         var stamped = object
-        stamped["ts"] = timestampFormatter.string(from: now())
+        stamped["ts"] = timestampFormatter.string(from: timestamp)
         guard JSONSerialization.isValidJSONObject(stamped),
               let data = try? JSONSerialization.data(withJSONObject: stamped, options: [.sortedKeys]) else {
             return
@@ -393,7 +513,8 @@ actor ReplyLabStore {
             kind: kind,
             to: fileURL,
             maximumFileBytes: maximumFileBytes,
-            expectedGeneration: expectedGeneration
+            expectedGeneration: expectedGeneration,
+            now: timestamp
         )
     }
 
@@ -410,6 +531,8 @@ actor ReplyLabStore {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         profile: TildeProductProfile = .current
     ) -> Int64 {
-        regularFileSize(at: fileURL(homeDirectory: homeDirectory, profile: profile))
+        let currentURL = fileURL(homeDirectory: homeDirectory, profile: profile)
+        return regularFileSize(at: currentURL)
+            + regularFileSize(at: previousFileURL(for: currentURL))
     }
 }

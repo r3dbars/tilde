@@ -835,6 +835,74 @@ struct GhostInputControllerReplyLabLifecycleTests {
             #expect(events.isEmpty)
         }
     }
+
+    @Test("Local reply tracking requires matching echoed opportunityID and clears activeLocalReply on excluded fields")
+    func localReplyTrackingRequiresMatchingEchoedOpportunityIDAndClearsOnExcludedField() {
+        withReplyLabEnabled(true) {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+
+            let opportunityID = UUID()
+            let echoedResponse = GhostBrainResponse.suggestion(
+                "sounds good",
+                register: .chat,
+                source: .baseModel
+            ).stamped(opportunityID: opportunityID.uuidString, reason: .shown, generated: true)
+            #expect(GhostDecisionReceipt(echoedResponse).opportunityID == opportunityID.uuidString)
+            #expect(GhostDecisionReceipt.none.opportunityID == nil)
+
+            // Matching echoed opportunityID tracks activeLocalReply and reports .shown.
+            controller.noteReplyLabLocalShown(
+                answeredID: opportunityID,
+                echoedOpportunityID: opportunityID.uuidString,
+                source: .baseModel
+            )
+            #expect(controller.activeLocalReplyIDForTesting == opportunityID.uuidString)
+            #expect(events.map(\.kind) == [.shown])
+            #expect(events.first?.replyID == opportunityID.uuidString)
+
+            // Missing echoed opportunityID (e.g. speculative chained prefetch or dictionary guess) clears activeLocalReply.
+            controller.noteReplyLabLocalShown(
+                answeredID: UUID(),
+                echoedOpportunityID: nil,
+                source: .baseModel
+            )
+            #expect(controller.activeLocalReplyIDForTesting == nil)
+            #expect(events.count == 1)
+
+            // Re-establish a tracked local reply, then verify mismatched echoed ID clears it.
+            controller.noteReplyLabLocalShown(
+                answeredID: opportunityID,
+                echoedOpportunityID: opportunityID.uuidString,
+                source: .baseModel
+            )
+            #expect(controller.activeLocalReplyIDForTesting == opportunityID.uuidString)
+            controller.noteReplyLabLocalShown(
+                answeredID: opportunityID,
+                echoedOpportunityID: UUID().uuidString,
+                source: .baseModel
+            )
+            #expect(controller.activeLocalReplyIDForTesting == nil)
+            #expect(events.count == 2)
+
+            // Re-establish a tracked local reply, then verify outcome-excluded field clears it before returning.
+            controller.noteReplyLabLocalShown(
+                answeredID: opportunityID,
+                echoedOpportunityID: opportunityID.uuidString,
+                source: .baseModel
+            )
+            #expect(controller.activeLocalReplyIDForTesting == opportunityID.uuidString)
+            let excludedClient = FakeIMKTextInputClient(
+                bundleIdentifier: "com.1password.1password",
+                selection: NSRange(location: 0, length: 0),
+                text: ""
+            )
+            controller.recordOutcomeShownForTesting(excludedClient)
+            #expect(controller.activeLocalReplyIDForTesting == nil)
+            #expect(events.count == 3)
+        }
+    }
 }
 
 private final class FakeIMKTextInputClient: NSObject, IMKTextInput {

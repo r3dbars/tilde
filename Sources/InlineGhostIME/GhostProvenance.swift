@@ -33,6 +33,7 @@ struct GhostProvenance: Equatable, Sendable {
 /// response line. Missing fields mean an app older than the receipt; the
 /// keyboard then records only what it knows itself.
 struct GhostDecisionReceipt: Equatable, Sendable {
+    let opportunityID: String?
     let register: ContinuationRegister?
     let reason: SuggestionDecisionReason?
     let generated: Bool?
@@ -41,6 +42,7 @@ struct GhostDecisionReceipt: Equatable, Sendable {
     let configurationDigest: String?
 
     init(_ response: GhostBrainResponse) {
+        opportunityID = response.opportunityID
         register = response.register.flatMap(ContinuationRegister.init(rawValue:))
         reason = response.reason.flatMap(SuggestionDecisionReason.init(rawValue:))
         // A line that carried text was generated whatever an older app
@@ -53,11 +55,13 @@ struct GhostDecisionReceipt: Equatable, Sendable {
 
     /// The keyboard's own verdicts carry no app fields.
     static let none = GhostDecisionReceipt(
+        opportunityID: nil,
         register: nil, reason: nil, generated: nil,
         generatorMilliseconds: nil, firstStableWordMilliseconds: nil, configurationDigest: nil
     )
 
     private init(
+        opportunityID: String?,
         register: ContinuationRegister?,
         reason: SuggestionDecisionReason?,
         generated: Bool?,
@@ -65,6 +69,7 @@ struct GhostDecisionReceipt: Equatable, Sendable {
         firstStableWordMilliseconds: Int?,
         configurationDigest: String?
     ) {
+        self.opportunityID = opportunityID
         self.register = register
         self.reason = reason
         self.generated = generated

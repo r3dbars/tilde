@@ -981,7 +981,10 @@ final class GhostInputController: IMKInputController {
 
     private func recordOutcomeShown(_ client: IMKTextInput) {
         let field = fieldSnapshot(client)
-        guard !Self.isOutcomeExcluded(bundleIdentifier: field.bundleIdentifier) else { return }
+        guard !Self.isOutcomeExcluded(bundleIdentifier: field.bundleIdentifier) else {
+            activeLocalReply = nil
+            return
+        }
         let context = contextBeforeCaret(client, selection: field.selection)
         // The receipt travels with the presentation that produced this
         // `.shown`; a mismatch can only mean a ghost the reducer showed
@@ -997,7 +1000,11 @@ final class GhostInputController: IMKInputController {
             open.ticket == state.visibleTicket ? open : nil
         }
         if answered != nil { openOpportunity = nil }
-        noteReplyLabLocalShown(answeredID: answered?.id, source: provenance.source)
+        noteReplyLabLocalShown(
+            answeredID: answered?.id,
+            echoedOpportunityID: provenance.receipt?.opportunityID,
+            source: provenance.source
+        )
         GhostOutcomeLedger.noteShown(
             opportunityID: answered?.id,
             sessionIdentifier: suggestionSessionIdentifier,
@@ -1013,18 +1020,26 @@ final class GhostInputController: IMKInputController {
         )
     }
 
-    /// Starts tracking a Tier-1 local suggestion for Reply Lab when the shown
-    /// ghost answers the opportunity whose UUID the request carried. Cloud
-    /// replies are tracked by `finalizeCloudReplyPresentation` instead.
-    private func noteReplyLabLocalShown(answeredID: UUID?, source: TextFreeCandidateSource) {
+    /// Starts tracking a Tier-1 local suggestion for Reply Lab only when the
+    /// presented response echoed back the answered opportunity UUID (excluding
+    /// speculative/chained prefetches without an opportunity ID, dictionary
+    /// guesses, and cloud replies). Cloud replies are tracked by
+    /// `finalizeCloudReplyPresentation` instead.
+    func noteReplyLabLocalShown(
+        answeredID: UUID?,
+        echoedOpportunityID: String?,
+        source: TextFreeCandidateSource
+    ) {
         guard ServedConfiguration.replyLabEnabled,
               source != .cloudPause,
-              let answeredID else {
+              let answeredID,
+              let echoedOpportunityID,
+              echoedOpportunityID == answeredID.uuidString else {
             activeLocalReply = nil
             return
         }
-        activeLocalReply = ActiveLocalReply(replyID: answeredID.uuidString, shownAt: Date())
-        reportCloudReplyOutcome(.shown, replyID: answeredID.uuidString)
+        activeLocalReply = ActiveLocalReply(replyID: echoedOpportunityID, shownAt: Date())
+        reportCloudReplyOutcome(.shown, replyID: echoedOpportunityID)
     }
 
     /// Whether a model request may go out from `context`, and the boundary
@@ -3000,6 +3015,10 @@ final class GhostInputController: IMKInputController {
 
     func appendFallbackForTesting(_ text: String, client: IMKTextInput) {
         appendFallback(text, for: client)
+    }
+
+    func recordOutcomeShownForTesting(_ client: IMKTextInput) {
+        recordOutcomeShown(client)
     }
 
     /// A sent message only counts toward a reply's outcome when it is sent

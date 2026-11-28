@@ -524,6 +524,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 return
             }
             self.onCompletionActivity?()
+            let replyLabGeneration = self.replyLabGenerationProvider?()
             guard await self.runtime.isReadyForCompletion() else {
                 _ = self.writeStamped(
                     GhostBrainResponse.unavailable.stamped(
@@ -858,7 +859,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                         register: register,
                         generatorMilliseconds: replyLabLocal.generatorMilliseconds,
                         firstStableWordMilliseconds: replyLabLocal.firstStableWordMilliseconds,
-                        requestMilliseconds: Self.milliseconds(since: requestStartedAt)
+                        requestMilliseconds: Self.milliseconds(since: requestStartedAt),
+                        expectedGeneration: replyLabGeneration
                     )
                 }
             }
@@ -900,6 +902,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
 
     final class CloudPauseFunnelTrace: @unchecked Sendable {
         let startedAt = ProcessInfo.processInfo.systemUptime
+        let replyLabGeneration: UInt64?
         var stage = "none"
         var origin = "none"
         var sceneWaitMilliseconds: Int?
@@ -912,6 +915,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
         var scene: ScreenScene.Scene?
         var turn: CloudPauseTurnTrace?
         var generatorMilliseconds: Int?
+
+        init(replyLabGeneration: UInt64? = nil) {
+            self.replyLabGeneration = replyLabGeneration
+        }
     }
 
     private func recordCloudPauseFunnel(kind: GhostBrainRequestKind, trace: CloudPauseFunnelTrace) {
@@ -964,7 +971,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         // One privacy-safe `cloud-pause-funnel` line per Tier-2 request: the
         // last gate reached, where the reply came from, and how long focus
         // settling and the whole request took. Fixed tokens and integers only.
-        let trace = CloudPauseFunnelTrace()
+        let trace = CloudPauseFunnelTrace(replyLabGeneration: replyLabGenerationProvider?())
         if let app = completionRequest.app, PersonalHistoryEvent.validBundleIdentifier(app) {
             trace.app = app
         }
@@ -1409,7 +1416,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
            let replyLabServedRecorder,
            let replyID = opportunityID,
            UUID(uuidString: replyID) != nil {
-            let expectedGeneration = replyLabGenerationProvider?()
+            let expectedGeneration = trace.replyLabGeneration
             var record = ReplyLabServedRecord(
                 replyID: replyID,
                 app: appBundle,
@@ -1716,10 +1723,57 @@ final class GhostBrainServerHost: @unchecked Sendable {
         )
     }
 
+    /// True when `text` contains only decimal digits and whitespace (e.g. a
+    /// one-time code), which must never be recorded as a `.message`.
+    static func isDigitsAndWhitespaceOnly(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        return trimmed.unicodeScalars.allSatisfy {
+            CharacterSet.decimalDigits.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0)
+        }
+    }
+
+    private static func normalizedMessageText(_ text: String) -> String {
+        text
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    /// The `.message` scene is read 150–600 ms after Return, so the just-sent
+    /// message can already appear as the newest `.selfSpeaker` turn. Drop that
+    /// trailing turn when its normalized text matches `sentText` (exact,
+    /// prefix, or suffix, case/whitespace-insensitive).
+    static func strippingEchoedSentTurn(
+        from scene: ScreenScene.Scene?,
+        sentText: String
+    ) -> ScreenScene.Scene? {
+        guard let scene,
+              let last = scene.conversationTurns.last,
+              last.speaker == .selfSpeaker else {
+            return scene
+        }
+        let normalizedLast = normalizedMessageText(last.text)
+        let normalizedSent = normalizedMessageText(sentText)
+        guard !normalizedLast.isEmpty, !normalizedSent.isEmpty else { return scene }
+        let matches = normalizedLast == normalizedSent
+            || normalizedSent.hasPrefix(normalizedLast)
+            || normalizedSent.hasSuffix(normalizedLast)
+            || normalizedLast.hasPrefix(normalizedSent)
+            || normalizedLast.hasSuffix(normalizedSent)
+        guard matches else { return scene }
+        return ScreenScene.Scene(
+            mode: scene.mode,
+            conversationTurns: Array(scene.conversationTurns.dropLast()),
+            referenceSnippets: scene.referenceSnippets,
+            windowTitle: scene.windowTitle
+        )
+    }
+
     /// Routes one keyboard outcome to Reply Lab. `.message` events (a sent
-    /// message, with or without help) are recorded with the scrubbed scene
-    /// Screen Memory currently holds for that app, and never for an excluded
-    /// app, under Secure Input, or beside a sensitive scene.
+    /// message, with or without help) are recorded only for chat/email apps or
+    /// `.replying` scenes, never for digits-only codes, excluded apps, Secure
+    /// Input, or sensitive scenes.
     func recordReplyOutcome(_ event: ReplyOutcomeEvent) async {
         guard isReplyLabEnabled else { return }
         let expectedGeneration = replyLabGenerationProvider?()
@@ -1729,18 +1783,25 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
         guard let replyLabMessageRecorder,
               let app = event.app,
-              !secureEventInputChecker() else { return }
+              let sentText = event.sentText,
+              !secureEventInputChecker(),
+              !Self.isDigitsAndWhitespaceOnly(sentText) else { return }
         let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
         guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: configuredExcludedApps) else { return }
         let scene = await sceneProvider?(app, "", nil, nil)
+        let register = ContinuationRegister.from(bundleIdentifier: app)
+        guard register == .chat || register == .email || scene?.mode == .replying else { return }
         guard !SensitiveScenePolicy.isSensitive(scene: scene) else { return }
         let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: .forPersistence)
-        await replyLabMessageRecorder(event, scrubbedScene, expectedGeneration)
+        let scrubbedSentText = SecretRules.scrub(sentText, config: .forPersistence).clean
+        let cleanedScene = Self.strippingEchoedSentTurn(from: scrubbedScene, sentText: scrubbedSentText)
+        await replyLabMessageRecorder(event, cleanedScene, expectedGeneration)
     }
 
     /// Records one Tier-1 suggestion that reached the keyboard. Same gates as
-    /// every other Reply Lab line; the context is scrubbed here.
-    private func recordLocalServed(
+    /// every other Reply Lab line; scrubbing runs on the detached utility task
+    /// so the request task does no extra work. `internal` for host-level tests.
+    func recordLocalServed(
         opportunityID: String?,
         app: String?,
         context: String,
@@ -1750,7 +1811,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
         register: ContinuationRegister,
         generatorMilliseconds: Int?,
         firstStableWordMilliseconds: Int?,
-        requestMilliseconds: Int
+        requestMilliseconds: Int,
+        expectedGeneration: UInt64? = nil
     ) {
         guard isReplyLabEnabled,
               let replyLabServedRecorder,
@@ -1760,33 +1822,46 @@ final class GhostBrainServerHost: @unchecked Sendable {
               !SensitiveScenePolicy.isSensitive(scene: scene) else { return }
         let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
         guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: configuredExcludedApps) else { return }
-        let expectedGeneration = replyLabGenerationProvider?()
-        var record = ReplyLabServedRecord(
-            replyID: replyID,
-            app: app,
-            kind: .standard,
-            origin: .live,
-            generatorMilliseconds: generatorMilliseconds ?? 0,
-            scene: CloudPausePolicy.scrubScene(scene, config: .forPersistence),
-            context: SecretRules.scrub(context, config: .forPersistence).clean,
-            reply: SecretRules.scrub(text, config: .forPersistence).clean
-        )
-        record.source = source == nil ? "local" : "personal"
-        record.model = configuration.generator.modelIdentifier
-        record.configurationDigest = configuration.digestSHA256
-        record.register = register.rawValue
-        record.requestMilliseconds = requestMilliseconds
-        record.firstStableWordMilliseconds = firstStableWordMilliseconds
+        let generation = expectedGeneration ?? replyLabGenerationProvider?()
+        let sourceLabel = source.map { $0 == .base ? "local" : $0.rawValue } ?? "local"
+        let model = configuration.generator.modelIdentifier
+        let digest = configuration.digestSHA256
+        let registerRaw = register.rawValue
         Task.detached(priority: .utility) {
-            await replyLabServedRecorder(record, expectedGeneration)
+            var record = ReplyLabServedRecord(
+                replyID: replyID,
+                app: app,
+                kind: .standard,
+                origin: .live,
+                generatorMilliseconds: generatorMilliseconds ?? 0,
+                scene: CloudPausePolicy.scrubScene(scene, config: .forPersistence),
+                context: SecretRules.scrub(context, config: .forPersistence).clean,
+                reply: SecretRules.scrub(text, config: .forPersistence).clean
+            )
+            record.source = sourceLabel
+            record.model = model
+            record.configurationDigest = digest
+            record.register = registerRaw
+            record.requestMilliseconds = requestMilliseconds
+            record.firstStableWordMilliseconds = firstStableWordMilliseconds
+            await replyLabServedRecorder(record, generation)
         }
     }
 
-    /// Stages whose attempts are never written: nothing was tried, the writer
-    /// moved on, or a privacy gate closed (never record those apps/moments).
-    private static let replyLabUnrecordedStages: Set<String> = [
-        "none", "served", "cancelled", "off", "paused", "secure-input",
-        "excluded-app", "empty-context", "target-missing",
+    /// Allowlist of non-served Tier-2 stages that may be recorded to Reply
+    /// Lab. Privacy, sensitivity, and suppression stages (`scene-sensitive`,
+    /// `scene-suppressed`, `secure-input`, `excluded-app`, `off`, `paused`,
+    /// `cancelled`, `served`, `none`, `empty-context`, `target-missing`) are
+    /// never recorded.
+    private static let replyLabRecordableAttemptStages: Set<String> = [
+        "provider-empty",
+        "cleaned-empty",
+        "scene-echo",
+        "unsupported-fact",
+        "redaction-leak",
+        "scene-not-actionable",
+        "scene-missing",
+        "target-changed",
     ]
 
     /// Records one Tier-2 attempt that showed nothing, with text only when it
@@ -1799,12 +1874,12 @@ final class GhostBrainServerHost: @unchecked Sendable {
         guard isReplyLabEnabled,
               let replyLabAttemptRecorder,
               let app = trace.app,
-              !Self.replyLabUnrecordedStages.contains(trace.stage),
+              Self.replyLabRecordableAttemptStages.contains(trace.stage),
               !secureEventInputChecker() else { return }
         let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
         guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: configuredExcludedApps) else { return }
         let attemptID = opportunityID.flatMap { UUID(uuidString: $0) != nil ? $0 : nil } ?? UUID().uuidString
-        let expectedGeneration = replyLabGenerationProvider?()
+        let expectedGeneration = trace.replyLabGeneration
         var record = ReplyLabAttemptRecord(
             attemptID: attemptID,
             app: app,

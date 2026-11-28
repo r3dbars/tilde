@@ -184,7 +184,9 @@ resolve URL; it must never include user text or screen content.
   external model download/verification/lifecycle, input-method installation,
   menu, and redacted diagnostics. It is the only owner of persistent Personal
   History; ordinary completion requests and unaccepted model responses remain
-  memory-only.
+  memory-only, except when the owner explicitly turns on the local-only Reply
+  Lab answer key (`ReplyLabCaptureEnabled`, strictly OFF by default) defined
+  above.
 - `Sources/TildeLabKit`, `Sources/TildeLab`, `Sources/TildeLabCLI`, and
   `Sources/TildeLabRunner` are development-only. They may depend on
   `TildeCore`; `TildeApp` and `InlineGhostIME` must never depend on them.
