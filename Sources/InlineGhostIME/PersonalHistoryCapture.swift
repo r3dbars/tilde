@@ -10,7 +10,7 @@ final class PersonalHistoryCapture: @unchecked Sendable {
 
     private static let defaultMaximumBufferedEvents = 192
     private static let maximumDiscardedStreams = 192
-    private static let flushDelay: TimeInterval = 0.75
+    static let defaultFlushDelay: TimeInterval = 0.75
     private static let retryDelay: TimeInterval = 5
 
     private let queue = DispatchQueue(label: "bar.r3d.inputmethod.personal-history", qos: .utility)
@@ -19,6 +19,7 @@ final class PersonalHistoryCapture: @unchecked Sendable {
     private let now: @Sendable () -> Date
     private let sender: @Sendable ([PersonalHistoryEvent]) async -> GhostBrainResponse
     private let maximumBufferedEvents: Int
+    private let flushDelay: TimeInterval
     private var pending: [PersonalHistoryEvent] = []
     private var scheduledFlush: DispatchWorkItem?
     private var sending = false
@@ -28,6 +29,7 @@ final class PersonalHistoryCapture: @unchecked Sendable {
     private var discardedStreamOrder: [StreamIdentity] = []
     private var discardedSessionIdentifiers: Set<String> = []
     private var discardedSessionIdentifierOrder: [String] = []
+    private var heldSessionIdentifiers: Set<String> = []
 
     struct Permit: Sendable {
         let appBundleIdentifier: String
@@ -61,6 +63,7 @@ final class PersonalHistoryCapture: @unchecked Sendable {
         defaults: UserDefaults = .standard,
         now: @escaping @Sendable () -> Date = { Date() },
         maximumBufferedEvents: Int = PersonalHistoryCapture.defaultMaximumBufferedEvents,
+        flushDelay: TimeInterval = PersonalHistoryCapture.defaultFlushDelay,
         sender: @escaping @Sendable ([PersonalHistoryEvent]) async -> GhostBrainResponse = {
             await GhostBrainClient.recordPersonalHistory($0)
         }
@@ -68,6 +71,7 @@ final class PersonalHistoryCapture: @unchecked Sendable {
         self.defaults = defaults
         self.now = now
         self.maximumBufferedEvents = max(1, maximumBufferedEvents)
+        self.flushDelay = max(0, flushDelay)
         self.sender = sender
     }
 
@@ -153,6 +157,7 @@ final class PersonalHistoryCapture: @unchecked Sendable {
                   }) {
                 let stream = StreamIdentity(pending[index])
                 discard(stream)
+                heldSessionIdentifiers.remove(stream.sessionIdentifier)
                 pending.removeAll {
                     StreamIdentity($0) == stream
                         && !attemptedEventIDs.contains($0.id)
@@ -160,11 +165,13 @@ final class PersonalHistoryCapture: @unchecked Sendable {
             }
             retainAttemptedIDsStillPending()
         }
-        scheduleFlush(after: Self.flushDelay)
+        if !heldSessionIdentifiers.contains(event.sessionIdentifier) {
+            scheduleFlush(after: flushDelay)
+        }
     }
 
     func flush() {
-        queue.async { [self] in scheduleFlush(after: 0) }
+        queue.async { [self] in scheduleFlushIfUnheldPending(after: 0) }
     }
 
     func flushAndWait() async {
@@ -179,6 +186,96 @@ final class PersonalHistoryCapture: @unchecked Sendable {
         }
     }
 
+    /// Holds back flushing buffered events for `sessionIdentifier` while a
+    /// pending `@@` instructed-reply command is being typed so a pause longer
+    /// than `flushDelay` inside the command never persists command keystrokes.
+    func holdSegment(sessionIdentifier: String) {
+        guard !sessionIdentifier.isEmpty else { return }
+        queue.async { [self] in
+            heldSessionIdentifiers.insert(sessionIdentifier)
+            if !hasUnheldPendingEvents() {
+                scheduledFlush?.cancel()
+                scheduledFlush = nil
+            }
+        }
+    }
+
+    /// Releases a held segment (for example when a pending `@@` prefix is
+    /// abandoned or stops looking like a valid command) so any buffered
+    /// writing can flush normally.
+    func releaseSegmentHold(sessionIdentifier: String) {
+        guard !sessionIdentifier.isEmpty else { return }
+        queue.async { [self] in
+            guard heldSessionIdentifiers.remove(sessionIdentifier) != nil else { return }
+            scheduleFlushIfUnheldPending(after: flushDelay)
+        }
+    }
+
+    /// Discards only the trailing `@@ …` command portion from buffered events
+    /// belonging to `sessionIdentifier` when the buffered tail matches
+    /// `suffix`, preserving any earlier draft text in that segment and
+    /// releasing its hold. If the buffered tail does not match `suffix` (for
+    /// example after an edit that broke continuity), falls back to discarding
+    /// the entire segment so command keystrokes can never become
+    /// personalization data or voice examples.
+    func discardCommandSuffix(_ suffix: String, sessionIdentifier: String) {
+        guard !sessionIdentifier.isEmpty else { return }
+        queue.async { [self] in
+            heldSessionIdentifiers.remove(sessionIdentifier)
+            let indices = pending.indices.filter {
+                pending[$0].sessionIdentifier == sessionIdentifier
+                    && !attemptedEventIDs.contains(pending[$0].id)
+            }
+            guard !suffix.isEmpty, !indices.isEmpty else {
+                discardSegmentOnQueue(sessionIdentifier: sessionIdentifier)
+                return
+            }
+            let combined = indices.map { pending[$0].text }.joined()
+            guard combined.hasSuffix(suffix) else {
+                discardSegmentOnQueue(sessionIdentifier: sessionIdentifier)
+                return
+            }
+            var remainingToTrim = suffix.count
+            var indicesToRemove: [Int] = []
+            for idx in indices.reversed() {
+                guard remainingToTrim > 0 else { break }
+                let event = pending[idx]
+                let count = event.text.count
+                if count <= remainingToTrim {
+                    indicesToRemove.append(idx)
+                    remainingToTrim -= count
+                } else {
+                    let trimmedText = String(event.text.dropLast(remainingToTrim))
+                    if let replacement = PersonalHistoryEvent(
+                        id: event.id,
+                        timestampMilliseconds: event.timestampMilliseconds,
+                        historyIdentifier: event.historyIdentifier,
+                        consentIdentifier: event.consentIdentifier,
+                        sessionIdentifier: event.sessionIdentifier,
+                        appBundleIdentifier: event.appBundleIdentifier,
+                        source: event.source,
+                        text: trimmedText
+                    ) {
+                        pending[idx] = replacement
+                    } else {
+                        indicesToRemove.append(idx)
+                    }
+                    remainingToTrim = 0
+                }
+            }
+            for idx in indicesToRemove.sorted(by: >) {
+                pending.remove(at: idx)
+            }
+            retainAttemptedIDsStillPending()
+            if hasUnheldPendingEvents() {
+                scheduleFlush(after: flushDelay)
+            } else {
+                scheduledFlush?.cancel()
+                scheduledFlush = nil
+            }
+        }
+    }
+
     /// Drops any unattempted buffered events belonging to `sessionIdentifier`
     /// and prevents late events for that segment from being enqueued (for
     /// example, `@@ <instruction>` keystrokes that started an instructed reply
@@ -186,28 +283,33 @@ final class PersonalHistoryCapture: @unchecked Sendable {
     func discardSegment(sessionIdentifier: String) {
         guard !sessionIdentifier.isEmpty else { return }
         queue.async { [self] in
-            let streams = Set(
-                pending
-                    .filter { $0.sessionIdentifier == sessionIdentifier }
-                    .map(StreamIdentity.init)
-            )
-            for stream in streams {
-                discard(stream)
+            discardSegmentOnQueue(sessionIdentifier: sessionIdentifier)
+        }
+    }
+
+    private func discardSegmentOnQueue(sessionIdentifier: String) {
+        heldSessionIdentifiers.remove(sessionIdentifier)
+        let streams = Set(
+            pending
+                .filter { $0.sessionIdentifier == sessionIdentifier }
+                .map(StreamIdentity.init)
+        )
+        for stream in streams {
+            discard(stream)
+        }
+        if discardedSessionIdentifiers.insert(sessionIdentifier).inserted {
+            if discardedSessionIdentifierOrder.count == Self.maximumDiscardedStreams {
+                discardedSessionIdentifiers.remove(discardedSessionIdentifierOrder.removeFirst())
             }
-            if discardedSessionIdentifiers.insert(sessionIdentifier).inserted {
-                if discardedSessionIdentifierOrder.count == Self.maximumDiscardedStreams {
-                    discardedSessionIdentifiers.remove(discardedSessionIdentifierOrder.removeFirst())
-                }
-                discardedSessionIdentifierOrder.append(sessionIdentifier)
-            }
-            pending.removeAll {
-                $0.sessionIdentifier == sessionIdentifier && !attemptedEventIDs.contains($0.id)
-            }
-            retainAttemptedIDsStillPending()
-            if pending.isEmpty {
-                scheduledFlush?.cancel()
-                scheduledFlush = nil
-            }
+            discardedSessionIdentifierOrder.append(sessionIdentifier)
+        }
+        pending.removeAll {
+            $0.sessionIdentifier == sessionIdentifier && !attemptedEventIDs.contains($0.id)
+        }
+        retainAttemptedIDsStillPending()
+        if !hasUnheldPendingEvents() {
+            scheduledFlush?.cancel()
+            scheduledFlush = nil
         }
     }
 
@@ -221,11 +323,21 @@ final class PersonalHistoryCapture: @unchecked Sendable {
             discardedStreamOrder.removeAll(keepingCapacity: true)
             discardedSessionIdentifiers.removeAll(keepingCapacity: true)
             discardedSessionIdentifierOrder.removeAll(keepingCapacity: true)
+            heldSessionIdentifiers.removeAll(keepingCapacity: true)
         }
     }
 
+    private func hasUnheldPendingEvents() -> Bool {
+        pending.contains { !heldSessionIdentifiers.contains($0.sessionIdentifier) }
+    }
+
+    private func scheduleFlushIfUnheldPending(after delay: TimeInterval) {
+        guard hasUnheldPendingEvents() else { return }
+        scheduleFlush(after: delay)
+    }
+
     private func scheduleFlush(after delay: TimeInterval) {
-        guard !pending.isEmpty else { return }
+        guard hasUnheldPendingEvents() else { return }
         scheduledFlush?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.sendNextBatch() }
         scheduledFlush = work
@@ -243,6 +355,7 @@ final class PersonalHistoryCapture: @unchecked Sendable {
               ) else {
             pending.removeAll(keepingCapacity: true)
             attemptedEventIDs.removeAll(keepingCapacity: true)
+            heldSessionIdentifiers.removeAll(keepingCapacity: true)
             return
         }
         let excluded = Set(defaults.stringArray(
@@ -254,17 +367,21 @@ final class PersonalHistoryCapture: @unchecked Sendable {
                 || excluded.contains($0.appBundleIdentifier)
         }
         retainAttemptedIDsStillPending()
-        guard !pending.isEmpty else { return }
+        let sendable = pending.filter { !heldSessionIdentifiers.contains($0.sessionIdentifier) }
+        guard !sendable.isEmpty else { return }
         sending = true
-        var batch = PersonalHistoryEvent.boundedBatchPrefix(pending)
+        var batch = PersonalHistoryEvent.boundedBatchPrefix(sendable)
         while !batch.isEmpty, !GhostBrainClient.personalHistoryPayloadFits(batch) {
             batch.removeLast()
         }
         guard !batch.isEmpty else {
-            pending.removeFirst()
+            if let oversized = sendable.first,
+               let index = pending.firstIndex(where: { $0.id == oversized.id }) {
+                pending.remove(at: index)
+            }
             retainAttemptedIDsStillPending()
             sending = false
-            scheduleFlush(after: pending.isEmpty ? 0 : Self.flushDelay)
+            scheduleFlushIfUnheldPending(after: flushDelay)
             return
         }
         let sentIDs = Set(batch.map(\.id))
@@ -279,9 +396,9 @@ final class PersonalHistoryCapture: @unchecked Sendable {
                 if response == .recorded {
                     pending.removeAll { sentIDs.contains($0.id) }
                     attemptedEventIDs.subtract(sentIDs)
-                    scheduleFlush(after: pending.isEmpty ? 0 : Self.flushDelay)
+                    scheduleFlushIfUnheldPending(after: flushDelay)
                 } else {
-                    scheduleFlush(after: Self.retryDelay)
+                    scheduleFlushIfUnheldPending(after: Self.retryDelay)
                 }
                 resumeSendWaiters()
             }

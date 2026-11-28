@@ -169,4 +169,88 @@ extension GhostBrainWireTests {
         #expect(decoded.instruction == nil)
         #expect(decoded.hasValidInstructionForKind)
     }
+
+    @Test("Instructed-reply draft cap keeps multibyte requests under maximumWireBytes and trims at a word boundary")
+    func fittedInstructedReplyDraftMultibyteCap() throws {
+        let app = "com.apple.MobileSMS"
+        let session = UUID().uuidString
+        let replyID = UUID().uuidString
+
+        // Short draft passes through untouched.
+        let short = GhostBrainRequest.fittedInstructedReplyDraft(
+            "Hey Maya, ",
+            instruction: "say thursday works",
+            app: app,
+            fieldSessionIdentifier: session,
+            opportunityID: replyID
+        )
+        #expect(short == "Hey Maya, ")
+
+        // Heavy multibyte draft (multi-scalar family emoji = 25 UTF-8 bytes per
+        // Character) + multibyte instruction: raw JSON exceeds 16 KiB even
+        // though character count <= 3,000.
+        let word = "👨‍👩‍👧‍👦計画 " // 4 Characters, 32 UTF-8 bytes per word
+        let heavyDraft = String(repeating: word, count: 600) + "tailnote "
+        #expect(heavyDraft.count <= GhostBrainRequest.maximumContextCharacters)
+        let heavyInstruction = String(repeating: "返信テスト🌟", count: 140)
+        #expect(heavyInstruction.count <= GhostBrainRequest.maximumInstructionCharacters)
+
+        let rawRequest = GhostBrainRequest(
+            context: heavyDraft,
+            app: app,
+            fieldSessionIdentifier: session,
+            opportunityID: replyID,
+            requestKind: .instructedReply,
+            instruction: heavyInstruction
+        )
+        let rawBytes = try JSONEncoder().encode(rawRequest).count + 1
+        #expect(rawBytes > GhostBrainRequest.maximumWireBytes)
+
+        let fitted = GhostBrainRequest.fittedInstructedReplyDraft(
+            heavyDraft,
+            instruction: heavyInstruction,
+            app: app,
+            fieldSessionIdentifier: session,
+            opportunityID: replyID
+        )
+        #expect(!fitted.isEmpty)
+        #expect(fitted.hasSuffix("tailnote "))
+        // Trimmed from the front at a word boundary (starts with full word, never mid-word).
+        #expect(fitted.hasPrefix(word) || fitted == "tailnote ")
+        #expect(fitted.count <= GhostBrainRequest.maximumContextCharacters)
+
+        let fittedRequest = GhostBrainRequest(
+            context: fitted,
+            app: app,
+            fieldSessionIdentifier: session,
+            opportunityID: replyID,
+            requestKind: .instructedReply,
+            instruction: heavyInstruction
+        )
+        let fittedBytes = try JSONEncoder().encode(fittedRequest).count + 1
+        #expect(fittedBytes <= GhostBrainRequest.maximumWireBytes)
+
+        // Unspaced multibyte draft (continuous multi-scalar emoji) still trims cleanly without going empty.
+        let unspaced = String(repeating: "👨‍👩‍👧‍👦", count: 800)
+        let fittedUnspaced = GhostBrainRequest.fittedInstructedReplyDraft(
+            unspaced,
+            instruction: heavyInstruction,
+            app: app,
+            fieldSessionIdentifier: session,
+            opportunityID: replyID
+        )
+        #expect(!fittedUnspaced.isEmpty)
+        #expect(unspaced.hasSuffix(fittedUnspaced))
+        let unspacedBytes = try JSONEncoder().encode(
+            GhostBrainRequest(
+                context: fittedUnspaced,
+                app: app,
+                fieldSessionIdentifier: session,
+                opportunityID: replyID,
+                requestKind: .instructedReply,
+                instruction: heavyInstruction
+            )
+        ).count + 1
+        #expect(unspacedBytes <= GhostBrainRequest.maximumWireBytes)
+    }
 }

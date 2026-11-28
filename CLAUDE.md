@@ -40,19 +40,23 @@ CLI child runs at a time (teardown is serialized before starting a replacement).
 **Instructed replies:** with Cloud Pause ON, typing `@@ <instruction>` and a
 plain Return is an explicit, user-invoked Cloud Pause request; the instruction
 is sent with the same scrubbing as text before cursor (plus the draft before
-`@@` and the usual gated sources; a sensitive scene is dropped, not sent), a
-marked spinner stands in for the command, and the finished message is inserted
-as real text via IMKit only at a verified anchor, never sent; any other ending
-(including Secure Input) restores the exact command at a verified anchor (or
-an empty caret at the command's location outside Secure Input) and otherwise
-drops the write and logs `"lost"`; never read ahead or cached. **Rich context**
-(`CloudPauseSendsRichContext`, owner opt-in, OFF by default, effective only
-with Cloud Pause ON): every cloud prompt surface is scrubbed with
+`@@` and the usual gated sources; a sensitive scene is dropped, not sent), the
+command stays untouched while a marked spinner renders after it at the caret,
+and once ready the verified command (plus any committed spinner frame) is
+replaced with the finished message as real text via IMKit `insertText`, never
+sent (logging `"replacement-ignored"` without inserting again if the host
+ignores `replacementRange`, or clearing only marked spinner text and logging
+`"lost"` if verification fails); any other ending (including Secure Input,
+which also swallows Return) simply removes the spinner without rewriting the
+command or touching a non-empty selection; never read ahead or cached. **Rich
+context** (`CloudPauseSendsRichContext`, owner opt-in, OFF by default, effective
+only with Cloud Pause ON): every cloud prompt surface is scrubbed with
 `SecretRules.ScrubConfig.forPromptContext` and local paths are kept, so
 structured secrets (card numbers, IBANs, SSNs, API-key shapes, JWTs, and PEM
 keys) are still removed while emails, phone numbers, names, window titles,
-and local paths may be sent; toggling it wipes the read-ahead cache; OFF is
-exactly today's scrubbing.
+and local paths may be sent; toggling it lazily wipes the read-ahead cache on
+the next request so replies are never served across modes; OFF is exactly
+today's scrubbing.
 **OpenAI Codex (`codex app-server`)** runs in a dedicated Tilde-owned `0700`
 `CODEX_HOME` (minimal `config.toml`, `history.persistence = "none"`, zero MCP
 servers, interactive/agentic tools and features disabled) and private `0700`

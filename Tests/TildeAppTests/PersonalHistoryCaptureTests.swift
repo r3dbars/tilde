@@ -170,6 +170,105 @@ struct PersonalHistoryCaptureTests {
         #expect(events.first?.text == "kept text")
     }
 
+    @Test("Held segment does not flush past flushDelay, and discardCommandSuffix strips only the @@ portion while keeping the draft")
+    func holdSegmentAndDiscardCommandSuffix() async throws {
+        let fixture = Fixture(flushDelay: 0.04)
+        fixture.enable()
+        let permit = fixture.capture.permit(
+            appBundleIdentifier: "com.example.Editor",
+            secureInput: false
+        )!
+
+        // Draft before `@@`, then hold once boundary `@@` is typed.
+        fixture.capture.record(
+            text: "Hey Maya, ",
+            source: .typed,
+            sessionIdentifier: "seg-cmd",
+            permit: permit
+        )
+        fixture.capture.holdSegment(sessionIdentifier: "seg-cmd")
+        fixture.capture.record(
+            text: "@@ tell her",
+            source: .typed,
+            sessionIdentifier: "seg-cmd",
+            permit: permit
+        )
+        // An unrelated unheld segment still flushes on time.
+        fixture.capture.record(
+            text: "other note",
+            source: .typed,
+            sessionIdentifier: "seg-other",
+            permit: permit
+        )
+
+        // Wait well past flushDelay: only the unheld segment may flush; the held command segment must stay buffered.
+        try await Task.sleep(for: .milliseconds(100))
+        let midEvents = await fixture.sink.events
+        #expect(midEvents.map(\.sessionIdentifier) == ["seg-other"])
+
+        // Finish typing the instruction and start the command: discard only the `@@ …` suffix.
+        fixture.capture.record(
+            text: " yes",
+            source: .typed,
+            sessionIdentifier: "seg-cmd",
+            permit: permit
+        )
+        fixture.capture.discardCommandSuffix("@@ tell her yes", sessionIdentifier: "seg-cmd")
+        await fixture.capture.flushAndWait()
+
+        let finalEvents = await fixture.sink.events
+        #expect(finalEvents.count == 2)
+        let keptDraft = try #require(finalEvents.first { $0.sessionIdentifier == "seg-cmd" })
+        #expect(keptDraft.text == "Hey Maya, ")
+        #expect(!finalEvents.contains { $0.text.contains("@@") || $0.text.contains("tell her") })
+    }
+
+    @Test("discardCommandSuffix falls back to discarding the segment when the buffered tail does not match")
+    func discardCommandSuffixFallbackDropsSegment() async {
+        let fixture = Fixture(flushDelay: 0.04)
+        fixture.enable()
+        let permit = fixture.capture.permit(
+            appBundleIdentifier: "com.example.Editor",
+            secureInput: false
+        )!
+        fixture.capture.holdSegment(sessionIdentifier: "seg-partial")
+        fixture.capture.record(
+            text: "her yes",
+            source: .typed,
+            sessionIdentifier: "seg-partial",
+            permit: permit
+        )
+        // Buffered tail only has "her yes", not the full "@@ tell her yes": falls back to discarding the segment.
+        fixture.capture.discardCommandSuffix("@@ tell her yes", sessionIdentifier: "seg-partial")
+        await fixture.capture.flushAndWait()
+        #expect(await fixture.sink.events.isEmpty)
+    }
+
+    @Test("releaseSegmentHold allows an abandoned held segment to flush")
+    func releaseSegmentHoldFlushesNormally() async {
+        let fixture = Fixture(flushDelay: 0.02)
+        fixture.enable()
+        let permit = fixture.capture.permit(
+            appBundleIdentifier: "com.example.Editor",
+            secureInput: false
+        )!
+        fixture.capture.holdSegment(sessionIdentifier: "seg-abandoned")
+        fixture.capture.record(
+            text: "@@ 123",
+            source: .typed,
+            sessionIdentifier: "seg-abandoned",
+            permit: permit
+        )
+        await fixture.capture.flushAndWait()
+        #expect(await fixture.sink.events.isEmpty)
+
+        fixture.capture.releaseSegmentHold(sessionIdentifier: "seg-abandoned")
+        await fixture.capture.flushAndWait()
+        let events = await fixture.sink.events
+        #expect(events.count == 1)
+        #expect(events.first?.text == "@@ 123")
+    }
+
     private actor Sink {
         private(set) var events: [PersonalHistoryEvent] = []
 
@@ -184,7 +283,7 @@ struct PersonalHistoryCaptureTests {
         let sink = Sink()
         let capture: PersonalHistoryCapture
 
-        init(maximumBufferedEvents: Int = 192) {
+        init(maximumBufferedEvents: Int = 192, flushDelay: TimeInterval = PersonalHistoryCapture.defaultFlushDelay) {
             let suite = "tilde.tests.personal-history-capture.\(UUID().uuidString)"
             defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
@@ -193,6 +292,7 @@ struct PersonalHistoryCaptureTests {
                 defaults: defaults,
                 now: { Date(timeIntervalSince1970: 1_786_485_600) },
                 maximumBufferedEvents: maximumBufferedEvents,
+                flushDelay: flushDelay,
                 sender: { await sink.record($0) }
             )
         }

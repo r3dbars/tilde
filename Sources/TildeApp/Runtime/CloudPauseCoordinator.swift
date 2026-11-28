@@ -29,7 +29,8 @@ import TildeCore
 ///   empty-cursor cache.
 /// - Every cached read-ahead reply remembers the scrub mode
 ///   (`CloudPauseRequest.richContext`) it was built under; a request in the
-///   other mode never reuses it, and `handleRichContextChanged()` wipes it.
+///   other mode never reuses it and lazily wipes stale cache/in-flight state
+///   (and `handleRichContextChanged()` can wipe it immediately).
 actor CloudPauseCoordinator {
     static let defaultTurnTimeoutNanoseconds: UInt64 = 6_000_000_000
     /// A whole instructed message takes longer than a reply starter; the
@@ -168,9 +169,10 @@ actor CloudPauseCoordinator {
         clearReadAheadState()
     }
 
-    /// The owner flipped `CloudPauseSendsRichContext`: a reply prefetched
-    /// under the other scrub mode must never be served, so the memory-only
-    /// read-ahead state is wiped exactly like a backend switch.
+    /// Explicitly wipes the memory-only read-ahead state when
+    /// `CloudPauseSendsRichContext` changes. Even without an eager call, the
+    /// next read-ahead or empty-cursor request lazily wipes any cached or
+    /// in-flight entry whose `richContext` mismatches.
     func handleRichContextChanged() {
         clearReadAheadState()
     }

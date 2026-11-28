@@ -98,6 +98,67 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         return true
     }
 
+    /// Caps the draft context sent with an `.instructedReply` so both the
+    /// character limit (`maximumContextCharacters`) and the JSON wire frame
+    /// (`maximumWireBytes`, including the trailing newline) stay within bounds
+    /// even for multibyte text. Trims from the front at a word boundary when
+    /// one exists in the remaining suffix.
+    public static func fittedInstructedReplyDraft(
+        _ draft: String,
+        instruction: String,
+        app: String?,
+        fieldSessionIdentifier: String? = nil,
+        opportunityID: String? = nil
+    ) -> String {
+        func fits(_ candidate: String) -> Bool {
+            guard candidate.count <= maximumContextCharacters else { return false }
+            let request = GhostBrainRequest(
+                context: candidate,
+                app: app,
+                fieldSessionIdentifier: fieldSessionIdentifier,
+                opportunityID: opportunityID,
+                requestKind: .instructedReply,
+                instruction: instruction
+            )
+            guard let data = try? JSONEncoder().encode(request) else { return false }
+            return data.count + 1 <= maximumWireBytes
+        }
+
+        if fits(draft) { return draft }
+        guard !draft.isEmpty, fits("") else { return "" }
+
+        let chars = Array(draft)
+        var lo = max(0, chars.count - maximumContextCharacters)
+        var hi = chars.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if fits(String(chars[mid...])) {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        guard lo < chars.count else { return "" }
+
+        var start = lo
+        if start > 0 {
+            if chars[start - 1].isWhitespace || chars[start].isWhitespace {
+                while start < chars.count, chars[start].isWhitespace {
+                    start += 1
+                }
+            } else if let wsIndex = chars[start...].firstIndex(where: { $0.isWhitespace }) {
+                var afterWS = wsIndex
+                while afterWS < chars.count, chars[afterWS].isWhitespace {
+                    afterWS += 1
+                }
+                if afterWS < chars.count {
+                    start = afterWS
+                }
+            }
+        }
+        return start < chars.count ? String(chars[start...]) : String(chars[lo...])
+    }
+
     public init(personalHistoryEvents: [PersonalHistoryEvent]) {
         self.v = Self.version
         self.context = ""

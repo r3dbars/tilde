@@ -68,16 +68,21 @@ safer, or simpler.
     typed before `@@` and the usual sources under their usual gates (scene
     only when Screen Memory is ON and not excluded; a sensitive scene does not
     block the request but is dropped from the prompt and never recorded;
-    memories; voice examples only under `CloudPauseSendsPersonalVoice`). A
-    marked-text spinner replaces the command, and the finished message is
-    inserted as real text through IMKit (`insertText`) only at a verified
-    anchor (the marked spinner or a committed spinner at the command's
-    location), never sent; Escape, a failure, a timeout, any other key, a
-    click, Secure Input, or a composition ending restores the exact command at
-    a verified anchor (or an empty caret at the command's location outside
-    Secure Input) and otherwise drops the write and logs a text-free `"lost"`
-    stage without touching the field. It is a live turn only: never read
-    ahead, never cached.
+    memories; voice examples only under `CloudPauseSendsPersonalVoice`). The
+    command text stays untouched in the field while a marked-text spinner
+    renders after it at the caret, and once the reply is ready Tilde verifies
+    the command text and draft tail and replaces the command (plus any
+    committed spinner frame) with the finished message as real text through
+    IMKit (`insertText`), never sent — logging a text-free
+    `"replacement-ignored"` stage without inserting again if the host ignored
+    `replacementRange`, or clearing only marked spinner text and logging
+    `"lost"` if verification fails. Escape, a failure, a timeout, any other
+    key, a click, Secure Input, or a composition ending simply removes the
+    spinner (clearing marked text or replacing a committed spinner frame with
+    `""`, never rewriting the untouched command and never touching a non-empty
+    selection); Return under Secure Input mid-request is swallowed after
+    removing the spinner. It is a live turn only: never read ahead, never
+    cached.
   - **Rich context (owner opt-in, 2026-11-28):** `CloudPauseSendsRichContext`,
     strictly OFF by default and effective only while Cloud Pause Thinker is
     ON. When ON, every cloud prompt surface (text before cursor, scene and
@@ -87,10 +92,10 @@ safer, or simpler.
     `.forPersistence`, and local paths are no longer stripped: structured
     secrets (card numbers, IBANs, SSNs, API-key shapes, JWTs, and PEM keys)
     are still removed, while emails, phone numbers, names, window titles, and
-    local paths may be sent. Changing it wipes the
-    memory-only read-ahead cache, and a reply prefetched under one setting is
-    never served under the other. The on-device memory index itself stays
-    `.forPersistence`-scrubbed. When OFF, scrubbing is exactly as before.
+    local paths may be sent. A reply prefetched under one setting is never
+    served under the other, and changing it lazily wipes the memory-only
+    read-ahead cache on the next request. The on-device memory index itself
+    stays `.forPersistence`-scrubbed. When OFF, scrubbing is exactly as before.
   Backend-specific isolation boundaries:
   - **OpenAI Codex (`codex app-server`):** runs inside a dedicated Tilde-owned
     `0700` `CODEX_HOME` (with minimal `config.toml`,

@@ -17,8 +17,32 @@ private final class RequestRecorder: @unchecked Sendable {
 private final class ServedRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [ReplyLabServedRecord] = []
-    func record(_ record: ReplyLabServedRecord) { lock.withLock { items.append(record) } }
+    private var waiters: [CheckedContinuation<ReplyLabServedRecord, Never>] = []
+
+    func record(_ record: ReplyLabServedRecord) {
+        let toResume: [CheckedContinuation<ReplyLabServedRecord, Never>] = lock.withLock {
+            items.append(record)
+            let pending = waiters
+            waiters.removeAll(keepingCapacity: true)
+            return pending
+        }
+        toResume.forEach { $0.resume(returning: record) }
+    }
+
     var records: [ReplyLabServedRecord] { lock.withLock { items } }
+
+    func waitForFirst() async -> ReplyLabServedRecord {
+        await withCheckedContinuation { continuation in
+            let existing: ReplyLabServedRecord? = lock.withLock {
+                if let first = items.first { return first }
+                waiters.append(continuation)
+                return nil
+            }
+            if let existing {
+                continuation.resume(returning: existing)
+            }
+        }
+    }
 }
 
 private final class TargetBox: @unchecked Sendable {
@@ -332,10 +356,7 @@ struct HybridCloudPauseInstructedReplyTests {
         )
         let opportunityID = UUID().uuidString
         _ = await host.handleInstructedReply(request(opportunityID: opportunityID))
-        for _ in 0..<50 where served.records.isEmpty {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        let record = try #require(served.records.first)
+        let record = await served.waitForFirst()
         #expect(record.replyID == opportunityID)
         #expect(record.kind == .instructedReply)
         #expect(record.instruction == "tell her thursday works but I'll be late")
@@ -533,7 +554,7 @@ struct HybridCloudPauseInstructedReplyTests {
         #expect(keys[2] == nil)
     }
 
-    @Test("A read-ahead reply built in one scrub mode is never served in the other, and flipping the setting wipes it")
+    @Test("A read-ahead reply built in one scrub mode is never served in the other, and the next request lazily wipes it")
     func richContextChangeClearsReadAhead() async throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
