@@ -1,20 +1,26 @@
+import CryptoKit
 import Foundation
 
 /// Pure deterministic policy helpers for opt-in Tier-2 Cloud Pause completion
-/// (focus-prefetched empty-cursor reply starters and 500 ms silent-pause
+/// (focus-prefetched / read-ahead empty-cursor replies and 500 ms silent-pause
 /// escalation).
 ///
 /// Lives in `TildeCore` with zero AppKit/IMKit/I/O dependencies so the IME,
 /// app host, and tests share one exact source of truth.
 public enum CloudPausePolicy {
-    /// Multi-word opening reply cap for empty-cursor reply starters.
-    public static let emptyCursorMaximumVisibleWords = 10
+    /// Complete 1–2 sentence reply word cap for empty-cursor replies.
+    public static let emptyCursorMaximumVisibleWords = 32
+    /// Maximum sentence count for empty-cursor replies.
+    public static let emptyCursorMaximumSentences = 2
+    /// Maximum visible character count for empty-cursor replies.
+    public static let emptyCursorMaximumVisibleCharacters = 240
     /// Debounce after field focus before firing a background empty-cursor
     /// prefetch so rapid focus switching never spawns wasted calls.
     public static let emptyCursorDebounceNanoseconds: UInt64 = 120_000_000
-    /// Minimum age since focus before revealing an empty-cursor reply starter
-    /// while the field is still empty, keeping presentation calm and intentional.
-    public static let emptyCursorMinimumRevealAgeNanoseconds: UInt64 = 400_000_000
+    /// Minimum age since focus before revealing an empty-cursor reply
+    /// while the field is still empty, keeping presentation calm and intentional
+    /// while letting cached read-ahead hits feel near-instant.
+    public static let emptyCursorMinimumRevealAgeNanoseconds: UInt64 = 250_000_000
     /// Delay after a silent Tier-1 completion before launching a speculative
     /// Tier-2 pause-escalation prefetch (250 ms). Presentation still waits
     /// until `pauseEscalationMinimumRevealAgeNanoseconds` (500 ms) has elapsed.
@@ -246,6 +252,53 @@ public enum CloudPausePolicy {
             context,
             allowingPunctuation: allowsPunctuation
         )
+    }
+
+    /// Deterministic SHA-256 scene fingerprint for memory-only empty-cursor
+    /// read-ahead caching.
+    ///
+    /// Hashes `appBundleIdentifier`, normalized `windowTitle`, and the last 4
+    /// non-empty conversation turns (`speaker` + trimmed text). Returns `nil`
+    /// when `appBundleIdentifier` is empty, `scene.mode != .replying`, or
+    /// `scene.conversationTurns` has no non-empty turns. Never returns raw text.
+    public static func emptyCursorSceneKey(
+        appBundleIdentifier: String,
+        scene: ScreenScene.Scene
+    ) -> String? {
+        let normalizedApp = appBundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedApp.isEmpty, scene.mode == .replying else {
+            return nil
+        }
+        let nonEmptyTurns: [(speaker: ScreenScene.Speaker, text: String)] = scene.conversationTurns.compactMap { turn in
+            let trimmed = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return (turn.speaker, trimmed)
+        }
+        guard !nonEmptyTurns.isEmpty else {
+            return nil
+        }
+
+        let normalizedTitle = (scene.windowTitle ?? "")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+
+        var hasher = SHA256()
+        func feedField(_ value: String) {
+            let utf8 = Array(value.utf8)
+            var length = UInt64(utf8.count).bigEndian
+            withUnsafeBytes(of: &length) { hasher.update(bufferPointer: $0) }
+            hasher.update(data: utf8)
+        }
+
+        feedField(normalizedApp)
+        feedField(normalizedTitle)
+        for turn in nonEmptyTurns.suffix(4) {
+            feedField(turn.speaker.rawValue)
+            feedField(turn.text)
+        }
+
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     /// Explicit allowlist of Tier-1 completion-quality silence reasons that may

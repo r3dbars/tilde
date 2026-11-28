@@ -143,9 +143,13 @@ struct CloudPausePolicyTests {
 
     @Test("Empty-cursor suppression allows unanswered declarative messages while rejecting closures, choices, injections, and multi-questions")
     func emptyCursorSuppressionPolicy() {
-        // Speculative 250 ms prefetch + 500 ms reveal gate constants
+        // Speculative 250 ms prefetch + 500 ms reveal gate constants and empty-cursor reply caps
         #expect(CloudPausePolicy.pauseEscalationPrefetchDelayNanoseconds == 250_000_000)
         #expect(CloudPausePolicy.pauseEscalationMinimumRevealAgeNanoseconds == 500_000_000)
+        #expect(CloudPausePolicy.emptyCursorMinimumRevealAgeNanoseconds == 250_000_000)
+        #expect(CloudPausePolicy.emptyCursorMaximumVisibleWords == 32)
+        #expect(CloudPausePolicy.emptyCursorMaximumSentences == 2)
+        #expect(CloudPausePolicy.emptyCursorMaximumVisibleCharacters == 240)
 
         // Declarative unanswered incoming messages -> allowed (nil suppression)
         for text in [
@@ -558,5 +562,101 @@ struct CloudPausePolicyTests {
         // Candidate source vocabulary includes cloud-pause
         #expect(TextFreeCandidateSource.cloudPause.rawValue == "cloud-pause")
         #expect(TextFreeCandidateSource(rawValue: "cloud-pause") == .cloudPause)
+    }
+
+    @Test("emptyCursorSceneKey produces deterministic SHA-256 fingerprints over app, normalized title, and last 4 turns")
+    func emptyCursorSceneKeyDeterministicAndPrivacySafe() throws {
+        let replyingScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Older turn 0 that should roll off"),
+                ScreenScene.ConversationTurn(speaker: .other, text: "Turn 1"),
+                ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Turn 2"),
+                ScreenScene.ConversationTurn(speaker: .other, text: "   "),
+                ScreenScene.ConversationTurn(speaker: .other, text: "Turn 3"),
+                ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "  Slack   -   #infra-deploy  "
+        )
+
+        // Missing app, non-replying mode, or empty turns -> nil.
+        #expect(CloudPausePolicy.emptyCursorSceneKey(appBundleIdentifier: "", scene: replyingScene) == nil)
+        #expect(CloudPausePolicy.emptyCursorSceneKey(appBundleIdentifier: "   ", scene: replyingScene) == nil)
+        #expect(CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: ScreenScene.Scene(mode: .composing, conversationTurns: replyingScene.conversationTurns, referenceSnippets: [])
+        ) == nil)
+        #expect(CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: ScreenScene.Scene(mode: .replying, conversationTurns: [], referenceSnippets: [])
+        ) == nil)
+        #expect(CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: " \n\t ")],
+                referenceSnippets: []
+            )
+        ) == nil)
+
+        let key1 = try #require(CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: replyingScene
+        ))
+        #expect(key1.count == 64)
+        #expect(!key1.contains("Redis"))
+        #expect(!key1.contains("#infra-deploy"))
+        #expect(!key1.contains("slackmacgap"))
+
+        // Same last 4 non-empty turns with different older turn 0 and normalized whitespace title -> identical key.
+        let equivalentScene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Completely different ancient turn"),
+                ScreenScene.ConversationTurn(speaker: .other, text: "  Turn 1  "),
+                ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Turn 2"),
+                ScreenScene.ConversationTurn(speaker: .other, text: "Turn 3"),
+                ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #infra-deploy"
+        )
+        #expect(CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: equivalentScene
+        ) == key1)
+
+        // Changing app, window title, speaker, or turn text changes the fingerprint.
+        let differentApp = CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.apple.MobileSMS",
+            scene: replyingScene
+        )
+        let differentTitle = CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: replyingScene.conversationTurns,
+                referenceSnippets: [],
+                windowTitle: "Slack - #general"
+            )
+        )
+        let differentSpeaker = CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Turn 1"),
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Turn 2"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Turn 3"),
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Where did staging Redis move?"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack - #infra-deploy"
+            )
+        )
+        #expect(differentApp != key1)
+        #expect(differentTitle != key1)
+        #expect(differentSpeaker != key1)
     }
 }

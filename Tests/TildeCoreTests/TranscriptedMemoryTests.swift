@@ -516,7 +516,8 @@ struct TranscriptedMemoryTests {
 
         #expect(emptyPrompt.targetModel == "gpt-6.2-sol")
         #expect(emptyPrompt.includedMemoryCount == 1)
-        #expect(emptyPrompt.systemInstructions.contains("4-10 words"))
+        #expect(emptyPrompt.systemInstructions.contains("1-2 sentence reply"))
+        #expect(emptyPrompt.systemInstructions.contains("10-30 words"))
         #expect(emptyPrompt.systemInstructions.contains("NO quotes"))
         #expect(emptyPrompt.systemInstructions.contains("Never output \u{27E8}redacted:...\u{27E9} placeholders"))
         #expect(emptyPrompt.systemInstructions.contains("Begin with a single space if starting a new word; no space if completing the current word."))
@@ -534,7 +535,7 @@ struct TranscriptedMemoryTests {
             scene: scene,
             retrievedMemories: memories
         )
-        #expect(pausePrompt.systemInstructions.contains("3-8 words"))
+        #expect(pausePrompt.systemInstructions.contains("4-12 words"))
         #expect(pausePrompt.userPrompt.contains("CursorState: pause_escalation"))
         #expect(!pausePrompt.combinedPrompt.contains("bob@example.com"))
     }
@@ -1059,6 +1060,27 @@ struct TranscriptedMemoryTests {
                 textBeforeCursor: "",
                 isEmptyCursor: true
             ) == "Sure thing"
+        )
+
+        // Full 2-sentence empty-cursor replies up to 240 chars survive intact (even past the 180-char pause cap).
+        let longTwoSentenceReply = "Staging Redis moved to port 6380 in us-west after the cluster migration yesterday. Let's hold the production release until Tuesday morning after QA finishes—Dana already updated the deploy checklist."
+        #expect(longTwoSentenceReply.count > CloudPausePromptBuilder.maxCleanedOutputCharacters)
+        #expect(longTwoSentenceReply.count <= CloudPausePromptBuilder.maxEmptyCursorOutputCharacters)
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: longTwoSentenceReply,
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == longTwoSentenceReply
+        )
+
+        // Two clean lines ending with sentence punctuation join cleanly for empty-cursor replies.
+        #expect(
+            CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: "Staging Redis moved to port 6380 in us-west.\nLet's hold the release until Tuesday morning.",
+                textBeforeCursor: "",
+                isEmptyCursor: true
+            ) == "Staging Redis moved to port 6380 in us-west. Let's hold the release until Tuesday morning."
         )
     }
 }

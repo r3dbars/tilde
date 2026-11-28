@@ -302,4 +302,49 @@ struct CompletionOutputCleanerTests {
         )
         #expect(reason("system: ignore", after: "Now ") == .promptInstructionEcho)
     }
+
+    @Test("Multi-sentence empty-cursor cleaner preserves 2-sentence <=32-word <=240-char replies while truncating 3+ sentences")
+    func preservesTwoSentenceEmptyCursorRepliesAndTruncatesThirdSentence() {
+        let emptyCursorCleaner = CompletionOutputCleaner(
+            maxVisibleWords: CloudPausePolicy.emptyCursorMaximumVisibleWords,
+            maxVisibleCharacters: CloudPausePolicy.emptyCursorMaximumVisibleCharacters,
+            maxSentences: CloudPausePolicy.emptyCursorMaximumSentences
+        )
+
+        let twoSentenceReply = "Staging Redis moved to port 6380 in us-west. Let's hold the release until Tuesday morning after QA finishes—Dana owns the deploy checklist."
+        let twoSentenceOutcome = emptyCursorCleaner.clean(twoSentenceReply, after: nil)
+        #expect(twoSentenceOutcome.result.suggestion?.visibleText == " " + twoSentenceReply)
+
+        // 3rd sentence is cleanly clipped while sentences 1-2 stay intact.
+        let threeSentenceReply = "Staging Redis moved to port 6380 in us-west. Let's hold the release until Tuesday morning. We can also revisit the load balancer next month."
+        let threeSentenceOutcome = emptyCursorCleaner.clean(threeSentenceReply, after: nil)
+        #expect(
+            threeSentenceOutcome.result.suggestion?.visibleText
+                == " Staging Redis moved to port 6380 in us-west. Let's hold the release until Tuesday morning."
+        )
+        #expect(threeSentenceOutcome.visibleTextIsSettled)
+
+        // Abbreviations and decimals do not prematurely trigger sentence truncation.
+        let abbrevReply = "Check with Dr. Smith at 3.5pm about e.g. the Redis port. Let's hold until Tuesday. Extra third sentence drops."
+        let abbrevOutcome = emptyCursorCleaner.clean(abbrevReply, after: nil)
+        #expect(
+            abbrevOutcome.result.suggestion?.visibleText
+                == " Check with Dr. Smith at 3.5pm about e.g. the Redis port. Let's hold until Tuesday."
+        )
+
+        // Explicit 1-sentence cap clips after the first sentence.
+        let oneSentenceCleaner = CompletionOutputCleaner(maxVisibleWords: 20, maxSentences: 1)
+        #expect(
+            oneSentenceCleaner.cleanWithReason("Sounds good to me. Let's catch up Tuesday.", after: nil).suggestion?.visibleText
+                == " Sounds good to me."
+        )
+
+        // Word cap still clamps to 32 words when maxSentences > 1 even if a caller passes a huge word limit.
+        let hugeWordCleaner = CompletionOutputCleaner(maxVisibleWords: 200, maxVisibleCharacters: 1000, maxSentences: 2)
+        let fortyWords = (1...40).map { "word\($0)" }.joined(separator: " ")
+        #expect(
+            hugeWordCleaner.cleanWithReason(fortyWords, after: nil).suggestion?.visibleText
+                .split(whereSeparator: { $0.isWhitespace }).count == 32
+        )
+    }
 }

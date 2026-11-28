@@ -1337,6 +1337,411 @@ struct HybridCloudPauseIntegrationTests {
         #expect(await ledger.liveCount == 0)
         #expect(await ledger.maxConcurrentLiveCount == 1)
     }
+
+    @Test("13. Read-ahead empty-cursor cache hit, duplicate suppression, TTL expiry, and scene-change invalidation")
+    func readAheadCacheHitTTLExpiryAndSceneInvalidation() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let enabled = AtomicBoolBox(true)
+        let clock = AtomicUInt64Box(1_000_000_000)
+        let spyClient = ReadAheadSpyClient(replyText: "Staging Redis moved to port 6380 in us-west. Let's hold until Tuesday.")
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { enabled.current },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            readAheadTTLNanoseconds: 45_000_000_000,
+            nowNanoseconds: { clock.current },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let sceneA = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #infra"
+        )
+        let reqA = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: sceneA,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+
+        // 1. Prefetch warms cache using standby scope (scopeKey == nil).
+        await coordinator.prefetchEmptyCursorIfNeeded(reqA)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await spyClient.completeCount == 1)
+        #expect(await spyClient.recordedScopeKeys == [nil])
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+
+        // Duplicate prefetch for the exact same unchanged scene within TTL is skipped (0 extra calls).
+        await coordinator.prefetchEmptyCursorIfNeeded(reqA)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await spyClient.completeCount == 1)
+
+        // 2. Subsequent .emptyCursor complete() hits cache with 0 extra cloud calls!
+        let hit = await coordinator.complete(reqA)
+        #expect(hit?.text == "Staging Redis moved to port 6380 in us-west. Let's hold until Tuesday.")
+        #expect(await spyClient.completeCount == 1)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        // 3. TTL expiry: advance clock past 45 s, re-prefetch, then advance past 45 s again -> cache miss!
+        clock.current += 46_000_000_000
+        await coordinator.prefetchEmptyCursorIfNeeded(reqA)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await spyClient.completeCount == 2)
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+
+        clock.current += 45_000_000_000
+        let afterExpiry = await coordinator.complete(reqA)
+        #expect(afterExpiry?.text == "Staging Redis moved to port 6380 in us-west. Let's hold until Tuesday.")
+        #expect(await spyClient.completeCount == 3)
+
+        // 4. Scene change invalidates cache: prefetch Scene A, then complete() on Scene B misses cache.
+        clock.current += 50_000_000_000
+        await coordinator.prefetchEmptyCursorIfNeeded(reqA)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await spyClient.completeCount == 4)
+
+        let sceneB = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Are we still good for 3pm standup?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #standup"
+        )
+        let reqB = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: sceneB,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+        let missB = await coordinator.complete(reqB)
+        #expect(missB != nil)
+        #expect(await spyClient.completeCount == 5)
+    }
+
+    @Test("14. Concurrent .emptyCursor complete() joins in-flight read-ahead (1 total cloud call) and .pauseEscalation cancels read-ahead")
+    func inFlightReadAheadJoinAndPauseEscalationPreemption() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let enabled = AtomicBoolBox(true)
+        let entered1 = SwitchAsyncSignal()
+        let release1 = SwitchAsyncSignal()
+        let spyClient = ReadAheadSpyClient(replyText: "Joined single in-flight reply cleanly.")
+        await spyClient.armNextComplete(entered: entered1, release: release1)
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { enabled.current },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Can you share the deployment status?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #release"
+        )
+        let emptyReq = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: scene,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+
+        // Start read-ahead and wait until it is actively inside client.complete().
+        await coordinator.prefetchEmptyCursorIfNeeded(emptyReq)
+        await entered1.wait()
+        #expect(await coordinator.hasInFlightReadAheadForTesting)
+        #expect(await spyClient.completeCount == 1)
+
+        // Concurrent .emptyCursor complete() joins the exact in-flight read-ahead -> 1 total call!
+        let joinTask = Task { await coordinator.complete(emptyReq) }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await spyClient.completeCount == 1)
+
+        await release1.signal()
+        let joinedResponse = await joinTask.value
+        #expect(joinedResponse?.text == "Joined single in-flight reply cleanly.")
+        #expect(await spyClient.completeCount == 1)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        // Now test .pauseEscalation cancelling an in-flight read-ahead immediately.
+        let scene2 = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Any update on the QA run?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #qa"
+        )
+        let emptyReq2 = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: scene2,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+        let entered2 = SwitchAsyncSignal()
+        let release2 = SwitchAsyncSignal()
+        await spyClient.armNextComplete(entered: entered2, release: release2)
+
+        await coordinator.prefetchEmptyCursorIfNeeded(emptyReq2)
+        await entered2.wait()
+        #expect(await coordinator.hasInFlightReadAheadForTesting)
+
+        let pauseReq = CloudPauseRequest(
+            kind: .pauseEscalation,
+            scrubbedContext: "We should hold ",
+            register: .chat,
+            scrubbedScene: scene2,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+        let pauseResp = await coordinator.complete(pauseReq)
+        #expect(pauseResp != nil)
+        #expect(await !coordinator.hasInFlightReadAheadForTesting)
+        #expect(await spyClient.cancelledCount >= 1)
+
+        await release2.signal()
+        for _ in 0..<20 { await Task.yield() }
+        // Cancelled read-ahead must NEVER populate cachedReadAhead.
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+    }
+
+    @Test("15. Read-ahead cache wipes immediately on stop(), toggle-off, backend switch, and deleteAllMemoryIndex()")
+    func readAheadCacheClearsOnEveryLifecycleTransition() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let enabled = AtomicBoolBox(true)
+        final class AtomicBackendBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: CloudPauseBackendChoice
+            init(_ initial: CloudPauseBackendChoice) { self.value = initial }
+            var current: CloudPauseBackendChoice {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+        let backendBox = AtomicBackendBox(.antigravityHydrogen)
+        let spyClient = ReadAheadSpyClient(replyText: "Cached answer ready.")
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { enabled.current },
+            backendProvider: { backendBox.current },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: .disabled
+        )
+
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Can we deploy tomorrow morning?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #deploy"
+        )
+        let req = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: scene,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+
+        // Transition 1: stop() clears cache.
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+        await coordinator.stop()
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        // Transition 2: handleEnabledChanged(false) clears cache.
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+        enabled.current = false
+        await coordinator.handleEnabledChanged(false)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        // Transition 3: handleBackendChanged clears cache.
+        enabled.current = true
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+        backendBox.current = .antigravityNeon
+        await coordinator.handleBackendChanged(.antigravityNeon)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        // Transition 4: deleteAllMemoryIndex() clears cache.
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+        await coordinator.deleteAllMemoryIndex()
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+    }
+
+    @Test("16. GhostBrainServerHost serves a complete 2-sentence (22-word) Transcripted-RAG empty-cursor reply without truncating to 10 words")
+    func ghostBrainServesFullTwoSentenceEmptyCursorReply() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+        try fixture.writeCapture(
+            lane: "meetings",
+            name: "2026-11-27-redis-release.md",
+            content: """
+            ---
+            date: 2026-11-27
+            kind: meeting
+            ---
+            Staging Redis moved to port 6380 in us-west. Hold the release until Tuesday morning after QA finishes. Dana owns the deploy checklist.
+            """
+        )
+
+        let enabled = AtomicBoolBox(true)
+        let fullTwoSentenceReply = "Staging Redis moved to port 6380 in us-west. Let's hold the release until Tuesday morning after QA finishes—Dana owns the deploy checklist."
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(
+                    speaker: .other,
+                    text: "Where did staging Redis move and when are we shipping the release?"
+                ),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #infra"
+        )
+
+        let stack = makeStack(fixture: fixture, enabled: enabled, scene: scene) { _ in
+            fullTwoSentenceReply
+        }
+        defer { Task { await stack.coordinator.stop() } }
+
+        await stack.store.refreshNow()
+
+        let response = await stack.host.handleCloudPause(
+            GhostBrainRequest(
+                context: "",
+                app: "com.tinyspeck.slackmacgap",
+                fieldSessionIdentifier: sessionID,
+                requestKind: .emptyCursor
+            )
+        ).stamped(cloudPauseEnabled: stack.host.isCloudPauseEnabled)
+
+        #expect(response.outcome == .suggestion)
+        #expect(response.suggestion == fullTwoSentenceReply)
+        #expect((response.suggestion?.split(whereSeparator: \.isWhitespace).count ?? 0) == 22)
+        #expect(response.source == TextFreeCandidateSource.cloudPause.rawValue)
+    }
+}
+
+private final class AtomicUInt64Box: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64
+    init(_ initial: UInt64) { self.value = initial }
+    var current: UInt64 {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
+
+private actor ReadAheadSpyClient: CloudPauseCompletionServing {
+    let replyText: String
+    private(set) var completeCount = 0
+    private let cancelledCounter = AtomicUInt64Box(0)
+    private(set) var recordedScopeKeys: [String?] = []
+    private var nextEntered: SwitchAsyncSignal?
+    private var nextRelease: SwitchAsyncSignal?
+
+    var cancelledCount: UInt64 { cancelledCounter.current }
+
+    init(replyText: String) {
+        self.replyText = replyText
+    }
+
+    func armNextComplete(entered: SwitchAsyncSignal, release: SwitchAsyncSignal) {
+        nextEntered = entered
+        nextRelease = release
+    }
+
+    func complete(prompt: String, timeoutNanoseconds: UInt64, scopeKey: String?) async -> CloudPauseResult {
+        completeCount += 1
+        recordedScopeKeys.append(scopeKey)
+        let entered = nextEntered
+        let release = nextRelease
+        nextEntered = nil
+        nextRelease = nil
+        if let entered {
+            await entered.signal()
+        }
+        if let release {
+            let counter = cancelledCounter
+            await withTaskCancellationHandler {
+                await release.wait()
+            } onCancel: {
+                counter.current += 1
+                Task { await release.signal() }
+            }
+        }
+        if Task.isCancelled {
+            return CloudPauseResult(
+                text: nil,
+                outcome: .cancelled,
+                firstTokenMilliseconds: nil,
+                totalMilliseconds: 1,
+                rotatedThread: false
+            )
+        }
+        return CloudPauseResult(
+            text: replyText,
+            outcome: .completed,
+            firstTokenMilliseconds: 5,
+            totalMilliseconds: 10,
+            rotatedThread: false
+        )
+    }
+
+    func prewarm() async {}
+    func stop() async {}
+    func availabilityStatus() async -> CloudPauseClientStatus { .ready }
 }
 
 private actor SwitchAsyncSignal {

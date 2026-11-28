@@ -85,9 +85,11 @@ public enum FactualGroundingPolicy {
 
     /// The anchors a piece of text asserts, folded to lowercase.
     ///
-    /// `dropsLeadingCapital` is set for the candidate side only: a
-    /// continuation's first token is capitalized by sentence position, not
-    /// because it names anything.
+    /// `dropsLeadingCapital` is set for the candidate side only: the first
+    /// token of a sentence (at index 0 or immediately after sentence-ending
+    /// punctuation `.`, `!`, `?`) is capitalized by sentence position, not
+    /// because it names anything. Numbers, dates/days, emails, and mid-sentence
+    /// capitals remain strictly gated.
     public static func factualAnchors(
         in text: String,
         mode: Mode,
@@ -95,11 +97,15 @@ public enum FactualGroundingPolicy {
     ) -> Set<String> {
         let tokens = text.split { !$0.isLetter && !$0.isNumber && $0 != "@" }
         var result = Set<String>()
+        var previousEnd = text.startIndex
         for (index, tokenValue) in tokens.enumerated() {
             let token = String(tokenValue)
             let folded = token.lowercased()
+            let separator = text[previousEnd..<tokenValue.startIndex]
+            previousEnd = tokenValue.endIndex
+            let startsSentence = index == 0 || separator.contains { $0 == "." || $0 == "!" || $0 == "?" }
             let hasDigit = token.contains(where: \.isNumber)
-            let isCapitalized = token.first?.isUppercase == true && !(dropsLeadingCapital && index == 0)
+            let isCapitalized = token.first?.isUppercase == true && !(dropsLeadingCapital && startsSentence)
             let isKnownFactWord = factWords.contains(folded)
             let isEmailish = token.contains("@")
             if hasDigit || isEmailish || isKnownFactWord || isCapitalized {

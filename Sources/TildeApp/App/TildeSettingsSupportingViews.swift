@@ -40,7 +40,7 @@ struct CloudPauseThinkerToggleRow: View {
             Button("Turn On") { model.setCloudPauseThinkerEnabled(true) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When on, Tilde uses your selected local Antigravity (Google Gemini 4 Neon / Hydrogen) or Codex (OpenAI) subscription with local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Secrets are scrubbed locally, Personal History is never sent off-device, and Secure Input and ignored apps are always honored.")
+            Text("When on, Tilde uses your selected local Antigravity (Google Gemini 4 Hydrogen / Neon) or Codex (OpenAI) subscription with local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Secrets are scrubbed locally, Personal History is never sent off-device, and Secure Input and ignored apps are always honored.")
         }
     }
 }

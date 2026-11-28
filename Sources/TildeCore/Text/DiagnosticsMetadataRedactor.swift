@@ -76,6 +76,10 @@ public enum DiagnosticsMetadataRedactor {
         "scene-not-actionable", "scene-suppressed", "empty-context",
         "provider-empty", "redaction-leak", "cleaned-empty", "scene-echo",
         "unsupported-fact", "target-changed",
+        // `cloud-pause-readahead`'s outcome vocabulary (`CloudPauseCoordinator`):
+        // fixed status tokens only ("skipped" is already allowlisted above).
+        // Never logs scene keys, prompts, or reply text.
+        "started", "hit", "joined",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {

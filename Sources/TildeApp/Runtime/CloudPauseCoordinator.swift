@@ -4,16 +4,20 @@ import TildeCore
 
 /// Coordinates Tier-2 Cloud Pause completions across on-device Transcripted
 /// memory retrieval (`LocalTranscriptedMemoryStore`), scrubbed prompt assembly
-/// (`CloudPausePromptBuilder`), and the selected isolated local CLI backend
-/// (`AntigravityCloudPauseClient` for Google Gemini 4 Neon / Hydrogen, or
-/// `CodexCloudPauseClient` for OpenAI GPT-6.2 Sol).
+/// (`CloudPausePromptBuilder`), memory-only empty-cursor read-ahead caching,
+/// and the selected isolated local CLI backend (`AntigravityCloudPauseClient`
+/// for Google Gemini 4 Hydrogen [default] / Neon, or `CodexCloudPauseClient`
+/// for OpenAI GPT-6.2 Sol).
 ///
 /// Privacy & zero-work invariants:
 /// - `init` performs zero disk I/O, zero embedding calls, and zero subprocess
 ///   launches.
-/// - While `isEnabled()` is `false`, `complete(_:)` returns `nil` immediately
-///   and tears down any warm state; `handleBackendChanged(_:)` performs zero
-///   work when disabled.
+/// - While `isEnabled()` is `false`, `complete(_:)` and
+///   `prefetchEmptyCursorIfNeeded(_:)` return immediately and tear down any
+///   warm state; `handleBackendChanged(_:)` performs zero work when disabled.
+/// - Read-ahead cache is strictly memory-only (never persisted to disk) and is
+///   wiped immediately on `stop()`, toggle-off, backend switch, Screen Memory
+///   off, and `deleteAllMemoryIndex()`.
 /// - At most one cloud backend client is ever active at a time: switching
 ///   backends stops the previous client cleanly before creating or prewarming
 ///   the newly selected client.
@@ -21,6 +25,7 @@ import TildeCore
 ///   unconditionally `nil`.
 actor CloudPauseCoordinator {
     static let defaultTurnTimeoutNanoseconds: UInt64 = 6_000_000_000
+    static let defaultReadAheadTTLNanoseconds: UInt64 = 45_000_000_000
     static let defaultMemoryResultLimit = 4
     static let maxRetrievalQueryCharacters = 600
 
@@ -29,6 +34,9 @@ actor CloudPauseCoordinator {
     private let memoryStore: LocalTranscriptedMemoryStore
     private let clientFactory: @Sendable (CloudPauseBackendChoice) -> any CloudPauseCompletionServing
     private let turnTimeoutNanoseconds: UInt64
+    private let readAheadTTLNanoseconds: UInt64
+    private let nowNanoseconds: @Sendable () -> UInt64
+    private let diagnostics: DiagnosticsLog
 
     private var selectedBackend: CloudPauseBackendChoice
     private var activeBackend: CloudPauseBackendChoice?
@@ -37,19 +45,40 @@ actor CloudPauseCoordinator {
     private var retiringTask: Task<Void, Never>?
     private var retiringTaskID: UInt64 = 0
 
+    // Strictly memory-only read-ahead state (never persisted to disk).
+    private var cachedReadAhead: (
+        sceneKey: String,
+        backend: CloudPauseBackendChoice,
+        response: CloudPauseProviderResponse,
+        createdAtNanos: UInt64
+    )?
+    private var inFlightReadAhead: (
+        sceneKey: String,
+        backend: CloudPauseBackendChoice,
+        token: UUID,
+        task: Task<CloudPauseProviderResponse?, Never>
+    )?
+    private var lastPrefetchedSceneKey: (key: String, atNanos: UInt64)?
+
     init(
         isEnabled: @escaping @Sendable () -> Bool,
         backendProvider: (@Sendable () -> CloudPauseBackendChoice)? = nil,
         memoryStore: LocalTranscriptedMemoryStore,
         clientFactory: @escaping @Sendable (CloudPauseBackendChoice) -> any CloudPauseCompletionServing,
-        turnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultTurnTimeoutNanoseconds
+        turnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultTurnTimeoutNanoseconds,
+        readAheadTTLNanoseconds: UInt64 = CloudPauseCoordinator.defaultReadAheadTTLNanoseconds,
+        nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        diagnostics: DiagnosticsLog = .shared
     ) {
         self.isEnabled = isEnabled
         self.backendProvider = backendProvider
         self.memoryStore = memoryStore
         self.clientFactory = clientFactory
         self.turnTimeoutNanoseconds = max(1_000_000, turnTimeoutNanoseconds)
-        self.selectedBackend = backendProvider?() ?? .antigravityNeon
+        self.readAheadTTLNanoseconds = max(1_000_000, readAheadTTLNanoseconds)
+        self.nowNanoseconds = nowNanoseconds
+        self.diagnostics = diagnostics
+        self.selectedBackend = backendProvider?() ?? .antigravityHydrogen
         self.activeBackend = nil
         self.activeClient = nil
     }
@@ -58,13 +87,19 @@ actor CloudPauseCoordinator {
         isEnabled: @escaping @Sendable () -> Bool,
         memoryStore: LocalTranscriptedMemoryStore,
         codexClient: any CloudPauseCompletionServing,
-        turnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultTurnTimeoutNanoseconds
+        turnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultTurnTimeoutNanoseconds,
+        readAheadTTLNanoseconds: UInt64 = CloudPauseCoordinator.defaultReadAheadTTLNanoseconds,
+        nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        diagnostics: DiagnosticsLog = .shared
     ) {
         self.isEnabled = isEnabled
         self.backendProvider = { .codexSol }
         self.memoryStore = memoryStore
         self.clientFactory = { _ in codexClient }
         self.turnTimeoutNanoseconds = max(1_000_000, turnTimeoutNanoseconds)
+        self.readAheadTTLNanoseconds = max(1_000_000, readAheadTTLNanoseconds)
+        self.nowNanoseconds = nowNanoseconds
+        self.diagnostics = diagnostics
         self.selectedBackend = .codexSol
         self.activeBackend = .codexSol
         self.activeClient = codexClient
@@ -73,6 +108,35 @@ actor CloudPauseCoordinator {
     private func desiredBackend() -> CloudPauseBackendChoice {
         backendProvider?() ?? selectedBackend
     }
+
+    private func isWithinReadAheadTTL(_ createdAtNanos: UInt64, now: UInt64) -> Bool {
+        guard now >= createdAtNanos else { return false }
+        return (now - createdAtNanos) < readAheadTTLNanoseconds
+    }
+
+    private func recordReadAheadOutcome(_ outcome: String) {
+        diagnostics.record("cloud-pause-readahead", metadata: ["outcome": outcome])
+    }
+
+    private func clearReadAheadState() {
+        inFlightReadAhead?.task.cancel()
+        inFlightReadAhead = nil
+        cachedReadAhead = nil
+        lastPrefetchedSceneKey = nil
+    }
+
+    func clearReadAheadCache() {
+        clearReadAheadState()
+    }
+
+    /// Test helper: waits for any active in-flight read-ahead task to settle.
+    func waitForInFlightReadAhead() async {
+        let task = inFlightReadAhead?.task
+        _ = await task?.value
+    }
+
+    var hasCachedReadAheadForTesting: Bool { cachedReadAhead != nil }
+    var hasInFlightReadAheadForTesting: Bool { inFlightReadAhead != nil }
 
     private func clearRetiringTaskIfMatching(_ id: UInt64) {
         if retiringTaskID == id {
@@ -190,11 +254,13 @@ actor CloudPauseCoordinator {
         if enabled {
             await startIfEnabled()
         } else {
+            clearReadAheadState()
             await stop()
         }
     }
 
     func handleBackendChanged(_ backend: CloudPauseBackendChoice) async {
+        clearReadAheadState()
         backendSwitchGeneration &+= 1
         let switchGen = backendSwitchGeneration
         selectedBackend = backend
@@ -215,6 +281,7 @@ actor CloudPauseCoordinator {
     }
 
     func stop() async {
+        clearReadAheadState()
         _ = enqueueRetireActiveClient()
         await memoryStore.stopAndClearMemoryCache()
         await retireActiveClient()
@@ -231,9 +298,127 @@ actor CloudPauseCoordinator {
     }
 
     func deleteAllMemoryIndex() async {
+        clearReadAheadState()
         _ = enqueueRetireActiveClient()
         await memoryStore.deleteIndex()
         await retireActiveClient()
+    }
+
+    /// Speculatively prefetches an empty-cursor reply for an actionable
+    /// unanswered incoming screen scene into the memory-only read-ahead cache
+    /// so clicking into the empty reply box hits in ~0 ms or joins the
+    /// in-flight turn. Strictly gated fail-closed and coalesced by scene key.
+    func prefetchEmptyCursorIfNeeded(_ request: CloudPauseRequest) async {
+        guard isEnabled() else {
+            clearReadAheadState()
+            return
+        }
+        guard request.kind == .emptyCursor,
+              let scene = request.scrubbedScene,
+              let app = request.appBundleIdentifier,
+              !app.isEmpty,
+              let sceneKey = Self.makeReadAheadSceneKey(appBundleIdentifier: app, scene: scene) else {
+            recordReadAheadOutcome("skipped")
+            return
+        }
+
+        let backend = desiredBackend()
+        let now = nowNanoseconds()
+
+        if let cached = cachedReadAhead,
+           cached.sceneKey == sceneKey,
+           cached.backend == backend,
+           isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
+            recordReadAheadOutcome("skipped")
+            return
+        }
+
+        if let inFlight = inFlightReadAhead,
+           inFlight.sceneKey == sceneKey,
+           inFlight.backend == backend {
+            recordReadAheadOutcome("skipped")
+            return
+        }
+
+        if let last = lastPrefetchedSceneKey,
+           last.key == sceneKey,
+           isWithinReadAheadTTL(last.atNanos, now: now) {
+            recordReadAheadOutcome("skipped")
+            return
+        }
+
+        if let staleInFlight = inFlightReadAhead {
+            staleInFlight.task.cancel()
+            inFlightReadAhead = nil
+        }
+        if let cached = cachedReadAhead,
+           cached.sceneKey != sceneKey || cached.backend != backend || !isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
+            cachedReadAhead = nil
+        }
+
+        let token = UUID()
+        lastPrefetchedSceneKey = (key: sceneKey, atNanos: now)
+        recordReadAheadOutcome("started")
+
+        let prefetchRequest = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: request.register,
+            scrubbedScene: scene,
+            appBundleIdentifier: app,
+            fieldSessionIdentifier: nil
+        )
+
+        let task = Task<CloudPauseProviderResponse?, Never> { [weak self] in
+            guard let self else { return nil }
+            return await self.runReadAheadTurn(
+                prefetchRequest,
+                expectedBackend: backend,
+                sceneKey: sceneKey,
+                token: token
+            )
+        }
+        inFlightReadAhead = (
+            sceneKey: sceneKey,
+            backend: backend,
+            token: token,
+            task: task
+        )
+    }
+
+    private func runReadAheadTurn(
+        _ request: CloudPauseRequest,
+        expectedBackend: CloudPauseBackendChoice,
+        sceneKey: String,
+        token: UUID
+    ) async -> CloudPauseProviderResponse? {
+        let response = await executeCloudTurn(
+            request,
+            promptKind: .emptyCursor,
+            useStandbyScope: true,
+            requiredBackend: expectedBackend
+        )
+
+        let tokenMatches = (inFlightReadAhead?.token == token)
+        if tokenMatches {
+            inFlightReadAhead = nil
+        }
+
+        guard isEnabled(),
+              !Task.isCancelled,
+              activeBackend == expectedBackend,
+              tokenMatches,
+              let response else {
+            return nil
+        }
+
+        cachedReadAhead = (
+            sceneKey: sceneKey,
+            backend: expectedBackend,
+            response: response,
+            createdAtNanos: nowNanoseconds()
+        )
+        return response
     }
 
     func complete(_ request: CloudPauseRequest) async -> CloudPauseProviderResponse? {
@@ -246,15 +431,92 @@ actor CloudPauseCoordinator {
         switch request.kind {
         case .emptyCursor:
             promptKind = .emptyCursor
+            let backend = desiredBackend()
+            let now = nowNanoseconds()
+            let sceneKey: String? = {
+                guard let app = request.appBundleIdentifier,
+                      !app.isEmpty,
+                      let scene = request.scrubbedScene else {
+                    return nil
+                }
+                return Self.makeReadAheadSceneKey(appBundleIdentifier: app, scene: scene)
+            }()
+
+            if let sceneKey {
+                // 1. Instant cache hit (~0 ms).
+                if let cached = cachedReadAhead,
+                   cached.sceneKey == sceneKey,
+                   cached.backend == backend,
+                   isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
+                    cachedReadAhead = nil
+                    recordReadAheadOutcome("hit")
+                    return cached.response
+                }
+
+                // 2. Join matching in-flight read-ahead without firing a duplicate cloud request.
+                if let inFlight = inFlightReadAhead,
+                   inFlight.sceneKey == sceneKey,
+                   inFlight.backend == backend {
+                    recordReadAheadOutcome("joined")
+                    let joinedTask = inFlight.task
+                    let joinedResponse = await withTaskCancellationHandler {
+                        await joinedTask.value
+                    } onCancel: {
+                        joinedTask.cancel()
+                    }
+                    guard isEnabled(), !Task.isCancelled, desiredBackend() == backend else {
+                        if !isEnabled() { await stop() }
+                        return nil
+                    }
+                    if cachedReadAhead?.sceneKey == sceneKey,
+                       cachedReadAhead?.backend == backend {
+                        cachedReadAhead = nil
+                    }
+                    return joinedResponse
+                }
+            }
+
+            // 3. Cache miss: cancel any stale read-ahead for a different scene/backend.
+            if let staleInFlight = inFlightReadAhead {
+                staleInFlight.task.cancel()
+                inFlightReadAhead = nil
+            }
+            if let cached = cachedReadAhead,
+               cached.sceneKey != sceneKey
+                   || cached.backend != backend
+                   || !isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
+                cachedReadAhead = nil
+            }
+
         case .pauseEscalation:
             guard !request.scrubbedContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return nil
             }
+            // Cancel any in-flight read-ahead immediately so active mid-sentence pause has full priority.
+            if let staleInFlight = inFlightReadAhead {
+                staleInFlight.task.cancel()
+                inFlightReadAhead = nil
+            }
             promptKind = .pauseEscalation
+
         case .standard:
             return nil
         }
 
+        return await executeCloudTurn(
+            request,
+            promptKind: promptKind,
+            useStandbyScope: false,
+            requiredBackend: nil
+        )
+    }
+
+    private func executeCloudTurn(
+        _ request: CloudPauseRequest,
+        promptKind: CloudPauseRequestKind,
+        useStandbyScope: Bool,
+        requiredBackend: CloudPauseBackendChoice?
+    ) async -> CloudPauseProviderResponse? {
         let retrievalQuery = Self.buildRetrievalQuery(
             context: request.scrubbedContext,
             scene: request.scrubbedScene
@@ -311,12 +573,17 @@ actor CloudPauseCoordinator {
             return nil
         }
 
-        let scopeKey = Self.makeScopeKey(
-            appBundleIdentifier: request.appBundleIdentifier,
-            fieldSessionIdentifier: request.fieldSessionIdentifier,
-            scene: request.scrubbedScene
-        )
+        let scopeKey: String? = useStandbyScope
+            ? nil
+            : Self.makeScopeKey(
+                appBundleIdentifier: request.appBundleIdentifier,
+                fieldSessionIdentifier: request.fieldSessionIdentifier,
+                scene: request.scrubbedScene
+            )
         guard let (usedBackend, client) = await resolveActiveClient() else {
+            return nil
+        }
+        if let requiredBackend, usedBackend != requiredBackend {
             return nil
         }
         guard isEnabled(), !Task.isCancelled else {
@@ -399,6 +666,18 @@ actor CloudPauseCoordinator {
             return joined
         }
         return String(joined.suffix(maxRetrievalQueryCharacters))
+    }
+
+    /// Privacy-safe SHA-256 scene fingerprint for memory-only empty-cursor
+    /// read-ahead caching. Delegates to `CloudPausePolicy.emptyCursorSceneKey`.
+    static func makeReadAheadSceneKey(
+        appBundleIdentifier: String,
+        scene: ScreenScene.Scene
+    ) -> String? {
+        CloudPausePolicy.emptyCursorSceneKey(
+            appBundleIdentifier: appBundleIdentifier,
+            scene: scene
+        )
     }
 
     /// Privacy-safe SHA-256 scope key built from `appBundleIdentifier`,

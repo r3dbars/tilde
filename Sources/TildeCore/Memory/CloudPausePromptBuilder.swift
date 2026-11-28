@@ -51,6 +51,7 @@ public enum CloudPausePromptBuilder {
     public static let maxMemoriesCharacters = 1_200
     public static let maxVoiceScaffoldCharacters = 1_000
     public static let maxCleanedOutputCharacters = 180
+    public static let maxEmptyCursorOutputCharacters = 240
 
     private static let noSuggestionSentinel = "<no_suggestion>"
     private static let unsafeScalars: Set<Unicode.Scalar> = [
@@ -110,11 +111,11 @@ public enum CloudPausePromptBuilder {
         case .emptyCursor:
             sections.append("CursorState: empty_cursor")
             sections.append("TextBeforeCursor: \(jsonQuoted(scrubbedPrefix))")
-            sections.append("Return ONLY the raw 4-10 word opening reply or phrase:")
+            sections.append("Return ONLY the complete raw 1-2 sentence reply (10-30 words):")
         case .pauseEscalation:
             sections.append("CursorState: pause_escalation")
             sections.append("TextBeforeCursor: \(jsonQuoted(scrubbedPrefix))")
-            sections.append("Return ONLY the exact raw 3-8 word continuation after TextBeforeCursor:")
+            sections.append("Return ONLY the exact raw 4-12 word continuation after TextBeforeCursor:")
         }
 
         return CloudPausePrompt(
@@ -159,12 +160,33 @@ public enum CloudPausePromptBuilder {
             working = innerLines.joined(separator: "\n")
         }
 
-        let firstRawLine = working
+        let nonEmptyLines = working
             .components(separatedBy: .newlines)
-            .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let firstRawLine = nonEmptyLines.first ?? ""
         let hadLeadingSpace = detectLeadingSpace(in: firstRawLine)
 
-        let candidate = cleanWrappersAndLabels(firstRawLine)
+        let rawCandidateLine: String
+        if isEmptyCursor,
+           nonEmptyLines.count >= 2,
+           let firstTrimmed = nonEmptyLines.first?.trimmingCharacters(in: .whitespaces),
+           let firstLast = firstTrimmed.last,
+           firstLast == "." || firstLast == "!" || firstLast == "?" {
+            let secondCleaned = cleanWrappersAndLabels(nonEmptyLines[1])
+            if !secondCleaned.isEmpty,
+               secondCleaned.lowercased() != noSuggestionSentinel,
+               !isRefusalOrMetaLeak(secondCleaned),
+               !containsRedactionPlaceholder(secondCleaned),
+               !nonEmptyLines[1].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                rawCandidateLine = cleanWrappersAndLabels(firstRawLine) + " " + secondCleaned
+            } else {
+                rawCandidateLine = firstRawLine
+            }
+        } else {
+            rawCandidateLine = firstRawLine
+        }
+
+        let candidate = cleanWrappersAndLabels(rawCandidateLine)
         guard !candidate.isEmpty else { return nil }
         guard candidate.lowercased() != noSuggestionSentinel else { return nil }
         guard !isRefusalOrMetaLeak(candidate) else { return nil }
@@ -207,7 +229,10 @@ public enum CloudPausePromptBuilder {
             )
         }
 
-        let bounded = boundOutput(sliced)
+        let bounded = boundOutput(
+            sliced,
+            limit: isEmptyCursor ? maxEmptyCursorOutputCharacters : maxCleanedOutputCharacters
+        )
         guard !bounded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
@@ -224,9 +249,9 @@ public enum CloudPausePromptBuilder {
         let lengthRule: String
         switch requestKind {
         case .emptyCursor:
-            lengthRule = "Return ONLY the exact raw reply starter or opening phrase (4-10 words)."
+            lengthRule = "Write the COMPLETE natural 1-2 sentence reply (10-30 words) the user is about to send, synthesizing every relevant detail from Conversation and Memories. Match the writer's register naturally; keep it crisp and human, never robotic or verbose."
         case .pauseEscalation:
-            lengthRule = "Return ONLY the exact raw continuation immediately following TextBeforeCursor (3-8 words)."
+            lengthRule = "Return ONLY the exact raw continuation immediately following TextBeforeCursor (4-12 words), completing the current clause or sentence naturally."
         }
 
         let registerRule: String
@@ -725,9 +750,9 @@ public enum CloudPausePromptBuilder {
         return candidate
     }
 
-    private static func boundOutput(_ text: String) -> String {
-        guard text.count > maxCleanedOutputCharacters else { return text }
-        let cutoff = text.index(text.startIndex, offsetBy: maxCleanedOutputCharacters)
+    private static func boundOutput(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        let cutoff = text.index(text.startIndex, offsetBy: limit)
         var slice = String(text[..<cutoff])
         if let lastSpace = slice.lastIndex(where: \.isWhitespace),
            slice.distance(from: slice.startIndex, to: lastSpace) >= 40 {

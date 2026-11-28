@@ -172,6 +172,16 @@ struct DiagnosticsMetadataRedactorTests {
         #expect(field("kind", "custom-freeform") == "kind=String(15 chars)")
     }
 
+    @Test("Cloud pause read-ahead event and fixed outcome vocabulary survive while freeform text is redacted")
+    func keepsCloudPauseReadAheadOutcomesAndRedactsFreeform() {
+        #expect(DiagnosticsMetadataRedactor.logSafeEvent("cloud-pause-readahead") == "cloud-pause-readahead")
+        for outcome in ["started", "hit", "joined", "skipped"] {
+            #expect(field("outcome", outcome) == "outcome=\(outcome)")
+        }
+        #expect(field("outcome", "Staging Redis moved to port 6380") == "outcome=String(32 chars)")
+        #expect(field("outcome", "scene-key-deadbeef") == "outcome=String(18 chars)")
+    }
+
     @Test("Unknown and text-like fields expose shape only")
     func redactsUnknownFields() {
         #expect(field("selectedText", "private draft") == "metadata=String(13 chars)")

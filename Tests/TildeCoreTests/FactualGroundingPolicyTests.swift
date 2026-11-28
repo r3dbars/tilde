@@ -84,6 +84,26 @@ struct FactualGroundingPolicyTests {
             scene: scene,
             mode: .numbersAndNames
         ))
+        // Sentence-initial capitals in a second sentence are also position, not names,
+        // while dates, numbers, and mid-sentence capitals in sentence 2 stay strictly gated.
+        #expect(!FactualGroundingPolicy.containsUnsupportedFact(
+            "Sounds good, sending it Thursday. Let's review it at 4pm in room 12.",
+            typedContext: "",
+            scene: scene,
+            mode: .numbersAndNames
+        ))
+        #expect(FactualGroundingPolicy.containsUnsupportedFact(
+            "Sounds good. Tuesday works for me.",
+            typedContext: "",
+            scene: scene,
+            mode: .numbersAndNames
+        ))
+        #expect(FactualGroundingPolicy.containsUnsupportedFact(
+            "Sounds good. Ask Marcus about it.",
+            typedContext: "",
+            scene: scene,
+            mode: .numbersAndNames
+        ))
     }
 
     @Test("All-anchors additionally holds long uncapitalized words")

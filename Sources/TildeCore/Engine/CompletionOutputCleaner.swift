@@ -87,14 +87,22 @@ public struct CompletionOutputCleaner: Sendable {
 
     private let maxVisibleWords: Int
     private let maxVisibleCharacters: Int?
+    private let maxSentences: Int?
     private let policy: CompletionCleaningPolicy
 
     public init(
         maxVisibleWords: Int = CompletionSuggestion.defaultMaxVisibleWords,
         maxVisibleCharacters: Int? = nil,
+        maxSentences: Int? = nil,
         policy: CompletionCleaningPolicy = .production
     ) {
-        self.maxVisibleWords = CompletionSuggestion.clampedVisibleWords(maxVisibleWords)
+        let normalizedMaxSentences = maxSentences.map { max(1, $0) }
+        self.maxSentences = normalizedMaxSentences
+        if let normalizedMaxSentences, normalizedMaxSentences > 1 {
+            self.maxVisibleWords = min(CompletionSuggestion.extendedMaximumVisibleWords, max(1, maxVisibleWords))
+        } else {
+            self.maxVisibleWords = CompletionSuggestion.clampedVisibleWords(maxVisibleWords)
+        }
         self.maxVisibleCharacters = maxVisibleCharacters.map { max(1, $0) }
         self.policy = policy
     }
@@ -207,6 +215,15 @@ public struct CompletionOutputCleaner: Sendable {
             }
         }
 
+        var truncatedBySentenceCap = false
+        if let maxSentences {
+            let sentenceBounded = truncatingToMaxSentences(continuation, limit: maxSentences)
+            if sentenceBounded != continuation {
+                continuation = sentenceBounded
+                truncatedBySentenceCap = true
+            }
+        }
+
         return CompletionCleanOutcome(
             result: .accepted(CompletionSuggestion(
                 text: continuation,
@@ -214,8 +231,93 @@ public struct CompletionOutputCleaner: Sendable {
                 maxVisibleCharacters: maxVisibleCharacters,
                 repairsDanglingTail: policy.repairsDanglingTail
             )),
-            visibleTextIsSettled: trimmedContextReplay || capHasBitten(continuation)
+            visibleTextIsSettled: trimmedContextReplay || truncatedBySentenceCap || capHasBitten(continuation)
         )
+    }
+
+    private static let sentenceAbbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
+        "e.g", "i.e", "approx", "est", "inc", "ltd", "fig", "no", "a.m", "p.m", "u.s", "u.k",
+    ]
+    private static let sentenceClosers: Set<Character> = [
+        "\"", "'", "\u{201D}", "\u{2019}", ")", "]",
+    ]
+
+    /// Truncates `text` cleanly after `limit` complete sentences while sparing
+    /// decimals, URLs, initials, and common English abbreviations.
+    private func truncatingToMaxSentences(_ text: String, limit: Int) -> String {
+        guard limit > 0, !text.isEmpty else { return text }
+
+        var sentenceCount = 0
+        var hasContentInSentence = false
+        var idx = text.startIndex
+
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch.isLetter || ch.isNumber {
+                hasContentInSentence = true
+                idx = text.index(after: idx)
+                continue
+            }
+
+            guard ch == "." || ch == "!" || ch == "?" else {
+                idx = text.index(after: idx)
+                continue
+            }
+
+            let punctStart = idx
+            var runEnd = text.index(after: idx)
+            while runEnd < text.endIndex,
+                  text[runEnd] == "." || text[runEnd] == "!" || text[runEnd] == "?" {
+                runEnd = text.index(after: runEnd)
+            }
+            var closingEnd = runEnd
+            while closingEnd < text.endIndex, Self.sentenceClosers.contains(text[closingEnd]) {
+                closingEnd = text.index(after: closingEnd)
+            }
+
+            let followedByBoundary = closingEnd == text.endIndex || text[closingEnd].isWhitespace
+            let isSinglePeriod = ch == "." && text.index(after: punctStart) == runEnd
+            let isAbbreviation = isSinglePeriod && isPrecededByAbbreviation(in: text, before: punctStart)
+
+            if hasContentInSentence && followedByBoundary && !isAbbreviation {
+                sentenceCount += 1
+                hasContentInSentence = false
+                if sentenceCount >= limit {
+                    if text[closingEnd...].contains(where: { !$0.isWhitespace }) {
+                        return String(text[..<closingEnd])
+                    }
+                    return text
+                }
+            }
+
+            idx = closingEnd
+        }
+
+        return text
+    }
+
+    private func isPrecededByAbbreviation(in text: String, before periodIndex: String.Index) -> Bool {
+        var tokenStart = periodIndex
+        while tokenStart > text.startIndex {
+            let prev = text.index(before: tokenStart)
+            let ch = text[prev]
+            if ch.isLetter || ch == "." {
+                tokenStart = prev
+            } else {
+                break
+            }
+        }
+        guard tokenStart < periodIndex else { return false }
+        let token = String(text[tokenStart..<periodIndex]).lowercased()
+        if Self.sentenceAbbreviations.contains(token) {
+            return true
+        }
+        // Single-letter initial like "J. Smith" when preceded by start or whitespace.
+        if token.count == 1, token.allSatisfy(\.isLetter) {
+            return tokenStart == text.startIndex || text[text.index(before: tokenStart)].isWhitespace
+        }
+        return false
     }
 
     /// True once the display cap has cut `continuation` somewhere later

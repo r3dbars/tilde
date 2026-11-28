@@ -2,15 +2,15 @@ import TildeCore
 import Foundation
 
 enum CloudPauseBackendChoice: String, CaseIterable, Identifiable, Sendable {
-    case antigravityNeon = "antigravity-neon"
     case antigravityHydrogen = "antigravity-hydrogen"
+    case antigravityNeon = "antigravity-neon"
     case codexSol = "codex-sol"
 
     var id: String { rawValue }
     var displayName: String {
         switch self {
-        case .antigravityNeon: "Gemini 4 Neon (Google · Writer)"
         case .antigravityHydrogen: "Gemini 4 Hydrogen (Google · Fast)"
+        case .antigravityNeon: "Gemini 4 Neon (Google · Writer)"
         case .codexSol: "GPT-6.2 Sol (OpenAI Codex)"
         }
     }
@@ -99,13 +99,13 @@ struct TildeSettings {
     }
 
     /// Selected Tier-2 Cloud Pause Thinker backend when opt-in Cloud Pause
-    /// Thinker is enabled. Defaults to Google Gemini 4 Neon via local
+    /// Thinker is enabled. Defaults to Google Gemini 4 Hydrogen via local
     /// Antigravity ACP. Has zero effect while `cloudPauseThinkerEnabled == false`.
     var cloudPauseBackend: CloudPauseBackendChoice {
         get {
             guard let raw = app.string(forKey: AppKey.cloudPauseBackend.rawValue),
                   let choice = CloudPauseBackendChoice(rawValue: raw) else {
-                return .antigravityNeon
+                return .antigravityHydrogen
             }
             return choice
         }

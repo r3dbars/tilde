@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox.Events
 import TildeCore
 import CoreGraphics
 import ServiceManagement
@@ -161,7 +162,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         onScreenMemoryEvent: Self.screenMemoryEventHandler(
             for: screenCaptureService,
             prewarmer: scaffoldPrewarmer,
-            includesWindowTitle: completionProductProfile.includesWindowTitleInScene
+            includesWindowTitle: completionProductProfile.includesWindowTitleInScene,
+            readAheadHandler: launchMode == .production
+                ? Self.cloudPauseReadAheadHandler(
+                    for: self,
+                    sceneSuggestionOptions: completionProductProfile.sceneSuggestionOptions
+                )
+                : nil
         ),
         suggestionsGate: Self.suggestionsGate,
         screenMemoryToggleGate: Self.screenMemoryToggleGate,
@@ -222,6 +229,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 appDelegate?.cloudPauseCoordinator
             }) else { return nil }
             return await coordinator.complete(request)
+        }
+    }
+
+    /// Strict fail-closed empty-cursor read-ahead prefetch hook fired from
+    /// `prewarmFreshSceneIfAvailable` ONLY in `.production` mode. Never
+    /// instantiates `cloudPauseCoordinator` and performs zero work when
+    /// `CloudPauseThinkerEnabled == false` (the default), when Screen Memory
+    /// or Screen Recording permission is unavailable, during Secure Event
+    /// Input, on excluded apps, or on sensitive/prompt-injection/suppressed/
+    /// non-actionable scenes.
+    private nonisolated static func cloudPauseReadAheadHandler(
+        for appDelegate: AppDelegate,
+        sceneSuggestionOptions: SceneSuggestionPolicy.Options
+    ) -> @Sendable (ScreenScene.Scene?, String?) -> Void {
+        { [weak appDelegate] scene, bundleIdentifier in
+            guard Self.cloudPauseGate(),
+                  Self.suggestionsGate(),
+                  !IsSecureEventInputEnabled(),
+                  let scene,
+                  let bundleIdentifier,
+                  PersonalHistoryEvent.validBundleIdentifier(bundleIdentifier) else {
+                return
+            }
+            let configuredExcludedApps = TildeSettings().personalHistoryExcludedApps
+            guard !DefaultExcludedApps.isExcluded(
+                bundleIdentifier,
+                configuredExcludedApps: configuredExcludedApps
+            ) else {
+                return
+            }
+            guard !SensitiveScenePolicy.isSensitive(scene: scene) else {
+                return
+            }
+            guard let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: .forPersistence) else {
+                return
+            }
+            let windowTitles = [scene.windowTitle, scrubbedScene.windowTitle]
+                .compactMap { $0 }
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if !windowTitles.isEmpty,
+               SceneSuggestionPolicy.suppressionReason(
+                   scene: ScreenScene.Scene(
+                       mode: .referencing,
+                       conversationTurns: [],
+                       referenceSnippets: windowTitles
+                   ),
+                   textBeforeCursor: nil,
+                   options: sceneSuggestionOptions
+               ) == .promptInjection {
+                return
+            }
+            guard CloudPausePolicy.isActionableEmptyCursorScene(scrubbedScene),
+                  CloudPausePolicy.emptyCursorSuppressionReason(
+                      scene: scrubbedScene,
+                      options: sceneSuggestionOptions
+                  ) == nil else {
+                return
+            }
+
+            let register = ContinuationRegister.following(
+                scene: scene,
+                hostBundleIdentifier: bundleIdentifier
+            )
+            let request = CloudPauseRequest(
+                kind: .emptyCursor,
+                scrubbedContext: "",
+                register: register,
+                scrubbedScene: scrubbedScene,
+                appBundleIdentifier: bundleIdentifier,
+                fieldSessionIdentifier: nil
+            )
+            Task(priority: .utility) { [weak appDelegate] in
+                guard Self.cloudPauseGate(),
+                      Self.suggestionsGate(),
+                      !IsSecureEventInputEnabled() else {
+                    return
+                }
+                guard let coordinator = await MainActor.run(body: { [weak appDelegate] in
+                    appDelegate?.cloudPauseCoordinator
+                }) else {
+                    return
+                }
+                await coordinator.prefetchEmptyCursorIfNeeded(request)
+            }
         }
     }
 
@@ -324,7 +415,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private nonisolated static func screenMemoryEventHandler(
         for service: ScreenCaptureService,
         prewarmer: ScaffoldPrewarmer,
-        includesWindowTitle: Bool
+        includesWindowTitle: Bool,
+        readAheadHandler: (@Sendable (ScreenScene.Scene?, String?) -> Void)?
     ) -> @Sendable (ScreenMemoryInputEvent) -> Void {
         { event in
             Task {
@@ -342,7 +434,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             bundleIdentifier: target?.bundleIdentifier,
                             fieldSessionIdentifier: event.sessionIdentifier,
                             expectedTarget: target,
-                            includesWindowTitle: includesWindowTitle
+                            includesWindowTitle: includesWindowTitle,
+                            readAheadHandler: readAheadHandler
                         )
                     }
                 case .typingPaused:
@@ -368,7 +461,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             bundleIdentifier: target?.bundleIdentifier,
                             fieldSessionIdentifier: event.sessionIdentifier,
                             expectedTarget: target,
-                            includesWindowTitle: includesWindowTitle
+                            includesWindowTitle: includesWindowTitle,
+                            readAheadHandler: readAheadHandler
                         )
                     }
                 }
@@ -382,7 +476,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bundleIdentifier: String?,
         fieldSessionIdentifier: String?,
         expectedTarget: TypingTargetIdentity?,
-        includesWindowTitle: Bool
+        includesWindowTitle: Bool,
+        readAheadHandler: (@Sendable (ScreenScene.Scene?, String?) -> Void)? = nil
     ) async {
         guard TildeSettings().screenMemoryEnabled else { return }
         let scene = await service.freshScene(
@@ -396,6 +491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             bundleIdentifier: bundleIdentifier,
             includesWindowTitle: includesWindowTitle
         )
+        readAheadHandler?(scene, bundleIdentifier)
     }
 
     /// Screen Memory plan Phase 2 PR 2b: the SAME settings gate
@@ -671,6 +767,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startObservingFrontmostAppForScreenMemory() {
         let prewarmer = scaffoldPrewarmer
         let includesWindowTitle = completionProductProfile.includesWindowTitleInScene
+        let readAheadHandler: (@Sendable (ScreenScene.Scene?, String?) -> Void)? = launchMode == .production
+            ? Self.cloudPauseReadAheadHandler(
+                for: self,
+                sceneSuggestionOptions: completionProductProfile.sceneSuggestionOptions
+            )
+            : nil
         lastForegroundApplication = Self.foregroundApplication(
             from: NSWorkspace.shared.frontmostApplication
         ) ?? lastForegroundApplication
@@ -699,7 +801,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         bundleIdentifier: activated?.bundleIdentifier,
                         fieldSessionIdentifier: nil,
                         expectedTarget: nil,
-                        includesWindowTitle: includesWindowTitle
+                        includesWindowTitle: includesWindowTitle,
+                        readAheadHandler: readAheadHandler
                     )
                 }
             }
@@ -720,6 +823,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastFrontWindowIdentity = identity
         let prewarmer = scaffoldPrewarmer
         let includesWindowTitle = completionProductProfile.includesWindowTitleInScene
+        let readAheadHandler: (@Sendable (ScreenScene.Scene?, String?) -> Void)? = launchMode == .production
+            ? Self.cloudPauseReadAheadHandler(
+                for: self,
+                sceneSuggestionOptions: completionProductProfile.sceneSuggestionOptions
+            )
+            : nil
         Task { [screenCaptureService] in
             let outcome = await screenCaptureService.noteWindowChanged(
                 target: identity.map { Self.typingTarget(from: $0, sessionIdentifier: "") }
@@ -731,7 +840,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     bundleIdentifier: identity?.bundleIdentifier,
                     fieldSessionIdentifier: nil,
                     expectedTarget: nil,
-                    includesWindowTitle: includesWindowTitle
+                    includesWindowTitle: includesWindowTitle,
+                    readAheadHandler: readAheadHandler
                 )
             }
         }
@@ -813,6 +923,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !enabled {
             scaffoldPrewarmer.clearScene()
             ghostBrainServerHost.clearTokenBiasCache()
+            if hasInitializedCloudPauseCoordinator {
+                let coordinator = self.cloudPauseCoordinator
+                Task { await coordinator.clearReadAheadCache() }
+            }
             Task { [screenCaptureService] in
                 await screenCaptureService.forgetCapturedScreenState()
             }

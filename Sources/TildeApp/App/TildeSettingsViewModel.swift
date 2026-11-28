@@ -82,7 +82,7 @@ final class TildeSettingsViewModel: ObservableObject {
     @Published private(set) var screenRecordingGranted = false
     @Published private(set) var personalizationEnabled = false
     @Published private(set) var cloudPauseThinkerEnabled = false
-    @Published private(set) var cloudPauseBackend: CloudPauseBackendChoice = .antigravityNeon
+    @Published private(set) var cloudPauseBackend: CloudPauseBackendChoice = .antigravityHydrogen
     @Published private(set) var selectedProductionModel: TildeModelChoice?
     @Published private(set) var selectedPreviewModel: PreviewModelChoice?
     @Published private(set) var hasLocalOCREvaluationSamples = false
@@ -369,7 +369,7 @@ final class TildeSettingsViewModel: ObservableObject {
     }
 
     var cloudPauseThinkerExplanation: String {
-        "Off by default (100% local). When on, uses your selected local Antigravity (Google Gemini 4 Neon / Hydrogen) or Codex (OpenAI) subscription + local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Scrubs secrets locally, never sends Personal History, and always honors Secure Input and ignored apps."
+        "Off by default (100% local). When on, uses your selected local Antigravity (Google Gemini 4 Hydrogen / Neon) or Codex (OpenAI) subscription + local Transcripted embeddings only on empty actionable replies and 500 ms silent pauses. Scrubs secrets locally, never sends Personal History, and always honors Secure Input and ignored apps."
     }
 
     var privacySummaryText: String {

@@ -1047,7 +1047,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
         switch kind {
         case .emptyCursor:
             cleanResult = CompletionOutputCleaner(
-                maxVisibleWords: CloudPausePolicy.emptyCursorMaximumVisibleWords
+                maxVisibleWords: CloudPausePolicy.emptyCursorMaximumVisibleWords,
+                maxVisibleCharacters: CloudPausePolicy.emptyCursorMaximumVisibleCharacters,
+                maxSentences: CloudPausePolicy.emptyCursorMaximumSentences
             ).cleanWithReason(rawCandidate, after: nil)
         case .pauseEscalation:
             cleanResult = CompletionOutputCleaner(

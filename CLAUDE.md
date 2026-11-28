@@ -11,10 +11,14 @@ cloud subprocesses and zero user-derived network egress while OFF (matching the
 Screen Memory covenant and loopback-only release egress proof). When explicitly
 enabled by the user, only three locally scrubbed context sources may be sent
 through the user's selected local authenticated CLI subscription
-(`antigravity`/`agy acp` for Google Gemini 4 Neon [default] / Hydrogen, or
-`codex app-server` for OpenAI) on empty-cursor / 500ms-pause fallbacks (with
-owner-approved 250ms speculative pause prefetch behind a strict 500ms
-pause/reveal gate): (1) locally scrubbed text before cursor in
+(`antigravity`/`agy acp` for Google Gemini 4 Hydrogen [default] / Neon, or
+`codex app-server` for OpenAI GPT-6.2 Sol) on empty-cursor / 500ms-pause
+fallbacks (with owner-approved 250ms speculative pause prefetch behind a strict
+500ms pause/reveal gate, and opt-in memory-only empty-cursor read-ahead
+prefetch when Screen Memory detects an actionable unanswered incoming thread —
+never persisted to disk and cleared immediately on toggle-off, backend switch,
+Screen Memory off, or memory-index delete): (1) locally scrubbed text before
+cursor in
 the focused field, (2) locally scrubbed active screen scene/conversation
 context (only when Screen Memory is ON and neither sensitive nor excluded), and
 (3) top-K locally scrubbed relevant on-device Transcripted memory snippets.

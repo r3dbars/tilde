@@ -163,7 +163,7 @@ struct TildeSettingsViewModelTests {
         )
 
         #expect(!model.cloudPauseThinkerEnabled)
-        #expect(model.cloudPauseBackend == .antigravityNeon)
+        #expect(model.cloudPauseBackend == .antigravityHydrogen)
         #expect(model.privacySummaryText.contains("stay on this Mac"))
         #expect(model.cloudPauseThinkerExplanation.contains("100% local"))
         #expect(model.cloudPauseThinkerExplanation.contains("Antigravity"))
@@ -176,23 +176,23 @@ struct TildeSettingsViewModelTests {
         #expect(model.cloudPauseThinkerEnabled)
         #expect(settings.cloudPauseThinkerEnabled)
         #expect(model.privacySummaryText.contains("Cloud Pause Thinker"))
-        #expect(model.privacySummaryText.contains("Gemini 4 Neon"))
+        #expect(model.privacySummaryText.contains("Gemini 4 Hydrogen"))
         #expect(observedCallbacks == [true])
         #expect(observedNotifications == [true])
 
-        model.setCloudPauseBackend(.antigravityHydrogen)
-        #expect(model.cloudPauseBackend == .antigravityHydrogen)
-        #expect(settings.cloudPauseBackend == .antigravityHydrogen)
-        #expect(model.privacySummaryText.contains("Gemini 4 Hydrogen"))
-        #expect(observedBackends == [.antigravityHydrogen])
-        #expect(observedBackendNotifications == ["antigravity-hydrogen"])
+        model.setCloudPauseBackend(.antigravityNeon)
+        #expect(model.cloudPauseBackend == .antigravityNeon)
+        #expect(settings.cloudPauseBackend == .antigravityNeon)
+        #expect(model.privacySummaryText.contains("Gemini 4 Neon"))
+        #expect(observedBackends == [.antigravityNeon])
+        #expect(observedBackendNotifications == ["antigravity-neon"])
 
         model.setCloudPauseBackend(.codexSol)
         #expect(model.cloudPauseBackend == .codexSol)
         #expect(settings.cloudPauseBackend == .codexSol)
         #expect(model.privacySummaryText.contains("GPT-6.2 Sol"))
-        #expect(observedBackends == [.antigravityHydrogen, .codexSol])
-        #expect(observedBackendNotifications == ["antigravity-hydrogen", "codex-sol"])
+        #expect(observedBackends == [.antigravityNeon, .codexSol])
+        #expect(observedBackendNotifications == ["antigravity-neon", "codex-sol"])
 
         let reopened = TildeSettingsViewModel(
             appDelegate: nil,

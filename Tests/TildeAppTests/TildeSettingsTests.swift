@@ -105,7 +105,7 @@ struct TildeSettingsTests {
         #expect(app.object(forKey: "CloudPauseThinkerEnabled") as? Bool == false)
     }
 
-    @Test("Cloud Pause backend defaults to Gemini 4 Neon and persists in the app domain")
+    @Test("Cloud Pause backend defaults to Gemini 4 Hydrogen and persists in the app domain")
     func cloudPauseBackendPreference() {
         let keyboardName = "tilde.tests.keyboard.\(UUID().uuidString)"
         let appName = "tilde.tests.app.\(UUID().uuidString)"
@@ -115,22 +115,23 @@ struct TildeSettingsTests {
         app.removePersistentDomain(forName: appName)
         let settings = TildeSettings(keyboard: keyboard, app: app)
 
-        #expect(settings.cloudPauseBackend == .antigravityNeon)
+        #expect(CloudPauseBackendChoice.allCases == [.antigravityHydrogen, .antigravityNeon, .codexSol])
+        #expect(settings.cloudPauseBackend == .antigravityHydrogen)
         #expect(app.object(forKey: "CloudPauseBackend") == nil)
         #expect(!settings.cloudPauseThinkerEnabled)
 
-        settings.cloudPauseBackend = .antigravityHydrogen
-        #expect(settings.cloudPauseBackend == .antigravityHydrogen)
-        #expect(app.string(forKey: "CloudPauseBackend") == "antigravity-hydrogen")
+        settings.cloudPauseBackend = .antigravityNeon
+        #expect(settings.cloudPauseBackend == .antigravityNeon)
+        #expect(app.string(forKey: "CloudPauseBackend") == "antigravity-neon")
         #expect(keyboard.object(forKey: "CloudPauseBackend") == nil)
 
         settings.cloudPauseBackend = .codexSol
         #expect(settings.cloudPauseBackend == .codexSol)
         #expect(app.string(forKey: "CloudPauseBackend") == "codex-sol")
 
-        // Unknown persisted raw value safely falls back to Gemini 4 Neon.
+        // Unknown persisted raw value safely falls back to Gemini 4 Hydrogen.
         app.set("unknown-backend", forKey: "CloudPauseBackend")
-        #expect(settings.cloudPauseBackend == .antigravityNeon)
+        #expect(settings.cloudPauseBackend == .antigravityHydrogen)
 
         #expect(CloudPauseBackendChoice.antigravityNeon.displayName == "Gemini 4 Neon (Google · Writer)")
         #expect(CloudPauseBackendChoice.antigravityHydrogen.displayName == "Gemini 4 Hydrogen (Google · Fast)")
