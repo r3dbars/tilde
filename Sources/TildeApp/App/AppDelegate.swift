@@ -229,6 +229,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         replyLabMessageRecorder: launchMode == .production
             ? Self.replyLabMessageRecorder
             : nil,
+        replyLabDisabledHandler: launchMode == .production
+            ? Self.replyLabDisabledHandler
+            : nil,
         replyLabGate: launchMode == .production
             ? Self.replyLabGate
             : nil,
@@ -284,6 +287,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             scene: scene,
             expectedGeneration: expectedGeneration
         )
+    }
+
+    @Sendable private nonisolated static func replyLabDisabledHandler() {
+        ReplyLabStore.clearPendingOutcomes()
     }
 
     private nonisolated static func replyLabGate() -> Bool {

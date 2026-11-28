@@ -2139,4 +2139,437 @@ struct ReplyLabStoreTests {
         #expect(written[0]["type"] as? String == "served")
         #expect(written[0]["replyID"] as? String == bufferedID)
     }
+
+    // MARK: Review Round 3
+
+    @Test("R3-1: .message with fieldSessionIdentifier drops fail-closed when sceneProvider returns nil")
+    func messageWithFieldSessionDropsWhenSceneProviderReturnsNil() async throws {
+        final class MessageBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [ReplyOutcomeEvent] = []
+            func append(_ event: ReplyOutcomeEvent) { lock.withLock { items.append(event) } }
+            var all: [ReplyOutcomeEvent] { lock.withLock { items } }
+        }
+        final class SceneBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: ScreenScene.Scene?
+            var current: ScreenScene.Scene? {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+
+        let recorded = MessageBox()
+        let sceneBox = SceneBox()
+        let runtime = LlamaServerProcessHost(port: 19_929, assetResolver: { nil })
+        let hostWithSceneProvider = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            sceneProvider: { _, _, _, _ in sceneBox.current },
+            suggestionsGate: { true },
+            screenMemoryToggleGate: { true },
+            replyLabMessageRecorder: { event, _, _ in recorded.append(event) },
+            replyLabGate: { true },
+            excludedAppsProvider: { [] },
+            secureEventInputChecker: { false },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+
+        // Field/app changed -> sceneProvider returns nil -> drop chat & email messages carrying fieldSessionIdentifier.
+        sceneBox.current = nil
+        await hostWithSceneProvider.recordReplyOutcome(ReplyOutcomeEvent(
+            replyID: UUID().uuidString,
+            kind: .message,
+            sentText: "see you at six",
+            app: "com.apple.MobileSMS",
+            fieldSessionIdentifier: UUID().uuidString
+        ))
+        await hostWithSceneProvider.recordReplyOutcome(ReplyOutcomeEvent(
+            replyID: UUID().uuidString,
+            kind: .message,
+            sentText: "Sounds good, thanks.",
+            app: "com.apple.mail",
+            fieldSessionIdentifier: UUID().uuidString
+        ))
+        #expect(recorded.all.isEmpty)
+
+        // With a non-sensitive scene resolved for that session -> recorded.
+        sceneBox.current = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: "does six still work?")],
+            referenceSnippets: [],
+            windowTitle: "Avery"
+        )
+        let matchedID = UUID().uuidString
+        await hostWithSceneProvider.recordReplyOutcome(ReplyOutcomeEvent(
+            replyID: matchedID,
+            kind: .message,
+            sentText: "six still works",
+            app: "com.apple.MobileSMS",
+            fieldSessionIdentifier: UUID().uuidString
+        ))
+        #expect(recorded.all.map(\.replyID) == [matchedID])
+
+        // Without a fieldSessionIdentifier, a chat message with nil scene still records.
+        sceneBox.current = nil
+        let sessionlessID = UUID().uuidString
+        await hostWithSceneProvider.recordReplyOutcome(ReplyOutcomeEvent(
+            replyID: sessionlessID,
+            kind: .message,
+            sentText: "sounds good",
+            app: "com.apple.MobileSMS"
+        ))
+        #expect(recorded.all.map(\.replyID) == [matchedID, sessionlessID])
+
+        // Without any sceneProvider installed, a chat message with fieldSessionIdentifier still records.
+        let hostWithoutSceneProvider = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            sceneProvider: nil,
+            suggestionsGate: { true },
+            screenMemoryToggleGate: { true },
+            replyLabMessageRecorder: { event, _, _ in recorded.append(event) },
+            replyLabGate: { true },
+            excludedAppsProvider: { [] },
+            secureEventInputChecker: { false },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+        let noProviderID = UUID().uuidString
+        await hostWithoutSceneProvider.recordReplyOutcome(ReplyOutcomeEvent(
+            replyID: noProviderID,
+            kind: .message,
+            sentText: "on my way",
+            app: "com.apple.MobileSMS",
+            fieldSessionIdentifier: UUID().uuidString
+        ))
+        #expect(recorded.all.map(\.replyID) == [matchedID, sessionlessID, noProviderID])
+    }
+
+    @Test("R3-2: Cloud served and attempt lines fall back to replyLabGenerationProvider when Reply Lab turned on mid-request")
+    func cloudServedAndAttemptFallBackToGenerationAtRecordTimeWhenEnabledMidFlight() async throws {
+        final class AsyncLatch: @unchecked Sendable {
+            private let lock = NSLock()
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func wait() async {
+                await withCheckedContinuation { cont in
+                    let alreadyOpen = lock.withLock { () -> Bool in
+                        if opened { return true }
+                        waiters.append(cont)
+                        return false
+                    }
+                    if alreadyOpen { cont.resume() }
+                }
+            }
+            func signal() {
+                let toResume = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    opened = true
+                    let current = waiters
+                    waiters.removeAll()
+                    return current
+                }
+                for cont in toResume { cont.resume() }
+            }
+        }
+        final class GenBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [UInt64?] = []
+            func append(_ gen: UInt64?) { lock.withLock { values.append(gen) } }
+            var all: [UInt64?] { lock.withLock { values } }
+        }
+
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("ReplyLab/reply-lab.jsonl")
+        let replyLab = FlagBox(false)
+        let store = ReplyLabStore(fileURL: url, isEnabled: { replyLab.current })
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: "are we still on for lunch?")],
+            referenceSnippets: [],
+            windowTitle: "Jamie"
+        )
+
+        func runMidFlightEnableCase(providerResult: CloudPauseProviderResponse?) async throws {
+            replyLab.current = false
+            let recorderStarted = AsyncLatch()
+            let releaseRecorder = AsyncLatch()
+            let recorderFinished = AsyncLatch()
+            let recordedGenerations = GenBox()
+            let expectedAtRecord = store.currentGeneration
+            let runtime = LlamaServerProcessHost(port: 19_930, assetResolver: { nil })
+            let host = GhostBrainServerHost(
+                runtime: runtime,
+                personalHistory: ReplyLabStubIngester(),
+                sceneProvider: { _, _, _, _ in scene },
+                suggestionsGate: { true },
+                screenMemoryToggleGate: { true },
+                cloudPauseProvider: { _ in
+                    // Reply Lab was OFF at request start (`trace.replyLabGeneration == nil`),
+                    // then turned ON before the cloud provider returns.
+                    replyLab.current = true
+                    return providerResult
+                },
+                replyLabGenerationProvider: { store.currentGeneration },
+                replyLabServedRecorder: { record, expectedGeneration in
+                    recordedGenerations.append(expectedGeneration)
+                    recorderStarted.signal()
+                    await releaseRecorder.wait()
+                    await store.recordServed(record, expectedGeneration: expectedGeneration)
+                    recorderFinished.signal()
+                },
+                replyLabAttemptRecorder: { record, expectedGeneration in
+                    recordedGenerations.append(expectedGeneration)
+                    recorderStarted.signal()
+                    await releaseRecorder.wait()
+                    await store.recordAttempt(record, expectedGeneration: expectedGeneration)
+                    recorderFinished.signal()
+                },
+                replyLabGate: { replyLab.current },
+                cloudPauseGate: { true },
+                excludedAppsProvider: { [] },
+                secureEventInputChecker: { false },
+                diagnostics: .disabled,
+                productProfile: .production
+            )
+
+            _ = await host.handleCloudPause(GhostBrainRequest(
+                context: "",
+                app: "com.apple.MobileSMS",
+                opportunityID: UUID().uuidString,
+                requestKind: .emptyCursor
+            ))
+            await recorderStarted.wait()
+            // Non-nil generation must have been read at record time, so deleting now drops the write.
+            #expect(recordedGenerations.all == [expectedAtRecord])
+            #expect(await store.deleteAll())
+            releaseRecorder.signal()
+            await recorderFinished.wait()
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+        }
+
+        try await runMidFlightEnableCase(providerResult: CloudPauseProviderResponse(text: "yes lunch works"))
+        try await runMidFlightEnableCase(providerResult: nil)
+    }
+
+    @Test("R3-3: handleStandardCompletion avoids re-calling suggestionsGate in recordLocalServed while re-checking screenMemoryToggleGate")
+    func recordLocalServedReusesAwaitedSuggestionsGateResult() async throws {
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            var current: Int { lock.withLock { value } }
+        }
+        final class AsyncLatch: @unchecked Sendable {
+            private let lock = NSLock()
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func wait() async {
+                await withCheckedContinuation { cont in
+                    let alreadyOpen = lock.withLock { () -> Bool in
+                        if opened { return true }
+                        waiters.append(cont)
+                        return false
+                    }
+                    if alreadyOpen { cont.resume() }
+                }
+            }
+            func signal() {
+                let toResume = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    opened = true
+                    let current = waiters
+                    waiters.removeAll()
+                    return current
+                }
+                for cont in toResume { cont.resume() }
+            }
+        }
+
+        let gateCalls = CounterBox()
+        let toggleGate = FlagBox(true)
+        let suggestionsAllowedFlag = FlagBox(true)
+        let served = ServedBox()
+        let servedRecorded = AsyncLatch()
+        let runtime = LlamaServerProcessHost(port: 19_931, assetResolver: { nil })
+        let host = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            sceneProvider: { _, _, _, _ in nil },
+            suggestionsGate: {
+                gateCalls.increment()
+                return suggestionsAllowedFlag.current
+            },
+            screenMemoryToggleGate: { toggleGate.current },
+            replyLabServedRecorder: { record, _ in
+                served.append(record)
+                servedRecorded.signal()
+            },
+            replyLabGate: { true },
+            excludedAppsProvider: { [] },
+            secureEventInputChecker: { false },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+
+        // 1. Normal completion: suggestionsGate is called once on the request path, not re-called in recordLocalServed.
+        var fds: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        defer {
+            close(fds[0])
+            close(fds[1])
+        }
+        _ = await host.handleStandardCompletion(
+            GhostBrainRequest(context: "see you ", app: "com.apple.MobileSMS", opportunityID: UUID().uuidString),
+            connection: fds[0],
+            isReadyForCompletion: { true },
+            decide: { _, _, _, _, _, _, _, _ in
+                LlamaCompletionEngine.Decision(
+                    suggestion: CompletionSuggestion(text: "soon"),
+                    reason: .shown,
+                    generated: true,
+                    generatorMilliseconds: 9,
+                    firstStableWordMilliseconds: 4
+                )
+            }
+        )
+        await servedRecorded.wait()
+        #expect(served.all.count == 1)
+        #expect(gateCalls.current == 1)
+
+        // 2. Cancelled-stream completion after partial: suggestionsGate is still called only once.
+        let cancelledRecorded = AsyncLatch()
+        let cancelledGateCalls = CounterBox()
+        let cancelledHost = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            sceneProvider: { _, _, _, _ in nil },
+            suggestionsGate: {
+                cancelledGateCalls.increment()
+                return true
+            },
+            screenMemoryToggleGate: { true },
+            replyLabServedRecorder: { record, _ in
+                served.append(record)
+                cancelledRecorded.signal()
+            },
+            replyLabGate: { true },
+            excludedAppsProvider: { [] },
+            secureEventInputChecker: { false },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+        var fds2: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds2) == 0)
+        let serverFD2 = fds2[0]
+        let clientFD2 = fds2[1]
+        var clientClosed = false
+        defer {
+            close(serverFD2)
+            if !clientClosed { close(clientFD2) }
+        }
+        let streamTask = Task {
+            await cancelledHost.handleStandardCompletion(
+                GhostBrainRequest(context: "heading ", app: "com.apple.MobileSMS", opportunityID: UUID().uuidString),
+                connection: serverFD2,
+                isReadyForCompletion: { true },
+                decide: { _, _, _, _, _, _, _, onPartial in
+                    onPartial(CompletionSuggestion(text: "over "), 12)
+                    while !Task.isCancelled {
+                        try await Task.sleep(nanoseconds: 5_000_000)
+                    }
+                    throw CancellationError()
+                }
+            )
+        }
+        var byte: UInt8 = 0
+        var received = Data()
+        while received.last != 0x0A {
+            let count = Darwin.read(clientFD2, &byte, 1)
+            #expect(count == 1)
+            received.append(byte)
+        }
+        close(clientFD2)
+        clientClosed = true
+        _ = await streamTask.value
+        await cancelledRecorded.wait()
+        #expect(cancelledGateCalls.current == 1)
+
+        // 3. Direct recordLocalServed with suggestionsAllowed: false drops without calling suggestionsGate;
+        //    suggestionsAllowed: true skips suggestionsGate; suggestionsAllowed: nil falls back to calling suggestionsGate.
+        let beforeDirect = gateCalls.current
+        host.recordLocalServed(
+            opportunityID: UUID().uuidString, app: "com.apple.MobileSMS", context: "hi ",
+            scene: nil, text: "there", source: .base, register: .chat,
+            generatorMilliseconds: 5, firstStableWordMilliseconds: 2, requestMilliseconds: 8,
+            suggestionsAllowed: false
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        #expect(gateCalls.current == beforeDirect)
+        #expect(served.all.count == 2)
+
+        suggestionsAllowedFlag.current = false
+        host.recordLocalServed(
+            opportunityID: UUID().uuidString, app: "com.apple.MobileSMS", context: "hi ",
+            scene: nil, text: "there", source: .base, register: .chat,
+            generatorMilliseconds: 5, firstStableWordMilliseconds: 2, requestMilliseconds: 8,
+            suggestionsAllowed: true
+        )
+        for _ in 0..<50 where served.all.count < 3 { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(gateCalls.current == beforeDirect)
+        #expect(served.all.count == 3)
+
+        // Passing nil (caller did not await gate) preserves fallback check against suggestionsGate.
+        host.recordLocalServed(
+            opportunityID: UUID().uuidString, app: "com.apple.MobileSMS", context: "hi ",
+            scene: nil, text: "there", source: .base, register: .chat,
+            generatorMilliseconds: 5, firstStableWordMilliseconds: 2, requestMilliseconds: 8
+        )
+        for _ in 0..<50 where gateCalls.current == beforeDirect { try await Task.sleep(nanoseconds: 10_000_000) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(gateCalls.current == beforeDirect + 1)
+        #expect(served.all.count == 3)
+    }
+
+    @Test("R3-4: Turning Reply Lab off clears buffered pending outcomes via replyLabDisabledHandler")
+    func hostClearsPendingOutcomesWhenReplyLabDisabled() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("ReplyLab/reply-lab.jsonl")
+        let enabled = FlagBox(true)
+        let store = ReplyLabStore(fileURL: url, isEnabled: { enabled.current })
+        let runtime = LlamaServerProcessHost(port: 19_932, assetResolver: { nil })
+        let host = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            replyLabGenerationProvider: { store.currentGeneration },
+            replyLabOutcomeRecorder: { event, expectedGeneration in
+                await store.recordOutcome(event, expectedGeneration: expectedGeneration)
+            },
+            replyLabDisabledHandler: {
+                ReplyLabStore.clearPendingOutcomes(for: url)
+            },
+            replyLabGate: { enabled.current },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+
+        // 1. Buffer an early outcome while capture is ON.
+        let bufferedID = UUID().uuidString
+        await host.recordReplyOutcome(ReplyOutcomeEvent(replyID: bufferedID, kind: .shown))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        // 2. Turn Reply Lab OFF and send an outcome through the host -> short-circuits and clears pending buffer.
+        enabled.current = false
+        await host.recordReplyOutcome(ReplyOutcomeEvent(replyID: UUID().uuidString, kind: .dismissed))
+
+        // 3. Re-enable Reply Lab and write the served line -> the old buffered outcome must NOT flush.
+        enabled.current = true
+        await store.recordServed(servedRecord(replyID: bufferedID))
+        let written = try lines(at: url)
+        #expect(written.count == 1)
+        #expect(written[0]["type"] as? String == "served")
+        #expect(written[0]["replyID"] as? String == bufferedID)
+    }
 }

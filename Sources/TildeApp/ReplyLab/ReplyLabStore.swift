@@ -358,6 +358,16 @@ actor ReplyLabStore {
         Self.coordinator.currentGeneration(for: fileURL)
     }
 
+    /// Drops any in-memory buffered outcomes for `url`, e.g. when capture is
+    /// turned off on the host before a write reaches the store.
+    nonisolated static func clearPendingOutcomes(for url: URL = ReplyLabStore.fileURL()) {
+        coordinator.clearPendingOutcomes(for: url)
+    }
+
+    nonisolated func clearPendingOutcomes() {
+        Self.coordinator.clearPendingOutcomes(for: fileURL)
+    }
+
     private static func regularFileSize(at url: URL) -> Int64 {
         var info = stat()
         guard lstat(url.path, &info) == 0,

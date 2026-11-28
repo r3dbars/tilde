@@ -193,6 +193,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
     private let replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent, UInt64?) async -> Void)?
     private let replyLabAttemptRecorder: (@Sendable (ReplyLabAttemptRecord, UInt64?) async -> Void)?
     private let replyLabMessageRecorder: (@Sendable (ReplyOutcomeEvent, ScreenScene.Scene?, UInt64?) async -> Void)?
+    private let replyLabDisabledHandler: (@Sendable () -> Void)?
     private let replyLabGate: (@Sendable () -> Bool)?
     private let cloudPauseGate: (@Sendable () -> Bool)?
     /// Injectable excluded-app lookup for Tier-2 Cloud Pause gating. Defaults
@@ -236,6 +237,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent, UInt64?) async -> Void)? = nil,
         replyLabAttemptRecorder: (@Sendable (ReplyLabAttemptRecord, UInt64?) async -> Void)? = nil,
         replyLabMessageRecorder: (@Sendable (ReplyOutcomeEvent, ScreenScene.Scene?, UInt64?) async -> Void)? = nil,
+        replyLabDisabledHandler: (@Sendable () -> Void)? = nil,
         replyLabGate: (@Sendable () -> Bool)? = nil,
         cloudPauseGate: (@Sendable () -> Bool)? = nil,
         excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
@@ -283,6 +285,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.replyLabOutcomeRecorder = replyLabOutcomeRecorder
         self.replyLabAttemptRecorder = replyLabAttemptRecorder
         self.replyLabMessageRecorder = replyLabMessageRecorder
+        self.replyLabDisabledHandler = replyLabDisabledHandler
         self.replyLabGate = replyLabGate
         self.cloudPauseGate = cloudPauseGate
         self.excludedAppsProvider = excludedAppsProvider
@@ -841,7 +844,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                         firstStableWordMilliseconds: partials.streamedFirstStableWordMilliseconds,
                         requestMilliseconds: Self.milliseconds(since: requestStartedAt),
                         streamCancelled: true,
-                        expectedGeneration: replyLabGeneration
+                        expectedGeneration: replyLabGeneration,
+                        suggestionsAllowed: suggestionsAllowed
                     )
                 }
                 await withCheckedContinuation { continuation in
@@ -935,7 +939,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                         generatorMilliseconds: replyLabLocal.generatorMilliseconds,
                         firstStableWordMilliseconds: replyLabLocal.firstStableWordMilliseconds,
                         requestMilliseconds: Self.milliseconds(since: requestStartedAt),
-                        expectedGeneration: replyLabGeneration
+                        expectedGeneration: replyLabGeneration,
+                        suggestionsAllowed: suggestionsAllowed
                     )
                 }
             } else if !wroteFinal, let streamedText = partials.lastStreamedText {
@@ -951,7 +956,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                     firstStableWordMilliseconds: partials.streamedFirstStableWordMilliseconds,
                     requestMilliseconds: Self.milliseconds(since: requestStartedAt),
                     streamCancelled: true,
-                    expectedGeneration: replyLabGeneration
+                    expectedGeneration: replyLabGeneration,
+                    suggestionsAllowed: suggestionsAllowed
                 )
             }
             // Cancel and wait for the disconnect read source after writing the
@@ -1508,7 +1514,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
            let replyLabServedRecorder,
            let replyID = opportunityID,
            UUID(uuidString: replyID) != nil {
-            let expectedGeneration = trace.replyLabGeneration
+            let expectedGeneration = trace.replyLabGeneration ?? replyLabGenerationProvider?()
             var record = ReplyLabServedRecord(
                 replyID: replyID,
                 app: appBundle,
@@ -1874,7 +1880,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// never for digits-only codes, excluded apps, Secure Input, or sensitive
     /// scenes. Digits-only `.sent` texts are also dropped fail-closed.
     func recordReplyOutcome(_ event: ReplyOutcomeEvent) async {
-        guard isReplyLabEnabled else { return }
+        guard isReplyLabEnabled else {
+            replyLabDisabledHandler?()
+            return
+        }
         let expectedGeneration = replyLabGenerationProvider?()
         guard event.kind == .message else {
             if event.kind == .sent,
@@ -1894,7 +1903,16 @@ final class GhostBrainServerHost: @unchecked Sendable {
               !Self.isDigitsAndWhitespaceOnly(sentText) else { return }
         let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
         guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: configuredExcludedApps) else { return }
-        let scene = await sceneProvider?(app, "", event.fieldSessionIdentifier, nil)
+        let scene: ScreenScene.Scene?
+        if let sceneProvider {
+            let resolvedScene = await sceneProvider(app, "", event.fieldSessionIdentifier, nil)
+            if event.fieldSessionIdentifier != nil, resolvedScene == nil {
+                return
+            }
+            scene = resolvedScene
+        } else {
+            scene = nil
+        }
         let register = ContinuationRegister.from(bundleIdentifier: app)
         guard register == .chat || register == .email || scene?.mode == .replying else { return }
         guard !SensitiveScenePolicy.isSensitive(scene: scene) else { return }
@@ -1919,12 +1937,14 @@ final class GhostBrainServerHost: @unchecked Sendable {
         firstStableWordMilliseconds: Int?,
         requestMilliseconds: Int,
         streamCancelled: Bool? = nil,
-        expectedGeneration: UInt64? = nil
+        expectedGeneration: UInt64? = nil,
+        suggestionsAllowed: Bool? = nil
     ) {
         guard isReplyLabEnabled,
               let replyLabServedRecorder,
               let replyID = opportunityID, UUID(uuidString: replyID) != nil,
               let app, PersonalHistoryEvent.validBundleIdentifier(app),
+              suggestionsAllowed != false,
               screenMemoryToggleGate?() ?? true,
               !secureEventInputChecker(),
               !SensitiveScenePolicy.isSensitive(scene: scene) else { return }
@@ -1936,7 +1956,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         let digest = configuration.digestSHA256
         let registerRaw = register.rawValue
         let screenMemoryToggleGate = self.screenMemoryToggleGate
-        let suggestionsGate = self.suggestionsGate
+        let suggestionsGate = suggestionsAllowed == nil ? self.suggestionsGate : nil
         Task.detached(priority: .utility) {
             guard screenMemoryToggleGate?() ?? true,
                   suggestionsGate?() ?? true else { return }
@@ -1994,7 +2014,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
         guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: configuredExcludedApps) else { return }
         let attemptID = opportunityID.flatMap { UUID(uuidString: $0) != nil ? $0 : nil } ?? UUID().uuidString
-        let expectedGeneration = trace.replyLabGeneration
+        let expectedGeneration = trace.replyLabGeneration ?? replyLabGenerationProvider?()
         var record = ReplyLabAttemptRecord(
             attemptID: attemptID,
             app: app,
