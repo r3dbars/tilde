@@ -939,6 +939,31 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     private(set) var insertTextReplacementRanges: [NSRange] = []
     /// A host that ignores `setMarkedText`'s / `insertText`'s `replacementRange`.
     var honorsReplacementRange = true
+    /// A Chromium/Electron-like host whose `attributedSubstring` and
+    /// `selectedRange` reads return a cached pre-mutation snapshot until
+    /// `settle()` refreshes the snapshot, while `markedRange()` is browser-side
+    /// and synchronous and mutations apply to the live document.
+    var readsLagMutations = false {
+        didSet {
+            if readsLagMutations {
+                cachedText = text
+                cachedSelection = selection
+            } else {
+                cachedText = nil
+                cachedSelection = nil
+            }
+        }
+    }
+    private var cachedText: String?
+    private var cachedSelection: NSRange?
+    /// A host that clamps an out-of-range `replacementRange` end to `doc.length`
+    /// (like Chromium's range clamping) instead of falling back to inserting at caret.
+    var clampOutOfRangeReplacement = false
+    /// A host that commits marked text into the document when `setMarkedText("")`
+    /// arrives while marked text is active.
+    var commitsMarkedTextOnClear = false
+    /// Attributes from the most recent `setMarkedText` NSAttributedString call.
+    private(set) var lastSetMarkedTextAttributes: [NSAttributedString.Key: Any]?
     /// A Chromium-style async host applies `setMarkedText` later;
     /// `settleMarkedText()` applies it.
     var appliesMarkedTextImmediately = true
@@ -951,8 +976,13 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     private func validRange(_ range: NSRange) -> NSRange? {
         guard range.location != NSNotFound, range.length != NSNotFound,
               range.location >= 0, range.length >= 0,
-              let text, NSMaxRange(range) <= (text as NSString).length else { return nil }
-        return range
+              let text else { return nil }
+        let length = (text as NSString).length
+        if NSMaxRange(range) <= length { return range }
+        if clampOutOfRangeReplacement, range.location <= length {
+            return NSRange(location: range.location, length: length - range.location)
+        }
+        return nil
     }
 
     /// Returns `activeMarkedRange` only when it is still live inside `text`
@@ -980,11 +1010,15 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
         }
     }
 
-    func setText(_ newText: String) {
+    func setText(_ newText: String, caret: Int? = nil) {
         activeMarkedRange = NSRange(location: NSNotFound, length: 0)
         activeMarkedText = ""
         text = newText
-        selection = NSRange(location: newText.utf16.count, length: 0)
+        selection = NSRange(location: caret ?? newText.utf16.count, length: 0)
+        if readsLagMutations {
+            cachedText = text
+            cachedSelection = selection
+        }
     }
 
     func resetCallCounts() {
@@ -1059,6 +1093,10 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
         for entry in inserts {
             applyInsert(entry.text, replacementRange: entry.replacementRange, preserveLaterMarkedRange: true)
         }
+        if readsLagMutations {
+            cachedText = text
+            cachedSelection = selection
+        }
     }
 
     /// The host finalizes its marked text into real text in place, the way a
@@ -1073,9 +1111,16 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
                 length: 0
             )
         }
+        if readsLagMutations {
+            cachedText = text
+            cachedSelection = selection
+        }
     }
 
     func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
+        if let attributed = string as? NSAttributedString, attributed.length > 0 {
+            lastSetMarkedTextAttributes = attributed.attributes(at: 0, effectiveRange: nil)
+        }
         let marked = (string as? String) ?? (string as? NSAttributedString)?.string ?? ""
         setMarkedTextCalls.append(marked)
         setMarkedTextSelectionRanges.append(selectionRange)
@@ -1083,6 +1128,10 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
         hostCalls.append("mark:\(marked)")
         if !appliesMarkedTextImmediately {
             pendingMarkedText = (marked, selectionRange, replacementRange)
+            return
+        }
+        if commitsMarkedTextOnClear, marked.isEmpty, liveMarkedRange() != nil {
+            simulateHostUnmark()
             return
         }
         applyMarkedText(marked, selectionRange: selectionRange, replacementRange: replacementRange)
@@ -1146,6 +1195,9 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
 
     func selectedRange() -> NSRange {
         selectedRangeCalls += 1
+        if readsLagMutations, let cachedSelection {
+            return cachedSelection
+        }
         return selection
     }
 
@@ -1158,8 +1210,9 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
         if let attributedSubstringOverride {
             return attributedSubstringOverride(range).map(NSAttributedString.init(string:))
         }
-        guard let text else { return nil }
-        let ns = text as NSString
+        let readableText = readsLagMutations ? cachedText : text
+        guard let readableText else { return nil }
+        let ns = readableText as NSString
         guard range.location != NSNotFound,
               range.location >= 0,
               range.length >= 0,
@@ -1168,7 +1221,7 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
         }
         return NSAttributedString(string: ns.substring(with: range))
     }
-    func length() -> Int { text?.utf16.count ?? 0 }
+    func length() -> Int { (readsLagMutations ? cachedText : text)?.utf16.count ?? 0 }
     func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
     func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! {
         attributesCalls += 1
@@ -3205,21 +3258,21 @@ struct GhostInputControllerInstructedReplyTests {
 
     // MARK: - Restore (removes only the spinner; command stays untouched)
 
-    @Test("A failure, an empty reply, or a decline removes only the spinner and leaves the command untouched")
+    @Test("Infrastructure failure restores immediately, while empty or declined replies show a brief ghost note cleared by timeout, key, click, or blur")
     func failureRestores() async throws {
-        let failures: [@Sendable (String) -> GhostBrainResponse] = [
-            { id in Self.stamped(GhostBrainResponse.silence(reason: .unsupportedFact, opportunityID: id)) },
+        // 1. Infrastructure failures and mismatched opportunity IDs restore immediately without a ghost note.
+        let hardFailures: [@Sendable (String) -> GhostBrainResponse] = [
             { _ in Self.stamped(.unavailable) },
             { _ in Self.stamped(.timeout) },
-            { id in Self.stamped(GhostBrainResponse(outcome: .suggestion, suggestion: "   ", opportunityID: id)) },
             { _ in Self.stamped(GhostBrainResponse.suggestion("for someone else", source: .cloudPause)
                 .stamped(opportunityID: UUID().uuidString, reason: .shown, generated: true)) },
         ]
-        for failure in failures {
+        for failure in hardFailures {
             try await withCloudPause {
                 let h = makeHarness(reply: failure)
                 #expect(h.controller.handle(returnKey, client: h.client))
                 #expect(await waitUntilDone(h) == "restored")
+                #expect(!h.controller.isInstructedReplyDeclinedNoteVisibleForTesting)
                 #expect(h.client.text == original)
                 // Command was never removed, so restore never calls insertText.
                 #expect(h.client.insertTextCalls.isEmpty)
@@ -3227,6 +3280,73 @@ struct GhostInputControllerInstructedReplyTests {
                 #expect(h.client.markedText.isEmpty)
                 #expect(h.events().map(\.kind) == [.dismissed])
                 #expect(h.controller.activeCloudReplyIDForTesting == nil)
+            }
+        }
+
+        // 2. Empty or declined model responses show the brief ghost note in ghost style
+        //    (never inserted as real text) and auto-clear after ~2.5 s.
+        let note = GhostInputController.instructedReplyDeclinedGhostNote
+        let noteDelay = GhostInputController.defaultInstructedReplyDeclinedNoteNanoseconds
+        let declinedResponses: [@Sendable (String) -> GhostBrainResponse] = [
+            { id in Self.stamped(GhostBrainResponse.silence(reason: .unsupportedFact, opportunityID: id)) },
+            { id in Self.stamped(GhostBrainResponse(outcome: .suggestion, suggestion: "   ", opportunityID: id)) },
+        ]
+        for declined in declinedResponses {
+            try await withCloudPause {
+                let h = makeHarness(reply: declined)
+                let cleared = SignalBox()
+                h.controller.onInstructedReplyDeclinedNoteClearedForTesting = { cleared.signal() }
+                #expect(h.controller.handle(returnKey, client: h.client))
+                #expect(await waitUntilDone(h) == "restored")
+                #expect(h.controller.isInstructedReplyDeclinedNoteVisibleForTesting)
+                #expect(h.client.markedText == note)
+                #expect(h.client.text == original + note)
+                #expect(h.client.insertTextCalls.isEmpty)
+                #expect(h.client.lastSetMarkedTextAttributes?[.foregroundColor] != nil)
+                #expect(h.client.lastSetMarkedTextAttributes?[.font] != nil)
+                #expect(h.events().map(\.kind) == [.dismissed])
+                #expect(h.controller.activeCloudReplyIDForTesting == nil)
+
+                // Wait for the ~2.5 s dismiss timer to arm, then fire it.
+                await h.clock.waitForSleep(nanoseconds: noteDelay)
+                readopt()
+                #expect(h.clock.fireFirst(where: { $0 == noteDelay }) != nil)
+                await cleared.wait()
+                #expect(!h.controller.isInstructedReplyDeclinedNoteVisibleForTesting)
+                #expect(h.client.markedText.isEmpty)
+                #expect(h.client.text == original)
+                #expect(h.client.insertTextCalls.isEmpty)
+            }
+        }
+
+        // 3. The ghost note is removed immediately on Escape, any typed key, click, or blur (never inserted).
+        let dismissals: [(String, (Harness) -> Void, String)] = [
+            ("escape", { h in
+                #expect(h.controller.handle(self.escapeKey, client: h.client))
+            }, original),
+            ("typed key", { h in
+                _ = h.controller.handle(self.key("!", keyCode: 18), client: h.client)
+            }, original + "!"),
+            ("click", { h in
+                h.controller.handleMouseDown(client: h.client)
+            }, original),
+            ("blur", { h in
+                h.controller.handleDeactivateServer(client: h.client)
+            }, original),
+        ]
+        for (label, dismissAction, expectedText) in dismissals {
+            try await withCloudPause {
+                let h = makeHarness(reply: { id in
+                    Self.stamped(GhostBrainResponse.silence(reason: .emptyOutput, opportunityID: id))
+                })
+                #expect(h.controller.handle(returnKey, client: h.client))
+                #expect(await waitUntilDone(h) == "restored")
+                #expect(h.client.markedText == note, "\(label)")
+                dismissAction(h)
+                #expect(!h.controller.isInstructedReplyDeclinedNoteVisibleForTesting, "\(label)")
+                #expect(h.client.markedText.isEmpty, "\(label)")
+                #expect(h.client.text == expectedText, "\(label)")
+                #expect(!h.client.insertTextCalls.contains { $0.contains("couldn't write") }, "\(label)")
             }
         }
     }
@@ -3661,6 +3781,164 @@ struct GhostInputControllerInstructedReplyTests {
             #expect(await waitUntilDone(h) == "replacement-ignored")
             #expect(h.client.insertTextCalls.count == 1)
             #expect(h.events().isEmpty)
+        }
+
+        // 3. Return arriving within the 100 ms deferred verification window flushes
+        //    verification synchronously before noteCommitKey so Reply Lab attributes
+        //    the send to the inserted reply without duplicate events.
+        try await withCloudPause {
+            let gate = InstructedReplyGate()
+            let h = makeHarness(bundle: "com.google.Chrome", gate: gate)
+            h.client.appliesInsertsImmediately = false
+            #expect(h.controller.handle(returnKey, client: h.client))
+            let replyID = await gate.waitForStart()
+            gate.release(with: defaultSuccessResponse(replyID: replyID))
+
+            await h.clock.waitForSleep(nanoseconds: verifyDelay)
+            readopt()
+            // Host settles the reply, and the writer hits Return BEFORE the 100 ms timer fires.
+            h.client.settle()
+            #expect(h.stages.stages == ["writing"])
+            #expect(h.events().isEmpty)
+
+            #expect(!h.controller.handle(returnKey, client: h.client))
+            #expect(h.stages.stages == ["writing", "inserted"])
+            #expect(h.events().map(\.kind) == [.shown, .acceptedAll])
+            #expect(h.controller.activeCloudReplyIDForTesting == replyID)
+            #expect(h.controller.pendingReplyLabSendReplyIDForTesting == replyID)
+            #expect(h.controller.messageAcceptedReplyIDsForTesting == [replyID])
+
+            // Host clears the field on send: `.sent` and `.message` attribute to `replyID`.
+            h.client.setText("")
+            h.controller.resolvePendingReplyLabSendForTesting(client: h.client, final: true)
+            #expect(h.events().map(\.kind) == [.shown, .acceptedAll, .sent, .message])
+            #expect(h.events().first { $0.kind == .sent }?.replyID == replyID)
+            #expect(h.events().first { $0.kind == .message }?.linkedReplyIDs == [replyID])
+        }
+    }
+
+    @Test("Stale-read Chromium/Electron host and commit-on-clear host never delete text after caret on finish, lost, or restore")
+    func staleReadAndCommitOnClearHostsPreserveTextAfterCaret() async throws {
+        let verifyDelay = GhostInputController.instructedReplyAsyncPostInsertVerifyNanoseconds
+        let before = "Hi there "
+        let cmd = "@@ say no"
+        let replyText = "No thanks."
+        let tailCases: [(String, String)] = [
+            ("caret-at-end", ""),
+            ("text-after-caret", " -- sent from my phone, call me later"),
+        ]
+
+        // 1. Stale-read Chromium host (`readsLagMutations = true`, both clamp and at-caret modes):
+        //    markedRange() is read BEFORE setMarkedText(""), so spinnerLength stays 0 and
+        //    text after the caret is never eaten.
+        for clamp in [true, false] {
+            for (label, after) in tailCases {
+                try await withCloudPause {
+                    let gate = InstructedReplyGate()
+                    let h = makeHarness(
+                        text: before + cmd + after,
+                        bundle: "com.google.Chrome",
+                        gate: gate
+                    )
+                    h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+                    h.client.readsLagMutations = true
+                    h.client.clampOutOfRangeReplacement = clamp
+
+                    #expect(h.controller.handle(returnKey, client: h.client))
+                    let replyID = await waitForStart(gate)
+                    // Renderer acks the marked spinner while the cloud call is in flight.
+                    h.client.settle()
+                    #expect(h.client.text == before + cmd + GhostInputController.instructedReplySpinnerFrames[0] + after)
+
+                    gate.release(with: Self.stamped(
+                        GhostBrainResponse.suggestion(replyText, register: .chat, source: .cloudPause)
+                            .stamped(opportunityID: replyID, reason: .shown, generated: true)
+                    ))
+                    await h.clock.waitForSleep(nanoseconds: verifyDelay)
+                    readopt()
+                    h.client.settle()
+                    #expect(h.clock.fireFirst(where: { $0 == verifyDelay }) != nil)
+                    #expect(await waitUntilDone(h) == "inserted", "\(label) clamp=\(clamp)")
+                    #expect(h.client.text == before + replyText + after, "\(label) clamp=\(clamp)")
+                    #expect(h.client.insertTextReplacementRanges.last == NSRange(
+                        location: (before as NSString).length,
+                        length: (cmd as NSString).length
+                    ), "\(label) clamp=\(clamp)")
+                }
+            }
+        }
+
+        // 2. Stale-read host on the failed-verification ("lost") branch with text after caret:
+        //    skips committed-frame lookup because markedRange was non-empty before clear,
+        //    so zero characters after the caret are deleted.
+        try await withCloudPause {
+            let after = " -- sent from my phone, call me later"
+            let gate = InstructedReplyGate()
+            let h = makeHarness(text: before + cmd + after, bundle: "com.google.Chrome", gate: gate)
+            h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+            h.client.readsLagMutations = true
+            h.client.clampOutOfRangeReplacement = true
+
+            #expect(h.controller.handle(returnKey, client: h.client))
+            let replyID = await waitForStart(gate)
+            // Renderer acks spinner, then the prefix before the command changes underneath while spinner remains marked.
+            h.client.settle()
+            let mutatedPrefix = "Yo there "
+            h.client.text = mutatedPrefix + cmd + GhostInputController.instructedReplySpinnerFrames[0] + after
+            h.client.settle()
+            let insertsBefore = h.client.insertTextCalls.count
+
+            gate.release(with: Self.stamped(
+                GhostBrainResponse.suggestion(replyText, register: .chat, source: .cloudPause)
+                    .stamped(opportunityID: replyID, reason: .shown, generated: true)
+            ))
+            #expect(await waitUntilDone(h) == "lost")
+            h.client.settle()
+            #expect(h.client.insertTextCalls.count == insertsBefore)
+            #expect(h.client.text == mutatedPrefix + cmd + after)
+        }
+
+        // 3. Stale-read host on restore (Escape / click) with text after caret:
+        //    clears marked spinner only, never calls insertText(""), preserves trailing text.
+        try await withCloudPause {
+            let after = " -- sent from my phone, call me later"
+            let gate = InstructedReplyGate()
+            let h = makeHarness(text: before + cmd + after, bundle: "com.google.Chrome", gate: gate)
+            h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+            h.client.readsLagMutations = true
+            h.client.clampOutOfRangeReplacement = true
+
+            #expect(h.controller.handle(returnKey, client: h.client))
+            _ = await waitForStart(gate)
+            h.client.settle()
+
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            h.client.settle()
+            #expect(h.client.insertTextCalls.isEmpty)
+            #expect(h.client.markedText.isEmpty)
+            #expect(h.client.text == before + cmd + after)
+        }
+
+        // 4. Commit-on-clear host (`commitsMarkedTextOnClear = true`):
+        //    spinnerLength is 0 on insertText, and verifyAndCompleteInstructedReplyInsert's
+        //    trailing-frame cleanup removes ONLY the committed frame, preserving text after caret.
+        for (label, after) in tailCases {
+            try await withCloudPause {
+                let gate = InstructedReplyGate()
+                let h = makeHarness(text: before + cmd + after, gate: gate)
+                h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+                h.client.commitsMarkedTextOnClear = true
+
+                #expect(h.controller.handle(returnKey, client: h.client))
+                let replyID = await waitForStart(gate)
+                gate.release(with: Self.stamped(
+                    GhostBrainResponse.suggestion(replyText, register: .chat, source: .cloudPause)
+                        .stamped(opportunityID: replyID, reason: .shown, generated: true)
+                ))
+                #expect(await waitUntilDone(h) == "inserted", "\(label)")
+                #expect(h.client.text == before + replyText + after, "\(label)")
+                #expect(h.client.markedText.isEmpty, "\(label)")
+            }
         }
     }
 
@@ -4104,6 +4382,99 @@ struct GhostInputControllerInstructedReplyTests {
                 #expect(!h.controller.handle(key("\r", keyCode: 36, modifiers: [.shift]), client: h.client))
                 await flushWithTimeout(capture)
                 #expect(await sink.events.map(\.text) == ["Note @@ alpha"])
+            }
+        }
+
+        // 6. Click inside an `@@` command then continue typing: holds the resumed
+        //    segment via a single live-context read (no per-keystroke reads) and
+        //    never flushes command characters into Personal History.
+        do {
+            let sink = EventSink()
+            let flushClock = ManualFlushScheduler()
+            let capture = makeCapture(sink, flushClock)
+            await withCloudPause {
+                let h = makeHarness(text: "")
+                h.controller.personalHistoryCapture = capture
+                for ch in "Hey Maya, @@ tell" {
+                    readopt()
+                    _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
+                }
+                readopt()
+                // Click inside `"@@ tell"` (after `"@@ te"`).
+                h.controller.handleMouseDown(client: h.client)
+                h.client.selection = NSRange(location: ("Hey Maya, @@ te" as NSString).length, length: 0)
+                await flushWithTimeout(capture)
+                readopt()
+                #expect(await sink.events.map(\.text) == ["Hey Maya, "])
+
+                h.client.resetCallCounts()
+                // First keystroke reads live context once; subsequent keystrokes do zero live reads.
+                _ = h.controller.handle(key("x", keyCode: 0), client: h.client)
+                let readsAfterFirst = h.client.attributedSubstringCalls
+                #expect(readsAfterFirst == 1)
+                for ch in "yz" {
+                    readopt()
+                    _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
+                }
+                #expect(h.client.attributedSubstringCalls == readsAfterFirst)
+                flushClock.fireAll()
+                await flushWithTimeout(capture)
+                readopt()
+                #expect(await sink.events.map(\.text) == ["Hey Maya, "])
+
+                h.controller.handleDeactivateServer(client: h.client)
+                await flushWithTimeout(capture)
+                let finalTexts = await sink.events.map(\.text)
+                #expect(finalTexts == ["Hey Maya, "])
+                #expect(!finalTexts.contains { $0.contains("@@") || $0.contains("xyz") || $0.contains("te") })
+            }
+        }
+
+        // 7. Left/Right arrow keys inside an `@@` command then continue typing:
+        //    nothing from the command is flushed into Personal History.
+        do {
+            let sink = EventSink()
+            let flushClock = ManualFlushScheduler()
+            let capture = makeCapture(sink, flushClock)
+            let leftArrow = key("\u{F702}", keyCode: 123, modifiers: [.numericPad, .function])
+            let rightArrow = key("\u{F703}", keyCode: 124, modifiers: [.numericPad, .function])
+            await withCloudPause {
+                let h = makeHarness(text: "")
+                h.controller.personalHistoryCapture = capture
+                for ch in "Hey Maya, @@ tell" {
+                    readopt()
+                    _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
+                }
+                readopt()
+                // Move left two characters inside `"@@ tell"`, then type `"st"`.
+                #expect(!h.controller.handle(leftArrow, client: h.client))
+                h.client.selection = NSRange(location: ("Hey Maya, @@ te" as NSString).length, length: 0)
+                for ch in "st" {
+                    readopt()
+                    _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
+                }
+                flushClock.fireAll()
+                await flushWithTimeout(capture)
+                readopt()
+                #expect(await sink.events.map(\.text) == ["Hey Maya, "])
+
+                // Move right to the end of `"@@ testll"` and continue typing `" him"`.
+                #expect(!h.controller.handle(rightArrow, client: h.client))
+                h.client.selection = NSRange(location: ("Hey Maya, @@ testll" as NSString).length, length: 0)
+                for ch in " him" {
+                    readopt()
+                    _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
+                }
+                flushClock.fireAll()
+                await flushWithTimeout(capture)
+                readopt()
+                #expect(await sink.events.map(\.text) == ["Hey Maya, "])
+
+                h.controller.handleDeactivateServer(client: h.client)
+                await flushWithTimeout(capture)
+                let finalTexts = await sink.events.map(\.text)
+                #expect(finalTexts == ["Hey Maya, "])
+                #expect(!finalTexts.contains { $0.contains("@@") || $0.contains("st") || $0.contains("him") })
             }
         }
     }

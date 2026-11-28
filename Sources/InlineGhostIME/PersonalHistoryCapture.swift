@@ -224,9 +224,12 @@ final class PersonalHistoryCapture: @unchecked Sendable {
     /// Discards only the trailing `@@ …` command portion from buffered events
     /// belonging to `sessionIdentifier` when the buffered tail matches
     /// `suffix`, preserving any earlier draft text in that segment and
-    /// releasing its hold. If the buffered tail does not match `suffix` (for
-    /// example after an edit that broke continuity), falls back to discarding
-    /// the entire segment so command keystrokes can never become
+    /// releasing its hold. When `suffix` itself ends with the entire buffered
+    /// segment (a segment resumed mid-command after Backspace, a click, or
+    /// arrow keys), removes only those buffered command events without marking
+    /// `sessionIdentifier` permanently discarded so later typing is never
+    /// dropped. If the buffered text mismatches unexpectedly, falls back to
+    /// discarding the entire segment so command keystrokes can never become
     /// personalization data or voice examples.
     func discardCommandSuffix(_ suffix: String, sessionIdentifier: String) {
         guard !sessionIdentifier.isEmpty else { return }
@@ -236,11 +239,31 @@ final class PersonalHistoryCapture: @unchecked Sendable {
                 pending[$0].sessionIdentifier == sessionIdentifier
                     && !attemptedEventIDs.contains(pending[$0].id)
             }
-            guard !suffix.isEmpty, !indices.isEmpty else {
+            guard !indices.isEmpty else {
+                if !hasUnheldPendingEvents() {
+                    cancelScheduledFlush?()
+                    cancelScheduledFlush = nil
+                }
+                return
+            }
+            guard !suffix.isEmpty else {
                 discardSegmentOnQueue(sessionIdentifier: sessionIdentifier)
                 return
             }
             let combined = indices.map { pending[$0].text }.joined()
+            if suffix.hasSuffix(combined) {
+                for idx in indices.sorted(by: >) {
+                    pending.remove(at: idx)
+                }
+                retainAttemptedIDsStillPending()
+                if hasUnheldPendingEvents() {
+                    scheduleFlush(after: flushDelay)
+                } else {
+                    cancelScheduledFlush?()
+                    cancelScheduledFlush = nil
+                }
+                return
+            }
             guard combined.hasSuffix(suffix) else {
                 discardSegmentOnQueue(sessionIdentifier: sessionIdentifier)
                 return

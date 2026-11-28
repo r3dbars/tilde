@@ -223,25 +223,60 @@ struct PersonalHistoryCaptureTests {
         #expect(!finalEvents.contains { $0.text.contains("@@") || $0.text.contains("tell her") })
     }
 
-    @Test("discardCommandSuffix falls back to discarding the segment when the buffered tail does not match")
+    @Test("discardCommandSuffix drops only the held tail on a resumed segment without dropping later typing, and fails closed on mismatch")
     func discardCommandSuffixFallbackDropsSegment() async {
-        let fixture = Fixture(flushDelay: 0.04)
-        fixture.enable()
-        let permit = fixture.capture.permit(
-            appBundleIdentifier: "com.example.Editor",
-            secureInput: false
-        )!
-        fixture.capture.holdSegment(sessionIdentifier: "seg-partial")
-        fixture.capture.record(
-            text: "her yes",
-            source: .typed,
-            sessionIdentifier: "seg-partial",
-            permit: permit
-        )
-        // Buffered tail only has "her yes", not the full "@@ tell her yes": falls back to discarding the segment.
-        fixture.capture.discardCommandSuffix("@@ tell her yes", sessionIdentifier: "seg-partial")
-        await fixture.capture.flushAndWait()
-        #expect(await fixture.sink.events.isEmpty)
+        // 1. Resumed segment buffered only the tail ("her yes") of "@@ tell her yes":
+        //    discards that buffered command tail without poisoning the segment for later typing.
+        do {
+            let fixture = Fixture(flushDelay: 0.04)
+            fixture.enable()
+            let permit = fixture.capture.permit(
+                appBundleIdentifier: "com.example.Editor",
+                secureInput: false
+            )!
+            fixture.capture.holdSegment(sessionIdentifier: "seg-partial")
+            fixture.capture.record(
+                text: "her yes",
+                source: .typed,
+                sessionIdentifier: "seg-partial",
+                permit: permit
+            )
+            fixture.capture.discardCommandSuffix("@@ tell her yes", sessionIdentifier: "seg-partial")
+            await fixture.capture.flushAndWait()
+            #expect(await fixture.sink.events.isEmpty)
+
+            // Later ordinary typing on the same segment must not be dropped.
+            fixture.capture.record(
+                text: "ordinary follow-up",
+                source: .typed,
+                sessionIdentifier: "seg-partial",
+                permit: permit
+            )
+            await fixture.capture.flushAndWait()
+            let events = await fixture.sink.events
+            #expect(events.map(\.text) == ["ordinary follow-up"])
+        }
+
+        // 2. Genuine mismatch (buffered text is neither a superset nor a suffix of the command):
+        //    fails closed and discards the segment.
+        do {
+            let fixture = Fixture(flushDelay: 0.04)
+            fixture.enable()
+            let permit = fixture.capture.permit(
+                appBundleIdentifier: "com.example.Editor",
+                secureInput: false
+            )!
+            fixture.capture.holdSegment(sessionIdentifier: "seg-mismatch")
+            fixture.capture.record(
+                text: "unrelated draft",
+                source: .typed,
+                sessionIdentifier: "seg-mismatch",
+                permit: permit
+            )
+            fixture.capture.discardCommandSuffix("@@ tell her yes", sessionIdentifier: "seg-mismatch")
+            await fixture.capture.flushAndWait()
+            #expect(await fixture.sink.events.isEmpty)
+        }
     }
 
     @Test("releaseSegmentHold allows an abandoned held segment to flush")

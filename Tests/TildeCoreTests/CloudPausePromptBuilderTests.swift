@@ -39,7 +39,8 @@ struct CloudPausePromptBuilderTests {
         #expect(system.contains("Output ONLY the message text"))
         #expect(system.contains("by default 1-3 sentences"))
         #expect(system.contains("ONLY in Instruction, Conversation, Memories, or Draft"))
-        #expect(system.contains("placeholders"))
+        #expect(system.contains("Always write your best message following the Instruction; if a detail is unknown, phrase around it naturally; never use placeholders or brackets."))
+        #expect(!system.contains("<no_suggestion>"))
 
         let user = prompt.userPrompt
         let conversation = try #require(user.range(of: "Conversation:"))
