@@ -14,13 +14,14 @@ public enum CloudPausePolicy {
     public static let emptyCursorMaximumSentences = 2
     /// Maximum visible character count for empty-cursor replies.
     public static let emptyCursorMaximumVisibleCharacters = 240
-    /// Debounce after field focus before firing a background empty-cursor
-    /// prefetch so rapid focus switching never spawns wasted calls.
-    public static let emptyCursorDebounceNanoseconds: UInt64 = 120_000_000
+    /// Brief settle after field focus before querying for a cached read-ahead
+    /// or launching an empty-cursor prefetch so rapid focus switching never
+    /// spawns wasted calls while ready read-ahead replies pop immediately.
+    public static let emptyCursorDebounceNanoseconds: UInt64 = 30_000_000
     /// Minimum age since focus before revealing an empty-cursor reply
-    /// while the field is still empty, keeping presentation calm and intentional
-    /// while letting cached read-ahead hits feel near-instant.
-    public static let emptyCursorMinimumRevealAgeNanoseconds: UInt64 = 250_000_000
+    /// while the field is still empty (`0` so a ready read-ahead reply pops
+    /// immediately on click).
+    public static let emptyCursorMinimumRevealAgeNanoseconds: UInt64 = 0
     /// Delay after a silent Tier-1 completion before launching a speculative
     /// Tier-2 pause-escalation prefetch (250 ms). Presentation still waits
     /// until `pauseEscalationMinimumRevealAgeNanoseconds` (500 ms) has elapsed.

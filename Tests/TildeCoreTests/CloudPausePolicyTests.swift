@@ -146,7 +146,8 @@ struct CloudPausePolicyTests {
         // Speculative 250 ms prefetch + 500 ms reveal gate constants and empty-cursor reply caps
         #expect(CloudPausePolicy.pauseEscalationPrefetchDelayNanoseconds == 250_000_000)
         #expect(CloudPausePolicy.pauseEscalationMinimumRevealAgeNanoseconds == 500_000_000)
-        #expect(CloudPausePolicy.emptyCursorMinimumRevealAgeNanoseconds == 250_000_000)
+        #expect(CloudPausePolicy.emptyCursorDebounceNanoseconds == 30_000_000)
+        #expect(CloudPausePolicy.emptyCursorMinimumRevealAgeNanoseconds == 0)
         #expect(CloudPausePolicy.emptyCursorMaximumVisibleWords == 32)
         #expect(CloudPausePolicy.emptyCursorMaximumSentences == 2)
         #expect(CloudPausePolicy.emptyCursorMaximumVisibleCharacters == 240)
