@@ -54,10 +54,39 @@ safer, or simpler.
      both ON.
   **Personal History is never sent off-device** (even when Cloud Pause Thinker
   is enabled), except as scrubbed style examples under the separate
-  owner-approved `CloudPauseSendsPersonalVoice` opt-in (OFF by default). Raw unscrubbed text, secrets, and local paths are never sent;
+  owner-approved `CloudPauseSendsPersonalVoice` opt-in (OFF by default). Raw
+  unscrubbed text and secrets are never sent, and local paths are never sent
+  unless the owner turns on the rich-context opt-in below;
   local `SecretRules` scrubbing, macOS Secure Event Input, and excluded-app
   gates always fail closed, and at most one active cloud CLI child process may
   run at a time (teardown is serialized before starting a replacement backend).
+  - **Instructed replies (owner-approved, 2026-11-28):** while Cloud Pause
+    Thinker is ON, the writer may type `@@ <instruction>` in any field that is
+    not excluded and press plain Return. This is an explicit, user-invoked
+    Cloud Pause request: the instruction text is sent with exactly the same
+    `SecretRules` scrubbing as text before cursor, together with the draft
+    typed before `@@` and the usual sources under their usual gates (scene
+    only when Screen Memory is ON and not excluded; a sensitive scene does not
+    block the request but is dropped from the prompt and never recorded;
+    memories; voice examples only under `CloudPauseSendsPersonalVoice`). A
+    marked-text spinner replaces the command, and the finished message is
+    inserted as real text through IMKit (`insertText`), never sent; Escape, a
+    failure, a timeout, any other key, a click, or a composition ending puts
+    the exact command back. It is a live turn only: never read ahead, never
+    cached.
+  - **Rich context (owner opt-in, 2026-11-28):** `CloudPauseSendsRichContext`,
+    strictly OFF by default and effective only while Cloud Pause Thinker is
+    ON. When ON, every cloud prompt surface (text before cursor, scene and
+    window title, memories, voice examples, and instructed-reply instructions
+    and drafts, on live, read-ahead, and instructed requests alike) is
+    scrubbed with `SecretRules.ScrubConfig.forPromptContext` instead of
+    `.forPersistence`, and local paths are no longer stripped: structured
+    secrets (API keys, tokens, passwords, card numbers, and the other
+    `SecretRules` shapes) are still removed, while emails, phone numbers,
+    names, window titles, and local paths may be sent. Changing it wipes the
+    memory-only read-ahead cache, and a reply prefetched under one setting is
+    never served under the other. The on-device memory index itself stays
+    `.forPersistence`-scrubbed. When OFF, scrubbing is exactly as before.
   Backend-specific isolation boundaries:
   - **OpenAI Codex (`codex app-server`):** runs inside a dedicated Tilde-owned
     `0700` `CODEX_HOME` (with minimal `config.toml`,
@@ -91,8 +120,11 @@ safer, or simpler.
   past, and the scrubbed text sent within 10 minutes); and each message the
   writer sent with a plain Return that cleared the field, with or without help,
   linked to the replies accepted while writing it and the scrubbed scene it
-  answered. It exists so the owner's real moments can later replay, race, and
-  train candidate models. Excluded apps, Secure Input, and sensitive scenes are
+  answered. Instructed replies are recorded with their scrubbed instruction,
+  and a line whose cloud prompt used the rich-context opt-in is scrubbed with
+  the same `.forPromptContext` config the cloud saw, so replay matches. It
+  exists so the owner's real moments can later replay, race, and train
+  candidate models. Excluded apps, Secure Input, and sensitive scenes are
   never recorded. It is never synced, sent anywhere, or written to
   diagnostics, and Delete Learning Data and the Cloud Pause memory-index
   delete both wipe both files.
@@ -118,7 +150,8 @@ safer, or simpler.
   and never Personal History except scrubbed style examples under the separate
   `CloudPauseSendsPersonalVoice` opt-in) may be included alongside locally
   scrubbed text before cursor and top-K locally scrubbed on-device Transcripted
-  memory snippets on empty-cursor / 500ms-pause fallbacks (with owner-approved
+  memory snippets on empty-cursor / 500ms-pause fallbacks and the writer's
+  explicit `@@` instructed replies (with owner-approved
   250ms speculative pause prefetch behind a strict 500ms pause/reveal gate, and
   empty-cursor read-ahead prefetch on actionable unanswered incoming threads,
   storing read-ahead and live empty-cursor replies in the same memory-only

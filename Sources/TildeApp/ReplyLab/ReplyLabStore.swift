@@ -3,8 +3,10 @@ import TildeCore
 
 /// One served reply (Tier-2 cloud or Tier-1 local), as recorded for the Reply
 /// Lab answer key. Every text field has already been scrubbed with
-/// `SecretRules` (`.forPersistence`) on the request path before it reaches
-/// this record; `prompt` and `rawOutput` are re-scrubbed again on write.
+/// `SecretRules` on the request path before it reaches this record
+/// (`.forPersistence`, or `.forPromptContext` when `richContext` says the cloud
+/// prompt used the owner's rich-context opt-in); `prompt` and `rawOutput` are
+/// re-scrubbed again on write with that same config.
 struct ReplyLabServedRecord: Sendable, Equatable {
     let replyID: String
     let app: String
@@ -32,6 +34,13 @@ struct ReplyLabServedRecord: Sendable, Equatable {
     /// at least one partial reached the keyboard; `reply` holds the last
     /// streamed prefix actually written.
     var streamCancelled: Bool? = nil
+    /// `.instructedReply` only: the writer's scrubbed `@@` instruction.
+    var instruction: String? = nil
+    /// `true` when the cloud prompt was scrubbed under the owner's
+    /// `CloudPauseSendsRichContext` opt-in; this line's prompt and raw output
+    /// are then re-scrubbed with the same `.forPromptContext` config so a
+    /// replay sees exactly what the cloud saw. `nil` means the default.
+    var richContext: Bool? = nil
 }
 
 /// One Tier-2 cloud attempt that showed nothing (declined, filtered, stale,
@@ -51,6 +60,8 @@ struct ReplyLabAttemptRecord: Sendable, Equatable {
     var scene: ScreenScene.Scene? = nil
     var prompt: String? = nil
     var rawOutput: String? = nil
+    var instruction: String? = nil
+    var richContext: Bool? = nil
 }
 
 /// Owner-approved, local-only Reply Lab answer key (2026-11-27 owner
@@ -411,12 +422,15 @@ actor ReplyLabStore {
         if let scene = record.scene { line["scene"] = Self.sceneObject(scene) }
         if let model = record.model { line["model"] = model }
         if let digest = record.configurationDigest { line["configurationDigest"] = digest }
+        let config = Self.scrubConfig(richContext: record.richContext)
         if let prompt = record.prompt {
-            line["prompt"] = Self.scrubbed(prompt, limit: Self.maximumPromptCharacters, keep: .suffix)
+            line["prompt"] = Self.scrubbed(prompt, limit: Self.maximumPromptCharacters, keep: .suffix, config: config)
         }
         if let raw = record.rawOutput {
-            line["rawOutput"] = Self.scrubbed(raw, limit: Self.maximumRawOutputCharacters, keep: .prefix)
+            line["rawOutput"] = Self.scrubbed(raw, limit: Self.maximumRawOutputCharacters, keep: .prefix, config: config)
         }
+        if let instruction = record.instruction { line["instruction"] = instruction }
+        if record.richContext == true { line["richContext"] = true }
         if let register = record.register { line["register"] = register }
         if let value = record.requestMilliseconds { line["requestMilliseconds"] = value }
         if let value = record.sceneWaitMilliseconds { line["sceneWaitMilliseconds"] = value }
@@ -468,12 +482,15 @@ actor ReplyLabStore {
         if let model = record.model { line["model"] = model }
         if let context = record.context { line["context"] = context }
         if let scene = record.scene { line["scene"] = Self.sceneObject(scene) }
+        let config = Self.scrubConfig(richContext: record.richContext)
         if let prompt = record.prompt {
-            line["prompt"] = Self.scrubbed(prompt, limit: Self.maximumPromptCharacters, keep: .suffix)
+            line["prompt"] = Self.scrubbed(prompt, limit: Self.maximumPromptCharacters, keep: .suffix, config: config)
         }
         if let raw = record.rawOutput {
-            line["rawOutput"] = Self.scrubbed(raw, limit: Self.maximumRawOutputCharacters, keep: .prefix)
+            line["rawOutput"] = Self.scrubbed(raw, limit: Self.maximumRawOutputCharacters, keep: .prefix, config: config)
         }
+        if let instruction = record.instruction { line["instruction"] = instruction }
+        if record.richContext == true { line["richContext"] = true }
         append(line, kind: .standalone, expectedGeneration: expectedGeneration)
     }
 
@@ -513,12 +530,21 @@ actor ReplyLabStore {
         case suffix
     }
 
-    private static func scrubbed(_ text: String, limit: Int, keep: TruncationEdge) -> String {
+    private static func scrubConfig(richContext: Bool?) -> SecretRules.ScrubConfig {
+        CloudPausePromptBuilder.scrubConfig(richContext: richContext == true)
+    }
+
+    private static func scrubbed(
+        _ text: String,
+        limit: Int,
+        keep: TruncationEdge,
+        config: SecretRules.ScrubConfig = .forPersistence
+    ) -> String {
         let bounded: Substring = switch keep {
         case .prefix: text.prefix(limit)
         case .suffix: text.suffix(limit)
         }
-        return SecretRules.scrub(String(bounded), config: .forPersistence).clean
+        return SecretRules.scrub(String(bounded), config: config).clean
     }
 
     /// Actor-serialized deletion for this store's file.

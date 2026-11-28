@@ -927,6 +927,18 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     /// A Chromium-style host applies `insertText` later; `settle()` applies it.
     var appliesInsertsImmediately = true
     private var pendingInserts: [String] = []
+    /// The `replacementRange` of every `setMarkedText` / `insertText` call.
+    private(set) var setMarkedTextReplacementRanges: [NSRange] = []
+    private(set) var insertTextReplacementRanges: [NSRange] = []
+    /// A host that ignores `setMarkedText`'s `replacementRange` (marks at the
+    /// caret and leaves the replaced text in place).
+    var honorsReplacementRange = true
+
+    private func validRange(_ range: NSRange) -> NSRange? {
+        guard range.location != NSNotFound, range.length != NSNotFound,
+              let text, NSMaxRange(range) <= (text as NSString).length else { return nil }
+        return range
+    }
 
     init(bundleIdentifier: String, selection: NSRange, text: String? = nil) {
         self.clientBundleIdentifier = bundleIdentifier
@@ -953,9 +965,16 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     func insertText(_ string: Any!, replacementRange: NSRange) {
         guard let inserted = (string as? String) ?? (string as? NSAttributedString)?.string else { return }
         insertTextCalls.append(inserted)
+        insertTextReplacementRanges.append(replacementRange)
         hostCalls.append("insert:\(inserted)")
         // `insertText` replaces any marked text.
         markedText = ""
+        if let range = validRange(replacementRange), let current = text {
+            let replaced = (current as NSString).replacingCharacters(in: range, with: inserted)
+            text = replaced
+            selection = NSRange(location: range.location + inserted.utf16.count, length: 0)
+            return
+        }
         if appliesInsertsImmediately {
             applyInsert(inserted)
         } else {
@@ -983,7 +1002,12 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
         let marked = (string as? String) ?? (string as? NSAttributedString)?.string ?? ""
         setMarkedTextCalls.append(marked)
+        setMarkedTextReplacementRanges.append(replacementRange)
         hostCalls.append("mark:\(marked)")
+        if honorsReplacementRange, let range = validRange(replacementRange), let current = text {
+            text = (current as NSString).replacingCharacters(in: range, with: "")
+            selection = NSRange(location: range.location, length: 0)
+        }
         markedText = marked
     }
     func selectedRange() -> NSRange {
@@ -2192,5 +2216,413 @@ struct GhostInputControllerOpportunityTests {
         #expect(boundary("I am wri", punctuation: true, midWord: true) == .midWord)
         #expect(boundary("one thing,", punctuation: true, midWord: true) == .wordBoundary)
         #expect(boundary("see you ", punctuation: true, midWord: true) == .wordBoundary)
+    }
+}
+
+private final class InstructedCallRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [(draft: String, instruction: String, app: String, replyID: String)] = []
+    func record(_ draft: String, _ instruction: String, _ app: String, _ replyID: String) {
+        lock.withLock { items.append((draft, instruction, app, replyID)) }
+    }
+    var calls: [(draft: String, instruction: String, app: String, replyID: String)] { lock.withLock { items } }
+}
+
+/// `@@ <instruction>` + plain Return: the keyboard swaps the command for a
+/// marked spinner, inserts the finished message as real text, and restores the
+/// exact command on every other ending.
+@Suite("Ghost input controller instructed replies", .serialized)
+@MainActor
+struct GhostInputControllerInstructedReplyTests {
+    private let chat = "com.example.chat"
+    private let command = "@@ tell her thursday works but I'll be late"
+    private var original: String { "Hey Maya, " + command }
+
+    private func withCloudPause(
+        _ enabled: Bool = true,
+        replyLab: Bool = true,
+        _ body: () async throws -> Void
+    ) async rethrows {
+        ServedConfiguration.adopt(
+            GhostBrainResponse.recorded.stamped(cloudPauseEnabled: enabled, replyLabEnabled: replyLab)
+        )
+        defer {
+            ServedConfiguration.adopt(
+                GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: false)
+            )
+        }
+        try await body()
+    }
+
+    private func key(_ characters: String, keyCode: UInt16, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+        NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: modifiers,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: characters,
+            charactersIgnoringModifiers: characters,
+            isARepeat: false,
+            keyCode: keyCode
+        )!
+    }
+
+    private var returnKey: NSEvent { key("\r", keyCode: 36) }
+    private var escapeKey: NSEvent { key("\u{1B}", keyCode: 53) }
+
+    private func makeController(
+        text: String? = nil,
+        bundle: String? = nil,
+        reply: (@Sendable (String) -> GhostBrainResponse)? = nil,
+        holdNanoseconds: UInt64 = 0,
+        recorder: InstructedCallRecorder = InstructedCallRecorder()
+    ) -> (GhostInputController, FakeIMKTextInputClient, () -> [ReplyOutcomeEvent]) {
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: bundle ?? chat,
+            selection: NSRange(location: 0, length: 0),
+            text: text ?? original
+        )
+        controller.clientOverrideForTesting = .client(client)
+        var events: [ReplyOutcomeEvent] = []
+        controller.onReplyLabOutcomeForTesting = { events.append($0) }
+        let reply = reply ?? { replyID in
+            GhostBrainResponse.suggestion("Thursday works, but I'll be a bit late!", register: .chat, source: .cloudPause)
+                .stamped(opportunityID: replyID, reason: .shown, generated: true)
+                .stamped(cloudPauseEnabled: true, replyLabEnabled: true)
+        }
+        controller.instructedReplyCompletionForTesting = { draft, instruction, app, replyID in
+            recorder.record(draft, instruction, app, replyID)
+            if holdNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: holdNanoseconds)
+            }
+            return reply(replyID)
+        }
+        return (controller, client, { events })
+    }
+
+    /// Other `@MainActor` suites adopt (and reset) the process-wide served
+    /// configuration while this suite is suspended, so every awaited step
+    /// re-adopts it afterwards, and every test reply is stamped the way the
+    /// app stamps every line.
+    private func readopt() {
+        ServedConfiguration.adopt(
+            GhostBrainResponse.recorded.stamped(cloudPauseEnabled: true, replyLabEnabled: true)
+        )
+    }
+
+    nonisolated private static func stamped(_ response: GhostBrainResponse) -> GhostBrainResponse {
+        response.stamped(cloudPauseEnabled: true, replyLabEnabled: true)
+    }
+
+    private func waitUntilDone(_ controller: GhostInputController) async throws {
+        for _ in 0..<400 where controller.isInstructedReplyWritingForTesting {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        readopt()
+    }
+
+    // MARK: - Detection
+
+    @Test("Detection takes the last whitespace-bounded @@, ignores newlines and empty commands, and maps the range")
+    func detectionRules() throws {
+        func detect(_ text: String, caret: Int? = nil) -> GhostInputController.InstructedReplyCommand? {
+            GhostInputController.instructedReplyCommand(
+                textBeforeCaret: text,
+                caretLocation: caret ?? (text as NSString).length
+            )
+        }
+        let found = try #require(detect("Hey Maya, @@ tell her yes"))
+        #expect(found.instruction == "tell her yes")
+        #expect(found.draft == "Hey Maya, ")
+        #expect(found.commandText == "@@ tell her yes")
+        #expect(found.commandRange == NSRange(location: 10, length: 15))
+
+        #expect(detect("@@ one then @@ two")?.instruction == "two")
+        #expect(detect("@@ one then @@ two")?.draft == "@@ one then ")
+        #expect(detect("@@tell her yes")?.instruction == "tell her yes")
+        #expect(detect("mail me at x@@y.com")?.instruction == nil)
+        #expect(detect("@@ real one, cc x@@y")?.instruction == "real one, cc x@@y")
+        #expect(detect("@@ first line\nsecond") == nil)
+        #expect(detect("@@   ") == nil)
+        #expect(detect("@@") == nil)
+        #expect(detect("no command here") == nil)
+        #expect(detect("@@ " + String(repeating: "a", count: GhostBrainRequest.maximumInstructionCharacters))?.instruction.count
+            == GhostBrainRequest.maximumInstructionCharacters)
+        #expect(detect("@@ " + String(repeating: "a", count: GhostBrainRequest.maximumInstructionCharacters + 1)) == nil)
+        // A window that starts mid-document is not the start of the field.
+        #expect(detect("@@ hi", caret: 50) == nil)
+        let windowed = try #require(detect("x @@ hi", caret: 50))
+        #expect(windowed.commandRange == NSRange(location: 45, length: 5))
+    }
+
+    @Test("Only an eligible field may look for a command: Cloud Pause on, not paused, no Secure Input, not excluded")
+    func eligibility() {
+        #expect(GhostInputController.isInstructedReplyEligible(
+            cloudPauseEnabled: true, suggestionsActive: true, isSecureInput: false, bundleIdentifier: chat
+        ))
+        #expect(!GhostInputController.isInstructedReplyEligible(
+            cloudPauseEnabled: false, suggestionsActive: true, isSecureInput: false, bundleIdentifier: chat
+        ))
+        #expect(!GhostInputController.isInstructedReplyEligible(
+            cloudPauseEnabled: true, suggestionsActive: false, isSecureInput: false, bundleIdentifier: chat
+        ))
+        #expect(!GhostInputController.isInstructedReplyEligible(
+            cloudPauseEnabled: true, suggestionsActive: true, isSecureInput: true, bundleIdentifier: chat
+        ))
+        #expect(!GhostInputController.isInstructedReplyEligible(
+            cloudPauseEnabled: true, suggestionsActive: true, isSecureInput: false, bundleIdentifier: "com.1password.1password"
+        ))
+        #expect(!GhostInputController.isInstructedReplyEligible(
+            cloudPauseEnabled: true, suggestionsActive: true, isSecureInput: false, bundleIdentifier: ""
+        ))
+    }
+
+    @Test("With Cloud Pause off, in an excluded app, or without a command, Return is exactly today's Return")
+    func returnUntouched() async {
+        await withCloudPause(false) {
+            let recorder = InstructedCallRecorder()
+            let (controller, client, _) = makeController(recorder: recorder)
+            #expect(!controller.handle(returnKey, client: client))
+            #expect(client.setMarkedTextReplacementRanges.allSatisfy { $0.location == NSNotFound })
+            #expect(client.text == original)
+            #expect(!controller.isInstructedReplyWritingForTesting)
+            #expect(recorder.calls.isEmpty)
+        }
+        await withCloudPause {
+            let recorder = InstructedCallRecorder()
+            let (controller, client, _) = makeController(bundle: "com.1password.1password", recorder: recorder)
+            #expect(!controller.handle(returnKey, client: client))
+            #expect(!controller.isInstructedReplyWritingForTesting)
+            #expect(recorder.calls.isEmpty)
+        }
+        await withCloudPause {
+            let recorder = InstructedCallRecorder()
+            let (controller, client, _) = makeController(text: "Hey Maya, see you soon", recorder: recorder)
+            #expect(!controller.handle(returnKey, client: client))
+            // Reply Lab send detection still runs for an ordinary Return.
+            #expect(controller.hasPendingReplyLabSendForTesting)
+            #expect(recorder.calls.isEmpty)
+        }
+        await withCloudPause {
+            let recorder = InstructedCallRecorder()
+            let (controller, client, _) = makeController(recorder: recorder)
+            #expect(!controller.handle(key("\r", keyCode: 36, modifiers: [.shift]), client: client))
+            #expect(!controller.isInstructedReplyWritingForTesting)
+            #expect(recorder.calls.isEmpty)
+        }
+    }
+
+    // MARK: - Success
+
+    @Test("Return swaps the command for a marked spinner, then inserts the finished message as real text and reports shown + accepted-all")
+    func successInsertsMessage() async throws {
+        try await withCloudPause {
+            let recorder = InstructedCallRecorder()
+            let (controller, client, events) = makeController(recorder: recorder)
+            #expect(controller.handle(returnKey, client: client))
+            #expect(controller.isInstructedReplyWritingForTesting)
+            #expect(client.setMarkedTextCalls.last == GhostInputController.instructedReplySpinnerFrames[0])
+            #expect(client.setMarkedTextReplacementRanges.last == NSRange(location: 10, length: (command as NSString).length))
+            #expect(client.text == "Hey Maya, ")
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+
+            try await waitUntilDone(controller)
+            let call = try #require(recorder.calls.first)
+            #expect(call.draft == "Hey Maya, ")
+            #expect(call.instruction == "tell her thursday works but I'll be late")
+            #expect(call.app == chat)
+            #expect(client.text == "Hey Maya, Thursday works, but I'll be a bit late!")
+            #expect(client.insertTextCalls.last == "Thursday works, but I'll be a bit late!")
+            #expect(client.markedText.isEmpty)
+            #expect(!client.insertTextCalls.contains { $0.contains("writing") })
+            #expect(events().map(\.kind) == [.shown, .acceptedAll])
+            #expect(events().last?.acceptedCharacters == "Thursday works, but I'll be a bit late!".count)
+            #expect(events().allSatisfy { $0.replyID == call.replyID })
+            #expect(controller.activeCloudReplyIDForTesting == call.replyID)
+
+            // The writer edits nothing and presses Return: a normal send that
+            // Reply Lab attributes to the inserted reply.
+            #expect(!controller.handle(returnKey, client: client))
+            #expect(controller.pendingReplyLabSendReplyIDForTesting == call.replyID)
+        }
+    }
+
+    @Test("A visible ghost is dismissed, never committed, when the command starts")
+    func visibleGhostDismissed() async throws {
+        try await withCloudPause {
+            let (controller, client, _) = makeController()
+            controller.presentGhostForTesting(" GHOST_TEXT", client: client)
+            #expect(controller.isGhostVisibleForTesting)
+            #expect(controller.handle(returnKey, client: client))
+            #expect(!controller.isGhostVisibleForTesting)
+            try await waitUntilDone(controller)
+            #expect(!client.insertTextCalls.contains { $0.contains("GHOST_TEXT") })
+            #expect(client.text?.contains("GHOST_TEXT") == false)
+        }
+    }
+
+    // MARK: - Restore
+
+    @Test("A failure, an empty reply, or a decline restores the exact command")
+    func failureRestores() async throws {
+        let failures: [@Sendable (String) -> GhostBrainResponse] = [
+            { id in Self.stamped(GhostBrainResponse.silence(reason: .unsupportedFact, opportunityID: id)) },
+            { _ in Self.stamped(.unavailable) },
+            { _ in Self.stamped(.timeout) },
+            { id in Self.stamped(GhostBrainResponse(outcome: .suggestion, suggestion: "   ", opportunityID: id)) },
+            { _ in Self.stamped(GhostBrainResponse.suggestion("for someone else", source: .cloudPause)
+                .stamped(opportunityID: UUID().uuidString, reason: .shown, generated: true)) },
+        ]
+        for failure in failures {
+            try await withCloudPause {
+                let (controller, client, events) = makeController(reply: failure)
+                #expect(controller.handle(returnKey, client: client))
+                try await waitUntilDone(controller)
+                #expect(client.text == original)
+                #expect(client.insertTextCalls.last == command)
+                #expect(client.markedText.isEmpty)
+                #expect(events().map(\.kind) == [.dismissed])
+                #expect(controller.activeCloudReplyIDForTesting == nil)
+            }
+        }
+    }
+
+    @Test("Escape while writing restores the exact command and is swallowed")
+    func escapeRestores() async throws {
+        try await withCloudPause {
+            let (controller, client, events) = makeController(holdNanoseconds: 5_000_000_000)
+            #expect(controller.handle(returnKey, client: client))
+            #expect(controller.handle(escapeKey, client: client))
+            #expect(!controller.isInstructedReplyWritingForTesting)
+            #expect(client.text == original)
+            #expect(events().map(\.kind) == [.dismissed])
+            // A late answer never lands.
+            try await Task.sleep(nanoseconds: 50_000_000)
+            #expect(client.text == original)
+        }
+    }
+
+    @Test("A second Return while writing keeps writing and never sends the command")
+    func secondReturnKeepsWriting() async throws {
+        try await withCloudPause {
+            let (controller, client, _) = makeController(holdNanoseconds: 100_000_000)
+            #expect(controller.handle(returnKey, client: client))
+            #expect(controller.handle(returnKey, client: client))
+            #expect(controller.isInstructedReplyWritingForTesting)
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+            try await waitUntilDone(controller)
+            #expect(client.text == "Hey Maya, Thursday works, but I'll be a bit late!")
+        }
+    }
+
+    @Test("The timeout restores the exact command")
+    func timeoutRestores() async throws {
+        try await withCloudPause {
+            let (controller, client, _) = makeController(holdNanoseconds: 5_000_000_000)
+            controller.instructedReplyTimeoutSeconds = 0.05
+            #expect(controller.handle(returnKey, client: client))
+            try await waitUntilDone(controller)
+            #expect(!controller.isInstructedReplyWritingForTesting)
+            #expect(client.text == original)
+            #expect(client.insertTextCalls.last == command)
+            // `.dismissed` depends on the process-wide served Reply Lab flag
+            // at the moment the timer fires; Escape and failure cover it.
+        }
+    }
+
+    @Test("Any other key restores the command first, then types normally")
+    func otherKeyRestoresThenTypes() async throws {
+        try await withCloudPause {
+            let (controller, client, _) = makeController(holdNanoseconds: 5_000_000_000)
+            #expect(controller.handle(returnKey, client: client))
+            _ = controller.handle(key("!", keyCode: 18), client: client)
+            #expect(!controller.isInstructedReplyWritingForTesting)
+            #expect(client.text == original + "!")
+            let restoreIndex = try #require(client.hostCalls.lastIndex(of: "insert:\(command)"))
+            let typedIndex = try #require(client.hostCalls.lastIndex(of: "insert:!"))
+            #expect(restoreIndex < typedIndex)
+        }
+    }
+
+    @Test("A click, commitComposition, or deactivation while writing restores the command and never commits the spinner")
+    func compositionEndingsRestore() async throws {
+        let endings: [(String, (GhostInputController, FakeIMKTextInputClient) -> Void)] = [
+            ("click", { controller, client in controller.handleMouseDown(client: client) }),
+            ("mouse event", { controller, client in
+                let event = NSEvent.mouseEvent(
+                    with: .leftMouseDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+                )
+                _ = controller.handle(event, client: client)
+            }),
+            ("commitComposition", { controller, client in controller.commitComposition(client) }),
+            ("deactivate", { controller, client in controller.handleDeactivateServer(client: client) }),
+        ]
+        for (label, end) in endings {
+            try await withCloudPause {
+                let (controller, client, events) = makeController(holdNanoseconds: 5_000_000_000)
+                #expect(controller.handle(returnKey, client: client))
+                end(controller, client)
+                #expect(!controller.isInstructedReplyWritingForTesting, "\(label)")
+                #expect(client.text == original, "\(label)")
+                #expect(client.markedText.isEmpty, "\(label)")
+                #expect(!(client.text ?? "").contains("writing"), "\(label)")
+                #expect(events().map(\.kind) == [.dismissed], "\(label)")
+                try await Task.sleep(nanoseconds: 20_000_000)
+                #expect(client.text == original, "\(label)")
+            }
+        }
+    }
+
+    @Test("If the host already finalized the spinner itself, it is replaced, never left as text")
+    func committedSpinnerIsReplaced() async throws {
+        try await withCloudPause {
+            let (controller, client, _) = makeController(holdNanoseconds: 5_000_000_000)
+            #expect(controller.handle(returnKey, client: client))
+            client.simulateHostUnmark()
+            #expect(client.text == "Hey Maya, " + GhostInputController.instructedReplySpinnerFrames[0])
+            controller.handleMouseDown(client: client)
+            #expect(client.text == original)
+        }
+        try await withCloudPause {
+            let (controller, client, _) = makeController(holdNanoseconds: 50_000_000)
+            #expect(controller.handle(returnKey, client: client))
+            client.simulateHostUnmark()
+            try await waitUntilDone(controller)
+            #expect(client.text == "Hey Maya, Thursday works, but I'll be a bit late!")
+        }
+    }
+
+    @Test("A host that ignores replacementRange keeps the command exactly as typed and starts nothing")
+    func ignoredReplacementRange() async throws {
+        try await withCloudPause {
+            let recorder = InstructedCallRecorder()
+            let (controller, client, _) = makeController(recorder: recorder)
+            client.honorsReplacementRange = false
+            #expect(controller.handle(returnKey, client: client))
+            #expect(!controller.isInstructedReplyWritingForTesting)
+            #expect(client.text == original)
+            #expect(client.markedText.isEmpty)
+            try await Task.sleep(nanoseconds: 20_000_000)
+            #expect(recorder.calls.isEmpty)
+        }
+    }
+
+    @Test("Only one job at a time per controller")
+    func oneJobAtATime() async throws {
+        try await withCloudPause {
+            let recorder = InstructedCallRecorder()
+            let (controller, client, _) = makeController(holdNanoseconds: 100_000_000, recorder: recorder)
+            #expect(controller.handle(returnKey, client: client))
+            let firstID = controller.instructedReplyIDForTesting
+            #expect(controller.handle(returnKey, client: client))
+            #expect(controller.instructedReplyIDForTesting == firstID)
+            try await waitUntilDone(controller)
+            #expect(recorder.calls.count == 1)
+        }
     }
 }

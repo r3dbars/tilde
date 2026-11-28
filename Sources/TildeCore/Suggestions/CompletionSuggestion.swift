@@ -6,6 +6,9 @@ public struct CompletionSuggestion: Equatable, Sendable {
     /// Extended word cap used when multi-sentence empty-cursor replies are
     /// explicitly requested by Tier-2 Cloud Pause.
     public static let extendedMaximumVisibleWords = 32
+    /// Word cap for a whole message the writer explicitly asked Cloud Pause
+    /// to write (`@@` instructed replies), inserted as real text.
+    public static let longFormMaximumVisibleWords = 150
     public static let defaultMaxVisibleCharacters = 42
 
     public let visibleText: String

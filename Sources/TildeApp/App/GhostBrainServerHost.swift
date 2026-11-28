@@ -71,11 +71,14 @@ final class CloudPauseAttemptSink: @unchecked Sendable {
 }
 
 /// Scrubbed, safety-gated payload handed to the injectable Tier-2 Cloud Pause
-/// provider (empty-cursor reply starters and 500 ms silent-pause escalation).
-/// Every text field has already passed `SecretRules.scrub` before this struct
-/// is constructed; excluded apps, sensitive scenes, and prompt-injection scenes
-/// are rejected fail-closed upstream. Personal History is strictly on-device
-/// and never included in cloud payloads.
+/// provider (empty-cursor reply starters, 500 ms silent-pause escalation, and
+/// the writer's explicit `@@` instructed replies). Every text field has
+/// already passed `SecretRules.scrub` before this struct is constructed (with
+/// `.forPersistence`, or `.forPromptContext` when `richContext` records the
+/// owner's `CloudPauseSendsRichContext` opt-in); excluded apps, sensitive
+/// scenes (except for an explicit instructed reply), and prompt-injection
+/// scenes are rejected fail-closed upstream. Personal History is strictly
+/// on-device and never included in cloud payloads.
 struct CloudPauseRequest: Equatable, Sendable {
     let kind: GhostBrainRequestKind
     let scrubbedContext: String
@@ -87,6 +90,12 @@ struct CloudPauseRequest: Equatable, Sendable {
     /// phone-number threads that scrub to identical redaction markers never
     /// collide in read-ahead caching. Never sent off-device or stored.
     let windowTitleDigest: String?
+    /// `.instructedReply` only: the writer's scrubbed instruction after `@@`.
+    let instruction: String?
+    /// The owner's `CloudPauseSendsRichContext` opt-in, as it stood when this
+    /// request was scrubbed. The prompt builder, output check, read-ahead
+    /// cache, and Reply Lab all follow it so they agree with what was sent.
+    let richContext: Bool
 
     init(
         kind: GhostBrainRequestKind,
@@ -95,7 +104,9 @@ struct CloudPauseRequest: Equatable, Sendable {
         scrubbedScene: ScreenScene.Scene? = nil,
         appBundleIdentifier: String? = nil,
         fieldSessionIdentifier: String? = nil,
-        windowTitleDigest: String? = nil
+        windowTitleDigest: String? = nil,
+        instruction: String? = nil,
+        richContext: Bool = false
     ) {
         self.kind = kind
         self.scrubbedContext = scrubbedContext
@@ -104,6 +115,13 @@ struct CloudPauseRequest: Equatable, Sendable {
         self.appBundleIdentifier = appBundleIdentifier
         self.fieldSessionIdentifier = fieldSessionIdentifier
         self.windowTitleDigest = windowTitleDigest
+        self.instruction = instruction
+        self.richContext = richContext
+    }
+
+    /// The scrub configuration this request was built with.
+    var scrubConfig: SecretRules.ScrubConfig {
+        CloudPausePromptBuilder.scrubConfig(richContext: richContext)
     }
 }
 
@@ -196,6 +214,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
     private let replyLabDisabledHandler: (@Sendable () -> Void)?
     private let replyLabGate: (@Sendable () -> Bool)?
     private let cloudPauseGate: (@Sendable () -> Bool)?
+    /// Owner opt-in `CloudPauseSendsRichContext`: scrub cloud prompts with
+    /// `.forPromptContext` (secrets still removed; emails, phone numbers, and
+    /// local paths kept). `nil` means OFF, exactly today's scrubbing.
+    private let cloudPauseRichContextGate: (@Sendable () -> Bool)?
     /// Injectable excluded-app lookup for Tier-2 Cloud Pause gating. Defaults
     /// to live `TildeSettings().personalHistoryExcludedApps` when `nil`.
     private let excludedAppsProvider: (@Sendable () -> Set<String>)?
@@ -240,6 +262,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         replyLabDisabledHandler: (@Sendable () -> Void)? = nil,
         replyLabGate: (@Sendable () -> Bool)? = nil,
         cloudPauseGate: (@Sendable () -> Bool)? = nil,
+        cloudPauseRichContextGate: (@Sendable () -> Bool)? = nil,
         excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
         secureEventInputChecker: (@Sendable () -> Bool)? = nil,
         diagnostics: DiagnosticsLog = .shared,
@@ -288,6 +311,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.replyLabDisabledHandler = replyLabDisabledHandler
         self.replyLabGate = replyLabGate
         self.cloudPauseGate = cloudPauseGate
+        self.cloudPauseRichContextGate = cloudPauseRichContextGate
         self.excludedAppsProvider = excludedAppsProvider
         self.secureEventInputChecker = secureEventInputChecker ?? { IsSecureEventInputEnabled() }
         self.diagnostics = diagnostics
@@ -299,6 +323,11 @@ final class GhostBrainServerHost: @unchecked Sendable {
 
     var isReplyLabEnabled: Bool {
         replyLabGate?() ?? false
+    }
+
+    /// Read once per request so every scrub site in it agrees.
+    var isCloudPauseRichContextEnabled: Bool {
+        cloudPauseRichContextGate?() ?? false
     }
 
     func clearTokenBiasCache() {
@@ -500,7 +529,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 }
                 self.onCompletionActivity?()
                 let cloudTask = Task {
-                    await self.handleCloudPause(completionRequest)
+                    completionRequest.effectiveKind == .instructedReply
+                        ? await self.handleInstructedReply(completionRequest)
+                        : await self.handleCloudPause(completionRequest)
                 }
                 let disconnect = DispatchSource.makeReadSource(
                     fileDescriptor: connection,
@@ -1011,6 +1042,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
         var scene: ScreenScene.Scene?
         var turn: CloudPauseTurnTrace?
         var generatorMilliseconds: Int?
+        var richContext = false
+        var instruction: String?
 
         init(replyLabGeneration: UInt64? = nil) {
             self.replyLabGeneration = replyLabGeneration
@@ -1163,7 +1196,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 recordCloudPauseSkipped(kind: kind, reason: .emptyContext, trace: trace)
                 return .silence(reason: .emptyPrompt, opportunityID: opportunityID)
             }
-        case .standard:
+        case .standard, .instructedReply:
             return .silence(reason: .noSuggestion, opportunityID: opportunityID)
         }
 
@@ -1205,14 +1238,18 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
 
         // Scrub every text surface with `SecretRules` (.forPersistence removes
-        // structured secrets, emails, and phone numbers) BEFORE scene-policy
-        // checks and BEFORE crossing into `cloudPauseProvider`. Personal History
-        // remains strictly on-device and is never loaded or sent here.
+        // structured secrets, emails, and phone numbers; the owner's
+        // rich-context opt-in uses .forPromptContext, which still removes
+        // structured secrets) BEFORE scene-policy checks and BEFORE crossing
+        // into `cloudPauseProvider`. Personal History remains strictly
+        // on-device and is never loaded or sent here.
+        let richContext = isCloudPauseRichContextEnabled
+        let scrubConfig = CloudPausePromptBuilder.scrubConfig(richContext: richContext)
         let scrubbedContext = SecretRules.scrub(
             completionRequest.context,
-            config: .forPersistence
+            config: scrubConfig
         ).clean
-        let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: .forPersistence)
+        let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: scrubConfig)
 
         // `SceneSuggestionPolicy.suppressionReason` scans turns and reference
         // snippets; also screen `windowTitle` (raw and scrubbed) so a prompt
@@ -1278,7 +1315,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             trace.textAllowed = true
             trace.context = scrubbedContext
             trace.scene = scrubbedScene
-        case .standard:
+        case .standard, .instructedReply:
             return .silence(reason: .noSuggestion, opportunityID: opportunityID)
         }
 
@@ -1298,8 +1335,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
             scrubbedScene: scrubbedScene,
             appBundleIdentifier: appBundle,
             fieldSessionIdentifier: completionRequest.fieldSessionIdentifier,
-            windowTitleDigest: rawTitleDigest
+            windowTitleDigest: rawTitleDigest,
+            richContext: richContext
         )
+        trace.richContext = richContext
 
         // Re-check every safety/privacy gate immediately before dispatching to
         // `cloudPauseProvider`, since focus-settle waiting can span up to 1.2 s.
@@ -1343,7 +1382,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
         trace.generatorMilliseconds = generatorMilliseconds
         let rawCandidate = providerResponse?.text
         trace.origin = providerResponse?.origin.rawValue ?? "none"
-        let groundingSnippets = Self.sanitizeGroundingSnippets(providerResponse?.groundingSnippets ?? [])
+        let groundingSnippets = Self.sanitizeGroundingSnippets(
+            providerResponse?.groundingSnippets ?? [],
+            config: scrubConfig
+        )
 
         guard !Task.isCancelled else {
             trace.stage = "cancelled"
@@ -1435,7 +1477,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             cleanResult = CompletionOutputCleaner(
                 maxVisibleWords: productProfile.maximumVisibleWords
             ).cleanWithReason(rawCandidate, after: completionRequest.context)
-        case .standard:
+        case .standard, .instructedReply:
             return .silence(reason: .noSuggestion, opportunityID: opportunityID)
         }
 
@@ -1532,6 +1574,367 @@ final class GhostBrainServerHost: @unchecked Sendable {
             record.register = register.rawValue
             record.requestMilliseconds = Self.milliseconds(since: trace.startedAt)
             record.sceneWaitMilliseconds = trace.sceneWaitMilliseconds
+            record.richContext = richContext ? true : nil
+            Task.detached(priority: .utility) {
+                await replyLabServedRecorder(record, expectedGeneration)
+            }
+        }
+        return GhostBrainResponse.suggestion(
+            served,
+            register: register,
+            source: .cloudPause
+        ).stamped(
+            opportunityID: opportunityID,
+            reason: .shown,
+            generated: true,
+            generatorMilliseconds: generatorMilliseconds
+        )
+    }
+
+    // MARK: - Instructed replies (`@@ <instruction>` + Return)
+
+    /// Output caps for an instructed reply: a whole message, not a ghost.
+    static let instructedReplyMaximumVisibleWords = 150
+    static let instructedReplyMaximumVisibleCharacters = 1_000
+    static let instructedReplyMaximumSentences = 6
+
+    /// The one text-free `instructed-reply` funnel line per request: the last
+    /// gate reached, the app, and the whole request's duration.
+    private func recordInstructedReplyFunnel(_ trace: CloudPauseFunnelTrace) {
+        diagnostics.record("instructed-reply", metadata: [
+            "stage": trace.stage,
+            "app": trace.app ?? "unknown",
+            "totalMilliseconds": String(Self.milliseconds(since: trace.startedAt)),
+        ])
+    }
+
+    /// Every privacy and identity gate an instructed reply re-checks before
+    /// and after the cloud turn. `nil` means every gate passed.
+    private func instructedReplyBlockedReason(
+        appBundle: String,
+        expectedTarget: TypingTargetIdentity?,
+        targetIsCurrent: () -> Bool
+    ) -> CloudPauseSkipReason? {
+        guard cloudPauseGate?() == true, cloudPauseProvider != nil else { return .off }
+        guard !secureEventInputChecker() else { return .secureInput }
+        guard screenMemoryToggleGate?() ?? true, suggestionsGate?() ?? true else { return .paused }
+        let excludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
+        guard !DefaultExcludedApps.isExcluded(appBundle, configuredExcludedApps: excludedApps),
+              expectedTarget?.bundleIdentifier.map({
+                  !DefaultExcludedApps.isExcluded($0, configuredExcludedApps: excludedApps)
+              }) ?? true else {
+            return .excludedApp
+        }
+        guard targetIsCurrent() else { return .targetChanged }
+        return nil
+    }
+
+    private static func silenceReason(for skip: CloudPauseSkipReason) -> SuggestionDecisionReason {
+        switch skip {
+        case .targetChanged, .targetMissing: .fieldTargetLost
+        case .off, .secureInput, .paused, .excludedApp: .suggestionsPaused
+        default: .noSuggestion
+        }
+    }
+
+    /// Handles one Tier-2 `.instructedReply`: the writer typed
+    /// `@@ <instruction>` and pressed Return, explicitly asking the selected
+    /// Cloud Pause backend to write the whole message. Shares
+    /// `handleCloudPause`'s fail-closed gates (Cloud Pause toggle, Secure
+    /// Input, paused suggestions, app identity and exclusions, target
+    /// identity, prompt-injection scenes). Two differences, both because the
+    /// writer asked: the scene is optional and need not be actionable, and a
+    /// sensitive scene does not block — it is dropped from the prompt (and
+    /// the attempt is never recorded to Reply Lab) instead. The instruction
+    /// and the draft before `@@` are scrubbed with the same config as every
+    /// other prompt surface and also count as grounding sources. `internal`
+    /// for deterministic host-level tests.
+    func handleInstructedReply(_ completionRequest: GhostBrainRequest) async -> GhostBrainResponse {
+        let kind = GhostBrainRequestKind.instructedReply
+        let opportunityID = completionRequest.opportunityID
+        guard completionRequest.effectiveKind == kind,
+              completionRequest.hasValidInstructionForKind,
+              let rawInstruction = completionRequest.instruction else {
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+        let trace = CloudPauseFunnelTrace(
+            replyLabGeneration: isReplyLabEnabled ? replyLabGenerationProvider?() : nil
+        )
+        if let app = completionRequest.app, PersonalHistoryEvent.validBundleIdentifier(app) {
+            trace.app = app
+        }
+        // A sensitive scene is never written to Reply Lab, even as an attempt.
+        var recordsToReplyLab = true
+        defer {
+            recordInstructedReplyFunnel(trace)
+            if recordsToReplyLab {
+                recordCloudPauseAttempt(kind: kind, opportunityID: opportunityID, trace: trace)
+            }
+        }
+        guard cloudPauseGate?() == true, let cloudPauseProvider else {
+            recordCloudPauseSkipped(kind: kind, reason: .off, trace: trace)
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        guard !secureEventInputChecker() else {
+            recordCloudPauseSkipped(kind: kind, reason: .secureInput, trace: trace)
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        guard screenMemoryToggleGate?() ?? true, suggestionsGate?() ?? true else {
+            recordCloudPauseSkipped(kind: kind, reason: .paused, trace: trace)
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        guard let appBundle = completionRequest.app,
+              PersonalHistoryEvent.validBundleIdentifier(appBundle) else {
+            recordCloudPauseSkipped(kind: kind, reason: .targetMissing, trace: trace)
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+        let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
+        guard !DefaultExcludedApps.isExcluded(appBundle, configuredExcludedApps: configuredExcludedApps) else {
+            recordCloudPauseSkipped(kind: kind, reason: .excludedApp, trace: trace)
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        let expectedTarget = targetProvider?(
+            completionRequest.app,
+            completionRequest.fieldSessionIdentifier
+        )
+        if targetProvider != nil, expectedTarget == nil {
+            recordCloudPauseSkipped(kind: kind, reason: .targetMissing, trace: trace)
+            return .silence(reason: .fieldTargetLost, opportunityID: opportunityID)
+        }
+        if let targetBundle = expectedTarget?.bundleIdentifier,
+           DefaultExcludedApps.isExcluded(targetBundle, configuredExcludedApps: configuredExcludedApps) {
+            recordCloudPauseSkipped(kind: kind, reason: .excludedApp, trace: trace)
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        let targetIsCurrent: @Sendable () -> Bool = { [targetProvider = self.targetProvider] in
+            guard let targetProvider else { return true }
+            return targetProvider(
+                completionRequest.app,
+                completionRequest.fieldSessionIdentifier
+            ) == expectedTarget
+        }
+
+        // The scene is optional: a new email with no conversation is fine.
+        let resolvedScene = await sceneProvider?(
+            completionRequest.app,
+            completionRequest.context,
+            completionRequest.fieldSessionIdentifier,
+            expectedTarget
+        )
+        guard !Task.isCancelled else {
+            trace.stage = "cancelled"
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+        guard targetIsCurrent() else {
+            recordCloudPauseSkipped(kind: kind, reason: .targetChanged, trace: trace)
+            return .silence(reason: .fieldTargetLost, opportunityID: opportunityID)
+        }
+        // An explicit request is not blocked by a sensitive scene, but the
+        // sensitive scene itself never leaves the device or reaches Reply Lab.
+        let scene: ScreenScene.Scene?
+        if SensitiveScenePolicy.isSensitive(scene: resolvedScene) {
+            scene = nil
+            recordsToReplyLab = false
+        } else {
+            scene = resolvedScene
+        }
+
+        let richContext = isCloudPauseRichContextEnabled
+        let scrubConfig = CloudPausePromptBuilder.scrubConfig(richContext: richContext)
+        let scrubbedContext = SecretRules.scrub(completionRequest.context, config: scrubConfig).clean
+        let scrubbedInstruction = SecretRules.scrub(
+            rawInstruction.trimmingCharacters(in: .whitespacesAndNewlines),
+            config: scrubConfig
+        ).clean
+        let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: scrubConfig)
+        trace.richContext = richContext
+
+        // Prompt injection in the visible conversation or window title still
+        // fails closed: the writer asked for a message, not for the screen to
+        // steer the model.
+        let windowTitles = [scene?.windowTitle, scrubbedScene?.windowTitle]
+            .compactMap { $0 }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let titleInjection = !windowTitles.isEmpty && SceneSuggestionPolicy.suppressionReason(
+            scene: ScreenScene.Scene(mode: .referencing, conversationTurns: [], referenceSnippets: windowTitles),
+            textBeforeCursor: nil,
+            options: productProfile.sceneSuggestionOptions
+        ) == .promptInjection
+        let sceneInjection = [scene, scrubbedScene].contains { candidate in
+            SceneSuggestionPolicy.suppressionReason(
+                scene: candidate,
+                textBeforeCursor: nil,
+                options: productProfile.sceneSuggestionOptions
+            ) == .promptInjection
+        }
+        if titleInjection || sceneInjection {
+            diagnostics.record(
+                "suggestion-suppressed",
+                metadata: ["reason": SceneSuggestionPolicy.SuppressionReason.promptInjection.rawValue]
+            )
+            recordCloudPauseSkipped(kind: kind, reason: .sceneSuppressed, trace: trace)
+            return .silence(reason: .promptInjectionScene, opportunityID: opportunityID)
+        }
+        trace.textAllowed = true
+        trace.context = scrubbedContext
+        trace.scene = scrubbedScene
+        trace.instruction = scrubbedInstruction
+
+        let register = ContinuationRegister.following(
+            scene: scene,
+            hostBundleIdentifier: completionRequest.app
+        )
+        let cloudRequest = CloudPauseRequest(
+            kind: kind,
+            scrubbedContext: scrubbedContext,
+            register: register,
+            scrubbedScene: scrubbedScene,
+            appBundleIdentifier: appBundle,
+            fieldSessionIdentifier: completionRequest.fieldSessionIdentifier,
+            windowTitleDigest: nil,
+            instruction: scrubbedInstruction,
+            richContext: richContext
+        )
+
+        guard !Task.isCancelled else {
+            trace.stage = "cancelled"
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+        if let blocked = instructedReplyBlockedReason(
+            appBundle: appBundle,
+            expectedTarget: expectedTarget,
+            targetIsCurrent: targetIsCurrent
+        ) {
+            recordCloudPauseSkipped(kind: kind, reason: blocked, trace: trace)
+            return .silence(reason: Self.silenceReason(for: blocked), opportunityID: opportunityID)
+        }
+
+        let providerStartedAt = ProcessInfo.processInfo.systemUptime
+        let attemptSink = CloudPauseAttemptSink()
+        let providerResponse = await CloudPauseAttemptSink.$current.withValue(attemptSink) {
+            await cloudPauseProvider(cloudRequest)
+        }
+        let generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
+        trace.turn = providerResponse?.turn ?? attemptSink.turn
+        trace.generatorMilliseconds = generatorMilliseconds
+        trace.origin = providerResponse?.origin.rawValue ?? "none"
+        let rawCandidate = providerResponse?.text
+        let silence: (SuggestionDecisionReason, Bool) -> GhostBrainResponse = { reason, generated in
+            .silence(
+                reason: reason,
+                opportunityID: opportunityID,
+                register: register,
+                generated: generated,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+
+        guard !Task.isCancelled else {
+            trace.stage = "cancelled"
+            return silence(.noSuggestion, rawCandidate?.isEmpty == false)
+        }
+        if let blocked = instructedReplyBlockedReason(
+            appBundle: appBundle,
+            expectedTarget: expectedTarget,
+            targetIsCurrent: targetIsCurrent
+        ) {
+            recordCloudPauseSkipped(kind: kind, reason: blocked, trace: trace)
+            return silence(Self.silenceReason(for: blocked), rawCandidate?.isEmpty == false)
+        }
+        guard let rawCandidate,
+              !rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            recordCloudPauseSkipped(kind: kind, reason: .providerEmpty, trace: trace)
+            return silence(.emptyOutput, false)
+        }
+        guard !CloudPausePolicy.containsRedactionLeak(rawCandidate) else {
+            recordCloudPauseSkipped(kind: kind, reason: .redactionLeak, trace: trace)
+            return silence(.unsafeCharacter, true)
+        }
+
+        // One paragraph with wrappers, labels, reasoning, and placeholders
+        // removed (the same cleaner the coordinator applies): the message is
+        // inserted as real text, and a newline inserted into a chat composer
+        // must never look like a send.
+        guard let paragraph = CloudPausePromptBuilder.cleanInstructedReplyOutput(
+            raw: rawCandidate,
+            richContext: richContext
+        ) else {
+            recordCloudPauseSkipped(kind: kind, reason: .cleanedEmpty, trace: trace)
+            return silence(.emptyOutput, true)
+        }
+        let draft = completionRequest.context
+        let cleanResult = CompletionOutputCleaner(
+            maxVisibleWords: Self.instructedReplyMaximumVisibleWords,
+            maxVisibleCharacters: Self.instructedReplyMaximumVisibleCharacters,
+            maxSentences: Self.instructedReplyMaximumSentences,
+            allowsLongForm: true
+        ).cleanWithReason(
+            paragraph,
+            after: draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft
+        )
+        let cleanedSuggestion: CompletionSuggestion
+        switch cleanResult {
+        case let .accepted(suggestion):
+            cleanedSuggestion = suggestion
+        case let .rejected(reason):
+            recordCloudPauseSkipped(kind: kind, reason: .cleanedEmpty, trace: trace)
+            return silence(SuggestionDecisionReason(cleaner: reason), true)
+        }
+        let served = cleanedSuggestion.visibleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !served.isEmpty else {
+            recordCloudPauseSkipped(kind: kind, reason: .cleanedEmpty, trace: trace)
+            return silence(.emptyOutput, true)
+        }
+        if SceneEchoPolicy.isEcho(served, scene: scene, profile: productProfile) {
+            recordCloudPauseSkipped(kind: kind, reason: .sceneEcho, trace: trace)
+            return silence(.sceneEcho, true)
+        }
+
+        // Names, dates, and numbers must come from the instruction, the
+        // draft, the scene, or the retrieved memories.
+        let groundingMode: FactualGroundingPolicy.Mode = productProfile.decisionPolicy.factualGrounding == .off
+            ? .numbersAndNames
+            : productProfile.decisionPolicy.factualGrounding
+        let groundingSnippets = Self.sanitizeGroundingSnippets(
+            providerResponse?.groundingSnippets ?? [],
+            config: scrubConfig
+        )
+        if FactualGroundingPolicy.containsUnsupportedFact(
+            served,
+            typedContext: scrubbedContext,
+            scene: scrubbedScene,
+            additionalSources: groundingSnippets + [scrubbedInstruction],
+            mode: groundingMode
+        ) {
+            recordCloudPauseSkipped(kind: kind, reason: .unsupportedFact, trace: trace)
+            return silence(.unsupportedFact, true)
+        }
+
+        trace.stage = "served"
+        if recordsToReplyLab,
+           isReplyLabEnabled,
+           let replyLabServedRecorder,
+           let replyID = opportunityID,
+           UUID(uuidString: replyID) != nil {
+            let expectedGeneration = trace.replyLabGeneration ?? replyLabGenerationProvider?()
+            var record = ReplyLabServedRecord(
+                replyID: replyID,
+                app: appBundle,
+                kind: kind,
+                origin: providerResponse?.origin ?? .live,
+                generatorMilliseconds: generatorMilliseconds,
+                scene: scrubbedScene,
+                context: scrubbedContext,
+                reply: served
+            )
+            record.source = "cloud"
+            record.model = providerResponse?.turn?.model
+            record.prompt = providerResponse?.turn?.prompt
+            record.rawOutput = providerResponse?.turn?.rawOutput
+            record.register = register.rawValue
+            record.requestMilliseconds = Self.milliseconds(since: trace.startedAt)
+            record.instruction = scrubbedInstruction
+            record.richContext = richContext ? true : nil
             Task.detached(priority: .utility) {
                 await replyLabServedRecorder(record, expectedGeneration)
             }
@@ -1556,7 +1959,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// empty or fails a post-truncation re-scrub verification is dropped
     /// fail-closed so unscrubbed PII in a provider snippet can never ground a
     /// leaked email, phone number, or structured secret.
-    static func sanitizeGroundingSnippets(_ rawSnippets: [String]) -> [String] {
+    static func sanitizeGroundingSnippets(
+        _ rawSnippets: [String],
+        config: SecretRules.ScrubConfig = .forPersistence
+    ) -> [String] {
         var sanitized: [String] = []
         sanitized.reserveCapacity(min(rawSnippets.count, maximumGroundingSnippetCount))
         var seenRaw = Set<String>()
@@ -1567,14 +1973,14 @@ final class GhostBrainServerHost: @unchecked Sendable {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, seenRaw.insert(trimmed).inserted else { continue }
 
-            let scrubbed = SecretRules.scrub(trimmed, config: .forPersistence).clean
+            let scrubbed = SecretRules.scrub(trimmed, config: config).clean
             let bounded = scrubbed.count > maximumGroundingSnippetCharacters
                 ? String(scrubbed.prefix(maximumGroundingSnippetCharacters))
                 : scrubbed
 
             // Fail closed if post-cap verification still flags any secret or
             // leaves nothing usable.
-            let verified = SecretRules.scrub(bounded, config: .forPersistence)
+            let verified = SecretRules.scrub(bounded, config: config)
             guard verified.findings.isEmpty else { continue }
             let clean = verified.clean.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty, seenClean.insert(clean).inserted else { continue }
@@ -2025,9 +2431,11 @@ final class GhostBrainServerHost: @unchecked Sendable {
         )
         record.sceneWaitMilliseconds = trace.sceneWaitMilliseconds
         record.generatorMilliseconds = trace.generatorMilliseconds
+        record.richContext = trace.richContext ? true : nil
         if trace.textAllowed {
             record.context = trace.context
             record.scene = trace.scene
+            record.instruction = trace.instruction
             record.model = trace.turn?.model
             record.prompt = trace.turn?.prompt
             record.rawOutput = trace.turn?.rawOutput
@@ -2068,6 +2476,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 context,
                 allowingPunctuation: allowingPunctuation
             )
+        case .instructedReply:
+            // The draft typed before `@@` may be empty or end anywhere; the
+            // instruction itself is validated separately.
+            return true
         }
     }
 
@@ -2108,6 +2520,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.opportunityID == nil,
                   request.streamResponses == nil,
                   request.requestKind == nil,
+                  request.instruction == nil,
                   PersonalHistoryEvent.validBatch(events) else {
                 return .failure(WireError.invalid)
             }
@@ -2122,6 +2535,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.opportunityID == nil,
                   request.streamResponses == nil,
                   request.requestKind == nil,
+                  request.instruction == nil,
                   event.isValid else {
                 return .failure(WireError.invalid)
             }
@@ -2136,6 +2550,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.opportunityID == nil,
                   request.streamResponses == nil,
                   request.requestKind == nil,
+                  request.instruction == nil,
                   UUID(uuidString: event.sessionIdentifier) != nil else {
                 return .failure(WireError.invalid)
             }
@@ -2143,10 +2558,14 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
         guard request.replyOutcomeEvent == nil else { return .failure(WireError.invalid) }
         let effectiveKind = request.effectiveKind
-        let contextLengthValid = effectiveKind == .emptyCursor
-            ? request.context.count <= 3_000
-            : (!request.context.isEmpty && request.context.count <= 3_000)
+        let maximumContext = GhostBrainRequest.maximumContextCharacters
+        let contextLengthValid = effectiveKind == .emptyCursor || effectiveKind == .instructedReply
+            ? request.context.count <= maximumContext
+            : (!request.context.isEmpty && request.context.count <= maximumContext)
         guard contextLengthValid,
+              // `instruction` exactly with `.instructedReply`, bounded and
+              // non-blank; every older kind must omit it.
+              request.hasValidInstructionForKind,
               request.screenMemoryEvent == nil,
               Self.acceptsCompletionContext(
                   request.context,

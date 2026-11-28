@@ -2573,3 +2573,76 @@ struct ReplyLabStoreTests {
         #expect(written[0]["replyID"] as? String == bufferedID)
     }
 }
+
+extension ReplyLabStoreTests {
+    @Test("Instructed reply lines carry the instruction, and a rich-context line is re-scrubbed with the config the cloud saw")
+    func instructedReplyAndRichContextLines() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("ReplyLab/reply-lab.jsonl")
+        let store = ReplyLabStore(fileURL: url, isEnabled: { true })
+
+        var rich = ReplyLabServedRecord(
+            replyID: UUID().uuidString,
+            app: "com.apple.MobileSMS",
+            kind: .instructedReply,
+            origin: .live,
+            generatorMilliseconds: 900,
+            scene: nil,
+            context: "Hey Maya, ",
+            reply: "call me at 415-555-0134"
+        )
+        rich.instruction = "give her my number"
+        rich.richContext = true
+        rich.prompt = "Instruction: call 415-555-0134, key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+        rich.rawOutput = "call me at 415-555-0134"
+        await store.recordServed(rich)
+
+        var plain = ReplyLabServedRecord(
+            replyID: UUID().uuidString,
+            app: "com.apple.MobileSMS",
+            kind: .instructedReply,
+            origin: .live,
+            generatorMilliseconds: 900,
+            scene: nil,
+            context: "",
+            reply: "sure"
+        )
+        plain.prompt = "Instruction: call 415-555-0134"
+        await store.recordServed(plain)
+
+        var attempt = ReplyLabAttemptRecord(
+            attemptID: UUID().uuidString,
+            app: "com.apple.MobileSMS",
+            kind: .instructedReply,
+            stage: "unsupported-fact",
+            origin: "live",
+            requestMilliseconds: 1_200
+        )
+        attempt.instruction = "say yes"
+        attempt.richContext = true
+        attempt.prompt = "mail theo@example.com"
+        await store.recordAttempt(attempt)
+
+        let all = try lines(at: url)
+        #expect(all.count == 3)
+        let richLine = all[0]
+        #expect(richLine["kind"] as? String == "instructed-reply")
+        #expect(richLine["instruction"] as? String == "give her my number")
+        #expect(richLine["richContext"] as? Bool == true)
+        let richPrompt = try #require(richLine["prompt"] as? String)
+        #expect(richPrompt.contains("415-555-0134"))
+        #expect(!richPrompt.contains("sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"))
+        #expect((richLine["rawOutput"] as? String)?.contains("415-555-0134") == true)
+
+        let plainLine = all[1]
+        #expect(plainLine["richContext"] == nil)
+        #expect(plainLine["instruction"] == nil)
+        #expect((plainLine["prompt"] as? String)?.contains("415-555-0134") == false)
+
+        let attemptLine = all[2]
+        #expect(attemptLine["kind"] as? String == "instructed-reply")
+        #expect(attemptLine["instruction"] as? String == "say yes")
+        #expect((attemptLine["prompt"] as? String)?.contains("theo@example.com") == true)
+    }
+}

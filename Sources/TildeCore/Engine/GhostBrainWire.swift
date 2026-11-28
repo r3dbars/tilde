@@ -7,6 +7,10 @@ public enum GhostBrainRequestKind: String, Codable, Equatable, Sendable {
     case standard
     case emptyCursor = "empty-cursor"
     case pauseEscalation = "pause-escalation"
+    /// The writer typed `@@ <instruction>` and pressed Return: an explicit,
+    /// user-invoked Cloud Pause request to write the whole message. Only
+    /// valid with a non-empty `GhostBrainRequest.instruction`.
+    case instructedReply = "instructed-reply"
 }
 
 /// The only messages exchanged between Tilde and its input method.
@@ -15,6 +19,10 @@ public enum GhostBrainRequestKind: String, Codable, Equatable, Sendable {
 public struct GhostBrainRequest: Codable, Equatable, Sendable {
     public static let version = 1
     public static let maximumWireBytes = 16_384
+    /// Bounds for `.instructedReply`: the instruction after `@@`, and the
+    /// draft text already typed before it (sent as `context`).
+    public static let maximumInstructionCharacters = 1_000
+    public static let maximumContextCharacters = 3_000
 
     public let v: Int
     public let context: String
@@ -46,6 +54,10 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     /// writer did with it). Local IPC only; the app drops it unless Reply
     /// Lab capture is on. `nil` for every other request.
     public let replyOutcomeEvent: ReplyOutcomeEvent?
+    /// `.instructedReply` only: what the writer asked for after `@@`
+    /// (memory-only; scrubbed by the app before any cloud prompt). Every
+    /// other request kind must omit it.
+    public let instruction: String?
 
     public var supportsStreamingResponses: Bool { streamResponses == true }
     public var effectiveKind: GhostBrainRequestKind { requestKind ?? .standard }
@@ -56,7 +68,8 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         fieldSessionIdentifier: String? = nil,
         experimentArm: String? = nil,
         opportunityID: String? = nil,
-        requestKind: GhostBrainRequestKind? = nil
+        requestKind: GhostBrainRequestKind? = nil,
+        instruction: String? = nil
     ) {
         self.v = Self.version
         self.context = context
@@ -69,6 +82,20 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.opportunityID = opportunityID
         self.requestKind = requestKind
         self.replyOutcomeEvent = nil
+        self.instruction = instruction
+    }
+
+    /// Wire validity of the `instruction` field: present, non-blank, and at
+    /// most `maximumInstructionCharacters` exactly when the request is an
+    /// `.instructedReply`; absent for every other kind.
+    public var hasValidInstructionForKind: Bool {
+        guard effectiveKind == .instructedReply else { return instruction == nil }
+        guard let instruction,
+              !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              instruction.count <= Self.maximumInstructionCharacters else {
+            return false
+        }
+        return true
     }
 
     public init(personalHistoryEvents: [PersonalHistoryEvent]) {
@@ -83,6 +110,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.opportunityID = nil
         self.requestKind = nil
         self.replyOutcomeEvent = nil
+        self.instruction = nil
     }
 
     public init(replyOutcomeEvent: ReplyOutcomeEvent) {
@@ -97,6 +125,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.opportunityID = nil
         self.requestKind = nil
         self.replyOutcomeEvent = replyOutcomeEvent
+        self.instruction = nil
     }
 
     public init(screenMemoryEvent: ScreenMemoryInputEvent) {
@@ -111,6 +140,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.opportunityID = nil
         self.requestKind = nil
         self.replyOutcomeEvent = nil
+        self.instruction = nil
     }
 }
 

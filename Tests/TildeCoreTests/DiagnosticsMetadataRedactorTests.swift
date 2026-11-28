@@ -239,3 +239,16 @@ struct DiagnosticsMetadataRedactorTests {
         DiagnosticsMetadataRedactor.logSafeField(forKey: key, value: value)
     }
 }
+
+extension DiagnosticsMetadataRedactorTests {
+    @Test("The instructed-reply funnel event keeps its kind, stage, app, and duration but never text")
+    func instructedReplyFunnel() {
+        #expect(DiagnosticsMetadataRedactor.logSafeEvent("instructed-reply") == "instructed-reply")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "kind", value: "instructed-reply") == "kind=instructed-reply")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "served") == "stage=served")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "unsupported-fact") == "stage=unsupported-fact")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "totalMilliseconds", value: "1840") == "totalMilliseconds=1840")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "tell her thursday") == "stage=String(17 chars)")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "instruction", value: "tell her") == "metadata=String(8 chars)")
+    }
+}

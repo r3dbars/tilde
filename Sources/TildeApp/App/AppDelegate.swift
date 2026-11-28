@@ -238,6 +238,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cloudPauseGate: launchMode == .production
             ? Self.cloudPauseGate
             : nil,
+        cloudPauseRichContextGate: launchMode == .production
+            ? Self.cloudPauseRichContextGate
+            : nil,
         excludedAppsProvider: { TildeSettings().personalHistoryExcludedApps },
         configuration: effectiveConfiguration,
         productProfile: completionProductProfile
@@ -299,6 +302,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private nonisolated static func cloudPauseGate() -> Bool {
         TildeSettings().cloudPauseThinkerEnabled
+    }
+
+    /// Owner opt-in `CloudPauseSendsRichContext`, effective only while Cloud
+    /// Pause Thinker is on.
+    @Sendable private nonisolated static func cloudPauseRichContextGate() -> Bool {
+        let settings = TildeSettings()
+        return settings.cloudPauseThinkerEnabled && settings.cloudPauseSendsRichContext
     }
 
     private nonisolated static func cloudPauseBackend() -> CloudPauseBackendChoice {
@@ -400,7 +410,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !SensitiveScenePolicy.isSensitive(scene: scene) else {
                 return
             }
-            guard let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: .forPersistence) else {
+            // Same scrub mode as the live request path, so a read-ahead reply
+            // and the prompt it came from match what a live turn would send.
+            let richContext = Self.cloudPauseRichContextGate()
+            guard let scrubbedScene = CloudPausePolicy.scrubScene(
+                scene,
+                config: CloudPausePromptBuilder.scrubConfig(richContext: richContext)
+            ) else {
                 return
             }
             let windowTitles = [scene.windowTitle, scrubbedScene.windowTitle]
@@ -441,7 +457,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 scrubbedScene: scrubbedScene,
                 appBundleIdentifier: bundleIdentifier,
                 fieldSessionIdentifier: nil,
-                windowTitleDigest: rawTitleDigest
+                windowTitleDigest: rawTitleDigest,
+                richContext: richContext
             )
             Task(priority: .utility) { [weak appDelegate] in
                 guard Self.cloudPauseGate(),
@@ -1055,6 +1072,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let coordinator = self.cloudPauseCoordinator
             Task { await coordinator.handleBackendChanged(backend) }
         }
+    }
+
+    /// Flips the owner's rich-context opt-in. The memory-only read-ahead cache
+    /// is wiped like a backend switch so no reply prefetched under the other
+    /// scrub mode is ever served (the coordinator also refuses a cross-mode
+    /// hit on its own, so a `defaults write` change is safe too).
+    func setCloudPauseSendsRichContext(_ enabled: Bool) {
+        let settings = TildeSettings()
+        guard settings.cloudPauseSendsRichContext != enabled else { return }
+        settings.cloudPauseSendsRichContext = enabled
+        guard launchMode == .production, hasInitializedCloudPauseCoordinator else { return }
+        let coordinator = self.cloudPauseCoordinator
+        Task { await coordinator.handleRichContextChanged() }
     }
 
     func deleteCloudPauseMemoryIndex() async {

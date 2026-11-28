@@ -340,6 +340,19 @@ final class GhostInputController: IMKInputController {
         _ onPartial: (@Sendable (GhostBrainResponse) -> Void)?
     ) async -> GhostBrainResponse
     var localCompletionForTesting: LocalCompletionHandler?
+    /// Test seam: answers `@@` instructed-reply requests instead of the
+    /// socket (draft, instruction, app, reply ID). Always `nil` in production.
+    typealias InstructedReplyCompletionHandler = @Sendable (
+        _ draft: String,
+        _ instruction: String,
+        _ app: String,
+        _ replyID: String
+    ) async -> GhostBrainResponse
+    var instructedReplyCompletionForTesting: InstructedReplyCompletionHandler?
+    /// How long an `@@` request may run before the command is restored.
+    var instructedReplyTimeoutSeconds: TimeInterval = GhostInputController.defaultInstructedReplyTimeoutSeconds
+    /// The one `@@` instructed reply this controller is writing, if any.
+    private var instructedReplyJob: InstructedReplyJob?
 
     /// AppKit `NSTextView` hosts where `insertText` replaces the marked range,
     /// so type-through can re-mark the remainder without a blank frame
@@ -412,6 +425,9 @@ final class GhostInputController: IMKInputController {
     /// from resetting the type-through chain), so a focus click never cancels
     /// an empty-cursor prefetch. Idempotent.
     func handleMouseDown(client: IMKTextInput?) {
+        // The host is about to place the caret and may finalize marked text:
+        // the writer's command goes back first, never the spinner.
+        restoreInstructedReply(client, reason: .click)
         typeThroughChain.reset()
         speculativeChain?.onComplete = nil
         guard state.isVisible || bufferedReveal != nil else {
@@ -481,12 +497,18 @@ final class GhostInputController: IMKInputController {
     }
 
     private func syncClickMonitor(_ client: IMKTextInput) {
-        guard state.isVisible else {
+        guard state.isVisible || instructedReplyJob != nil else {
             removeClickMonitor()
             return
         }
+        installClickMonitorIfNeeded(bundle: activeBundleIdentifier(for: client))
+    }
+
+    /// Also used while an `@@` spinner is marked, so a click in a host that
+    /// does not route clicks through the input context still restores the
+    /// writer's command before the host can finalize the spinner.
+    private func installClickMonitorIfNeeded(bundle: String) {
         guard clickMonitor == nil else { return }
-        let bundle = activeBundleIdentifier(for: client)
         guard usesCalmReveal(for: bundle) else { return }
         // Mouse global monitors need no Accessibility permission.
         clickMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -525,6 +547,20 @@ final class GhostInputController: IMKInputController {
         }
         guard let event, event.type == .keyDown, let client = sender as? IMKTextInput else {
             return false
+        }
+        // While an `@@` reply is being written: Escape gives the command back,
+        // Return keeps writing (a second Return must never send the command),
+        // and any other key gives the command back first, then runs normally.
+        if instructedReplyJob != nil {
+            switch event.keyCode {
+            case 53:
+                restoreInstructedReply(client, reason: .escape)
+                return true
+            case 36, 76:
+                return true
+            default:
+                restoreInstructedReply(client, reason: .typed)
+            }
         }
         let handlerStartedAt = ProcessInfo.processInfo.systemUptime
         defer {
@@ -583,6 +619,11 @@ final class GhostInputController: IMKInputController {
             let isPlainReturn = commitModifiers
                 .intersection([.shift, .option, .command, .control, .function])
                 .isEmpty
+            // `@@ <instruction>` + plain Return asks Cloud Pause to write the
+            // message instead of sending; anything else is today's Return.
+            if isPlainReturn, beginInstructedReplyIfRequested(client) {
+                return true
+            }
             noteCommitKey(client, sends: isPlainReturn)
         }
 
@@ -859,6 +900,7 @@ final class GhostInputController: IMKInputController {
     /// Client-driven composition endings must never commit an unaccepted ghost.
     override func commitComposition(_ sender: Any!) {
         let liveClient = (sender as? IMKTextInput) ?? activeClient()
+        restoreInstructedReply(liveClient, reason: .commitComposition)
         bumpReplyLabFieldGeneration()
         emptyCursorFocusUntouchedSince = nil
         cancelCloudPauseWork(cancelInFlight: true)
@@ -869,6 +911,17 @@ final class GhostInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        // Deactivation normally restored any `@@` command already; a host that
+        // re-activates without one gets the command back in the same app,
+        // and nothing is ever written into a different app.
+        if let job = instructedReplyJob {
+            let liveClient = (sender as? IMKTextInput) ?? activeClient()
+            if let liveClient, liveClient.bundleIdentifier() == job.bundleIdentifier {
+                restoreInstructedReply(liveClient, reason: .focusLost)
+            } else {
+                discardInstructedReply()
+            }
+        }
         bumpReplyLabFieldGeneration()
         Self.cadence.breakRun()
         emptyCursorFocusUntouchedSince = nil
@@ -900,6 +953,7 @@ final class GhostInputController: IMKInputController {
     }
 
     func handleDeactivateServer(client: IMKTextInput?) {
+        restoreInstructedReply(client, reason: .focusLost)
         replyLabFieldGeneration &+= 1
         clearActiveCloudReply()
         cancelPendingReplyLabSend()
@@ -3170,6 +3224,8 @@ final class GhostInputController: IMKInputController {
         provenance: GhostProvenance,
         isChainedFinal: Bool = false
     ) {
+        // The `@@` spinner owns the composition until it resolves.
+        guard instructedReplyJob == nil else { return }
         guard let liveClient = activeClient() else { return }
         guard !stopForSecureInput(liveClient) else { return }
         let field = fieldSnapshot(liveClient)
@@ -3625,7 +3681,8 @@ final class GhostInputController: IMKInputController {
 
     @MainActor
     private func beginEmptyCursorPrefetchIfEligible(focusedAt: Date, revision: Int) {
-        guard ServedConfiguration.cloudPauseEnabled,
+        guard instructedReplyJob == nil,
+              ServedConfiguration.cloudPauseEnabled,
               Self.suggestionsActiveInDefaults(),
               !state.isVisible,
               bufferedReveal == nil,
@@ -3801,6 +3858,7 @@ final class GhostInputController: IMKInputController {
         }
         guard !Task.isCancelled, cloudPauseRevision == revision else { return }
         ServedConfiguration.adopt(result)
+        guard instructedReplyJob == nil else { return }
         guard result.outcome == .suggestion,
               let rawSuggestion = result.suggestion,
               !rawSuggestion.isEmpty else {
@@ -3953,6 +4011,375 @@ final class GhostInputController: IMKInputController {
             clearActiveCloudReply()
         }
     }
+
+    // MARK: - Instructed replies (`@@ <instruction>` + Return)
+
+    /// What the writer typed after the last `@@`, ready to send. `draft` is
+    /// the text already typed before `@@` (inside the bounded window);
+    /// `commandText` is the exact `@@…` span up to the caret and
+    /// `commandRange` its position in document coordinates.
+    struct InstructedReplyCommand: Equatable {
+        let instruction: String
+        let draft: String
+        let commandText: String
+        let commandRange: NSRange
+    }
+
+    /// One `@@` request in flight. Memory-only: the original command text
+    /// lives here until the finished message or the command itself replaces
+    /// the spinner.
+    private struct InstructedReplyJob {
+        let id: UUID
+        let replyID: String
+        let bundleIdentifier: String
+        let commandText: String
+        let commandRange: NSRange
+        let style: [NSAttributedString.Key: Any]
+        var spinnerFrame: String
+        var requestTask: Task<Void, Never>?
+        var spinnerTask: Task<Void, Never>?
+        var timeoutTask: Task<Void, Never>?
+
+        func cancelTasks() {
+            requestTask?.cancel()
+            spinnerTask?.cancel()
+            timeoutTask?.cancel()
+        }
+    }
+
+    /// Why an instructed reply ended without inserting a message. Fixed
+    /// tokens for the text-free lifecycle log.
+    enum InstructedReplyRestoreReason: String {
+        case escape
+        case typed
+        case click
+        case commitComposition = "commit-composition"
+        case focusLost = "focus-lost"
+        case failed
+        case timeout
+        case secureInput = "secure-input"
+    }
+
+    static let instructedReplySpinnerFrames = ["\u{270D}\u{FE0E} writing.", "\u{270D}\u{FE0E} writing..", "\u{270D}\u{FE0E} writing..."]
+    static let instructedReplySpinnerIntervalNanoseconds: UInt64 = 400_000_000
+    /// After this long the writer gets their command back untouched.
+    static let defaultInstructedReplyTimeoutSeconds: TimeInterval = 20
+
+    private static let instructedReplyLogger = Logger(
+        subsystem: TildeProductProfile.current.inputMethodBundleIdentifier,
+        category: "instructed-reply"
+    )
+
+    /// Finds an `@@` command ending at the caret: the LAST `@@` that sits at
+    /// the start of the field or right after whitespace, followed by a
+    /// non-blank instruction of at most
+    /// `GhostBrainRequest.maximumInstructionCharacters` with no newline
+    /// between it and the caret. `textBeforeCaret` must be the strict read of
+    /// the window ending at `caretLocation`. Pure; `nil` means plain Return.
+    static func instructedReplyCommand(
+        textBeforeCaret text: String,
+        caretLocation: Int
+    ) -> InstructedReplyCommand? {
+        guard caretLocation != NSNotFound, caretLocation >= 0 else { return nil }
+        let ns = text as NSString
+        let windowStart = caretLocation - ns.length
+        guard windowStart >= 0 else { return nil }
+        var searchEnd = ns.length
+        while searchEnd >= 2 {
+            let found = ns.range(of: "@@", options: .backwards, range: NSRange(location: 0, length: searchEnd))
+            guard found.location != NSNotFound else { return nil }
+            let atBoundary: Bool
+            if found.location == 0 {
+                // The window may start mid-document; only a real field start counts.
+                atBoundary = windowStart == 0
+            } else {
+                atBoundary = UnicodeScalar(ns.character(at: found.location - 1)).map {
+                    CharacterSet.whitespacesAndNewlines.contains($0)
+                } ?? false
+            }
+            if atBoundary {
+                let afterStart = found.location + found.length
+                let raw = ns.substring(from: afterStart)
+                guard raw.rangeOfCharacter(from: .newlines) == nil else { return nil }
+                let instruction = raw.trimmingCharacters(in: .whitespaces)
+                guard !instruction.isEmpty,
+                      instruction.count <= GhostBrainRequest.maximumInstructionCharacters else { return nil }
+                return InstructedReplyCommand(
+                    instruction: instruction,
+                    draft: ns.substring(to: found.location),
+                    commandText: ns.substring(from: found.location),
+                    commandRange: NSRange(location: windowStart + found.location, length: ns.length - found.location)
+                )
+            }
+            searchEnd = found.location + 1
+        }
+        return nil
+    }
+
+    /// Whether a plain Return may even look for an `@@` command: Cloud Pause
+    /// on (as the app last served it), suggestions not paused, no Secure
+    /// Input, and a known host that is not on the exclusion list. Pure.
+    static func isInstructedReplyEligible(
+        cloudPauseEnabled: Bool,
+        suggestionsActive: Bool,
+        isSecureInput: Bool,
+        bundleIdentifier: String
+    ) -> Bool {
+        cloudPauseEnabled
+            && suggestionsActive
+            && !isSecureInput
+            && !bundleIdentifier.isEmpty
+            && !isOutcomeExcluded(bundleIdentifier: bundleIdentifier, secureInput: isSecureInput)
+    }
+
+    /// Plain Return over a valid `@@` command with Cloud Pause on: swallow
+    /// the Return, put a small marked-text spinner where the command was, and
+    /// ask the app to write the message. `false` leaves Return exactly as it
+    /// always was.
+    private func beginInstructedReplyIfRequested(_ client: IMKTextInput) -> Bool {
+        guard instructedReplyJob == nil, !IsSecureEventInputEnabled() else { return false }
+        let bundle = client.bundleIdentifier() ?? ""
+        guard Self.isInstructedReplyEligible(
+            cloudPauseEnabled: ServedConfiguration.cloudPauseEnabled,
+            suggestionsActive: Self.suggestionsActiveInDefaults(),
+            isSecureInput: IsSecureEventInputEnabled(),
+            bundleIdentifier: bundle
+        ) else { return false }
+        let selection = client.selectedRange()
+        guard let text = Self.readableReplyLabContext(
+            isSecureInput: false,
+            selection: selection,
+            readSubstring: { client.attributedSubstring(from: $0)?.string }
+        ), let command = Self.instructedReplyCommand(
+            textBeforeCaret: text,
+            caretLocation: selection.location
+        ) else { return false }
+
+        // Any visible ghost goes first and is never committed.
+        dismiss(client, reason: .replaced)
+        cancelCloudPauseWork(cancelInFlight: true)
+        let style = ghostStyle(client)
+        cachedGhostStyle = nil
+        let firstFrame = Self.instructedReplySpinnerFrames[0]
+        client.setMarkedText(
+            NSAttributedString(string: firstFrame, attributes: style),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: command.commandRange
+        )
+        guard Self.hostReplacedCommand(client, command: command) else {
+            // The host ignored `replacementRange`: the command is still in
+            // the field, so clear the spinner and leave it exactly as typed.
+            client.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: Self.unset
+            )
+            Self.instructedReplyLogger.notice("instructed-reply stage=replacement-ignored")
+            return true
+        }
+
+        breakHistorySegment()
+        resetFallback()
+        let jobID = UUID()
+        let replyID = UUID().uuidString
+        var job = InstructedReplyJob(
+            id: jobID,
+            replyID: replyID,
+            bundleIdentifier: bundle,
+            commandText: command.commandText,
+            commandRange: command.commandRange,
+            style: style,
+            spinnerFrame: firstFrame
+        )
+        job.spinnerTask = Task { @MainActor [weak self] in
+            var index = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: Self.instructedReplySpinnerIntervalNanoseconds)
+                guard !Task.isCancelled, let self else { return }
+                index = (index + 1) % Self.instructedReplySpinnerFrames.count
+                self.advanceInstructedReplySpinner(jobID: jobID, frame: Self.instructedReplySpinnerFrames[index])
+            }
+        }
+        let timeoutSeconds = instructedReplyTimeoutSeconds
+        job.timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, timeoutSeconds) * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.instructedReplyJob?.id == jobID else { return }
+            self.restoreInstructedReply(self.activeClient(), reason: .timeout)
+        }
+        let draft = command.draft
+        let instruction = command.instruction
+        let fieldSessionIdentifier = suggestionSessionIdentifier
+        let completion = instructedReplyCompletionForTesting
+        job.requestTask = Task { [weak self] in
+            let response: GhostBrainResponse
+            if let completion {
+                response = await completion(draft, instruction, bundle, replyID)
+            } else {
+                response = await GhostBrainClient.complete(
+                    context: draft,
+                    app: bundle,
+                    fieldSessionIdentifier: fieldSessionIdentifier,
+                    opportunityID: replyID,
+                    requestKind: .instructedReply,
+                    instruction: instruction
+                )
+            }
+            guard !Task.isCancelled else { return }
+            await self?.finishInstructedReply(jobID: jobID, response: response)
+        }
+        instructedReplyJob = job
+        installClickMonitorIfNeeded(bundle: bundle)
+        Self.instructedReplyLogger.notice("instructed-reply stage=writing")
+        return true
+    }
+
+    /// True when the host put the spinner where the command was. A host that
+    /// reports a marked range must report it at the command's start; a host
+    /// that reports none must no longer show the command there.
+    private static func hostReplacedCommand(_ client: IMKTextInput, command: InstructedReplyCommand) -> Bool {
+        let marked = client.markedRange()
+        if marked.location != NSNotFound {
+            return marked.location == command.commandRange.location
+        }
+        return client.attributedSubstring(from: command.commandRange)?.string != command.commandText
+    }
+
+    private func advanceInstructedReplySpinner(jobID: UUID, frame: String) {
+        guard var job = instructedReplyJob, job.id == jobID, let client = activeClient() else { return }
+        guard !IsSecureEventInputEnabled() else {
+            restoreInstructedReply(client, reason: .secureInput)
+            return
+        }
+        job.spinnerFrame = frame
+        instructedReplyJob = job
+        client.setMarkedText(
+            NSAttributedString(string: frame, attributes: job.style),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+    }
+
+    /// Replaces the spinner with `text` as real inserted text. `insertText`
+    /// replaces marked text; if the host already finalized the spinner into
+    /// real text on its own, that committed spinner is replaced instead, so
+    /// the spinner can never stay behind as typed text.
+    private func replaceInstructedReplySpinner(with text: String, job: InstructedReplyJob, client: IMKTextInput) {
+        if client.markedRange().location == NSNotFound,
+           let committed = Self.committedSpinnerRange(job.spinnerFrame, client: client) {
+            client.insertText(text, replacementRange: committed)
+        } else {
+            client.insertText(text, replacementRange: Self.unset)
+        }
+    }
+
+    private static func committedSpinnerRange(_ frame: String, client: IMKTextInput) -> NSRange? {
+        let selection = client.selectedRange()
+        let length = frame.utf16.count
+        guard selection.location != NSNotFound, selection.length == 0, selection.location >= length else {
+            return nil
+        }
+        let range = NSRange(location: selection.location - length, length: length)
+        return client.attributedSubstring(from: range)?.string == frame ? range : nil
+    }
+
+    @MainActor
+    private func finishInstructedReply(jobID: UUID, response: GhostBrainResponse) {
+        guard let job = instructedReplyJob, job.id == jobID else { return }
+        ServedConfiguration.adopt(response)
+        let text = response.suggestion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard response.outcome == .suggestion,
+              !text.isEmpty,
+              response.opportunityID.map({ $0 == job.replyID }) ?? true,
+              ServedConfiguration.cloudPauseEnabled,
+              Self.suggestionsActiveInDefaults() else {
+            restoreInstructedReply(activeClient(), reason: .failed)
+            return
+        }
+        guard let client = activeClient() else {
+            discardInstructedReply()
+            return
+        }
+        guard !IsSecureEventInputEnabled() else {
+            restoreInstructedReply(client, reason: .secureInput)
+            return
+        }
+        let bundle = client.bundleIdentifier() ?? ""
+        guard bundle == job.bundleIdentifier else {
+            // Never write into a different field; every field change already
+            // restored the command where it was typed.
+            discardInstructedReply()
+            return
+        }
+        guard !Self.isOutcomeExcluded(bundleIdentifier: bundle) else {
+            restoreInstructedReply(client, reason: .failed)
+            return
+        }
+        instructedReplyJob = nil
+        job.cancelTasks()
+        if !state.isVisible { removeClickMonitor() }
+        replaceInstructedReplySpinner(with: text, job: job, client: client)
+        breakHistorySegment()
+        resetFallback()
+        Self.instructedReplyLogger.notice("instructed-reply stage=inserted")
+
+        // Reply Lab: the inserted message was shown and accepted whole, and a
+        // later Return that clears the field reports `.sent` for it.
+        guard ServedConfiguration.replyLabEnabled else {
+            clearActiveCloudReply()
+            return
+        }
+        guard UUID(uuidString: job.replyID) != nil else { return }
+        noteObservedBundle(bundle)
+        let shownAt = Date()
+        activeCloudReply = ActiveCloudReply(
+            replyID: job.replyID,
+            bundleIdentifier: bundle,
+            fieldGeneration: replyLabFieldGeneration,
+            shownAt: shownAt
+        )
+        reportCloudReplyOutcome(.shown, replyID: job.replyID)
+        reportCloudReplyOutcome(
+            .acceptedAll,
+            replyID: job.replyID,
+            acceptedCharacters: min(text.count, ReplyOutcomeEvent.maximumAcceptedCharacters),
+            shownAt: shownAt
+        )
+        noteReplyLabAccepted(job.replyID)
+    }
+
+    /// Puts the writer's exact `@@…` command back where the spinner is. Under
+    /// Secure Input nothing is typed: the spinner is cleared instead.
+    private func restoreInstructedReply(_ client: IMKTextInput?, reason: InstructedReplyRestoreReason) {
+        guard let job = instructedReplyJob else { return }
+        instructedReplyJob = nil
+        job.cancelTasks()
+        if !state.isVisible { removeClickMonitor() }
+        if let client {
+            if IsSecureEventInputEnabled() {
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: Self.unset
+                )
+            } else {
+                replaceInstructedReplySpinner(with: job.commandText, job: job, client: client)
+            }
+        }
+        reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
+        Self.instructedReplyLogger.notice("instructed-reply stage=restored reason=\(reason.rawValue, privacy: .public)")
+    }
+
+    /// Ends a job without touching any host (the field it belonged to is gone).
+    private func discardInstructedReply() {
+        guard let job = instructedReplyJob else { return }
+        instructedReplyJob = nil
+        job.cancelTasks()
+        if !state.isVisible { removeClickMonitor() }
+        Self.instructedReplyLogger.notice("instructed-reply stage=discarded")
+    }
+
+    var isInstructedReplyWritingForTesting: Bool { instructedReplyJob != nil }
+    var instructedReplyIDForTesting: String? { instructedReplyJob?.replyID }
 
     var activeCloudReplyIDForTesting: String? { activeCloudReply?.replyID }
     var isGhostVisibleForTesting: Bool { state.isVisible }

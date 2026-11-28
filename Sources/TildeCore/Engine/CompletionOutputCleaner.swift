@@ -94,11 +94,16 @@ public struct CompletionOutputCleaner: Sendable {
         maxVisibleWords: Int = CompletionSuggestion.defaultMaxVisibleWords,
         maxVisibleCharacters: Int? = nil,
         maxSentences: Int? = nil,
+        allowsLongForm: Bool = false,
         policy: CompletionCleaningPolicy = .production
     ) {
         let normalizedMaxSentences = maxSentences.map { max(1, $0) }
         self.maxSentences = normalizedMaxSentences
-        if let normalizedMaxSentences, normalizedMaxSentences > 1 {
+        if allowsLongForm {
+            // A whole message the writer explicitly asked for (instructed
+            // replies), never a ghost.
+            self.maxVisibleWords = min(CompletionSuggestion.longFormMaximumVisibleWords, max(1, maxVisibleWords))
+        } else if let normalizedMaxSentences, normalizedMaxSentences > 1 {
             self.maxVisibleWords = min(CompletionSuggestion.extendedMaximumVisibleWords, max(1, maxVisibleWords))
         } else {
             self.maxVisibleWords = CompletionSuggestion.clampedVisibleWords(maxVisibleWords)

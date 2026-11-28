@@ -43,8 +43,10 @@ public enum DiagnosticsMetadataRedactor {
         // (`PersonalSuggestionPolicy.apply`, `GhostBrainServerHost`) — which
         // engine's word actually reached the user, never the word itself.
         "base", "personal", "agreed", "cloud-pause",
-        // Tier-2 Cloud Pause request kinds (`GhostBrainRequestKind`).
-        "empty-cursor", "pause-escalation",
+        // Tier-2 Cloud Pause request kinds (`GhostBrainRequestKind`),
+        // including the writer's explicit `@@` instructed reply, whose
+        // `instructed-reply` funnel line reuses the `stage` vocabulary below.
+        "empty-cursor", "pause-escalation", "instructed-reply",
         // `screen-capture-completed`/`screen-capture-failed`'s `kind` field
         // (`ScreenCaptureService.performWindowCapture`/`performFullDisplayCapture`)
         // — which capture path ran, never any captured text.

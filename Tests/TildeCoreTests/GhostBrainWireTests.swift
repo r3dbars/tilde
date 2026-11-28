@@ -125,3 +125,48 @@ struct GhostBrainWireTests {
         #expect(GhostBrainResponse.decode(Data("not-json".utf8)) == .error)
     }
 }
+
+extension GhostBrainWireTests {
+    @Test("An instructed reply carries its instruction across the wire and never streams")
+    func instructedReplyRoundTrip() throws {
+        let request = GhostBrainRequest(
+            context: "Hey Maya, ",
+            app: "com.apple.MobileSMS",
+            opportunityID: UUID().uuidString,
+            requestKind: .instructedReply,
+            instruction: "say thursday works"
+        )
+        let decoded = try JSONDecoder().decode(GhostBrainRequest.self, from: JSONEncoder().encode(request))
+        #expect(decoded == request)
+        #expect(decoded.instruction == "say thursday works")
+        #expect(decoded.effectiveKind == .instructedReply)
+        #expect(!decoded.supportsStreamingResponses)
+        #expect(decoded.hasValidInstructionForKind)
+        #expect(GhostBrainRequestKind.instructedReply.rawValue == "instructed-reply")
+    }
+
+    @Test("An instruction is valid only on instructed replies, non-blank and bounded")
+    func instructionValidity() {
+        func request(_ kind: GhostBrainRequestKind?, _ instruction: String?) -> GhostBrainRequest {
+            GhostBrainRequest(context: "", app: "com.apple.MobileSMS", requestKind: kind, instruction: instruction)
+        }
+        #expect(request(.instructedReply, "ok").hasValidInstructionForKind)
+        #expect(request(.instructedReply, String(repeating: "a", count: GhostBrainRequest.maximumInstructionCharacters)).hasValidInstructionForKind)
+        #expect(!request(.instructedReply, String(repeating: "a", count: GhostBrainRequest.maximumInstructionCharacters + 1)).hasValidInstructionForKind)
+        #expect(!request(.instructedReply, nil).hasValidInstructionForKind)
+        #expect(!request(.instructedReply, " \n ").hasValidInstructionForKind)
+        for kind in [nil, GhostBrainRequestKind.standard, .emptyCursor, .pauseEscalation] {
+            #expect(request(kind, nil).hasValidInstructionForKind)
+            #expect(!request(kind, "ok").hasValidInstructionForKind)
+        }
+        #expect(GhostBrainRequest(personalHistoryEvents: []).instruction == nil)
+    }
+
+    @Test("Requests from an older keyboard decode with no instruction")
+    func legacyRequestHasNoInstruction() throws {
+        let legacy = #"{"v":1,"context":"hello ","app":"com.apple.TextEdit","requestKind":"pause-escalation"}"#
+        let decoded = try JSONDecoder().decode(GhostBrainRequest.self, from: Data(legacy.utf8))
+        #expect(decoded.instruction == nil)
+        #expect(decoded.hasValidInstructionForKind)
+    }
+}

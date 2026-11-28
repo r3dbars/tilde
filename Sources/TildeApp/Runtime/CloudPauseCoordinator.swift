@@ -24,8 +24,17 @@ import TildeCore
 /// - Personal History stays on-device by default: `personalVoiceScaffold` is
 ///   `nil` unless the owner-approved `CloudPauseSendsPersonalVoice` opt-in
 ///   supplies `voiceScaffoldProvider` (the prompt builder still scrubs it).
+/// - `.instructedReply` (the writer's explicit `@@` request) is a live turn
+///   only: never read ahead, never cached, and never reads or writes the
+///   empty-cursor cache.
+/// - Every cached read-ahead reply remembers the scrub mode
+///   (`CloudPauseRequest.richContext`) it was built under; a request in the
+///   other mode never reuses it, and `handleRichContextChanged()` wipes it.
 actor CloudPauseCoordinator {
     static let defaultTurnTimeoutNanoseconds: UInt64 = 6_000_000_000
+    /// A whole instructed message takes longer than a reply starter; the
+    /// keyboard restores the writer's command after ~20 s.
+    static let defaultInstructedReplyTurnTimeoutNanoseconds: UInt64 = 18_000_000_000
     /// A read-ahead reply stays valid while the same incoming message is the
     /// newest turn in the thread (the key is content-based), so it can be
     /// held for a long read before the click.
@@ -42,6 +51,7 @@ actor CloudPauseCoordinator {
     /// examples for the cloud prompt. `nil` (the default) sends none.
     private let voiceScaffoldProvider: (@Sendable (ContinuationRegister, String?) -> String?)?
     private let turnTimeoutNanoseconds: UInt64
+    private let instructedReplyTurnTimeoutNanoseconds: UInt64
     private let readAheadTTLNanoseconds: UInt64
     private let nowNanoseconds: @Sendable () -> UInt64
     private let diagnostics: DiagnosticsLog
@@ -60,12 +70,14 @@ actor CloudPauseCoordinator {
     private var cachedReadAhead: (
         sceneKey: CloudPausePolicy.EmptyCursorThreadSignature,
         backend: CloudPauseBackendChoice,
+        richContext: Bool,
         response: CloudPauseProviderResponse,
         createdAtNanos: UInt64
     )?
     private var inFlightReadAhead: (
         sceneKey: CloudPausePolicy.EmptyCursorThreadSignature,
         backend: CloudPauseBackendChoice,
+        richContext: Bool,
         token: UUID,
         task: Task<CloudPauseProviderResponse?, Never>
     )?
@@ -79,6 +91,7 @@ actor CloudPauseCoordinator {
         clientFactory: @escaping @Sendable (CloudPauseBackendChoice) -> any CloudPauseCompletionServing,
         voiceScaffoldProvider: (@Sendable (ContinuationRegister, String?) -> String?)? = nil,
         turnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultTurnTimeoutNanoseconds,
+        instructedReplyTurnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultInstructedReplyTurnTimeoutNanoseconds,
         readAheadTTLNanoseconds: UInt64 = CloudPauseCoordinator.defaultReadAheadTTLNanoseconds,
         nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
         diagnostics: DiagnosticsLog = .shared
@@ -90,6 +103,7 @@ actor CloudPauseCoordinator {
         self.clientFactory = clientFactory
         self.voiceScaffoldProvider = voiceScaffoldProvider
         self.turnTimeoutNanoseconds = max(1_000_000, turnTimeoutNanoseconds)
+        self.instructedReplyTurnTimeoutNanoseconds = max(1_000_000, instructedReplyTurnTimeoutNanoseconds)
         self.readAheadTTLNanoseconds = max(1_000_000, readAheadTTLNanoseconds)
         self.nowNanoseconds = nowNanoseconds
         self.diagnostics = diagnostics
@@ -103,7 +117,9 @@ actor CloudPauseCoordinator {
         screenMemoryEnabled: @escaping @Sendable () -> Bool = { true },
         memoryStore: LocalTranscriptedMemoryStore,
         codexClient: any CloudPauseCompletionServing,
+        voiceScaffoldProvider: (@Sendable (ContinuationRegister, String?) -> String?)? = nil,
         turnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultTurnTimeoutNanoseconds,
+        instructedReplyTurnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultInstructedReplyTurnTimeoutNanoseconds,
         readAheadTTLNanoseconds: UInt64 = CloudPauseCoordinator.defaultReadAheadTTLNanoseconds,
         nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
         diagnostics: DiagnosticsLog = .shared
@@ -113,8 +129,9 @@ actor CloudPauseCoordinator {
         self.backendProvider = { .codexSol }
         self.memoryStore = memoryStore
         self.clientFactory = { _ in codexClient }
-        self.voiceScaffoldProvider = nil
+        self.voiceScaffoldProvider = voiceScaffoldProvider
         self.turnTimeoutNanoseconds = max(1_000_000, turnTimeoutNanoseconds)
+        self.instructedReplyTurnTimeoutNanoseconds = max(1_000_000, instructedReplyTurnTimeoutNanoseconds)
         self.readAheadTTLNanoseconds = max(1_000_000, readAheadTTLNanoseconds)
         self.nowNanoseconds = nowNanoseconds
         self.diagnostics = diagnostics
@@ -148,6 +165,13 @@ actor CloudPauseCoordinator {
     }
 
     func clearReadAheadCache() {
+        clearReadAheadState()
+    }
+
+    /// The owner flipped `CloudPauseSendsRichContext`: a reply prefetched
+    /// under the other scrub mode must never be served, so the memory-only
+    /// read-ahead state is wiped exactly like a backend switch.
+    func handleRichContextChanged() {
         clearReadAheadState()
     }
 
@@ -390,6 +414,12 @@ actor CloudPauseCoordinator {
         let backend = desiredBackend()
         let now = nowNanoseconds()
 
+        // A scrub-mode change since the last prefetch invalidates everything.
+        if cachedReadAhead.map({ $0.richContext != request.richContext }) ?? false
+            || inFlightReadAhead.map({ $0.richContext != request.richContext }) ?? false {
+            clearReadAheadState()
+        }
+
         if let cached = cachedReadAhead,
            cached.sceneKey.matches(sceneKey),
            cached.backend == backend,
@@ -433,7 +463,8 @@ actor CloudPauseCoordinator {
             scrubbedScene: scene,
             appBundleIdentifier: app,
             fieldSessionIdentifier: nil,
-            windowTitleDigest: request.windowTitleDigest
+            windowTitleDigest: request.windowTitleDigest,
+            richContext: request.richContext
         )
 
         let task = Task<CloudPauseProviderResponse?, Never> { [weak self] in
@@ -449,6 +480,7 @@ actor CloudPauseCoordinator {
         inFlightReadAhead = (
             sceneKey: sceneKey,
             backend: backend,
+            richContext: request.richContext,
             token: token,
             task: task
         )
@@ -503,6 +535,7 @@ actor CloudPauseCoordinator {
         cachedReadAhead = (
             sceneKey: sceneKey,
             backend: expectedBackend,
+            richContext: request.richContext,
             response: response,
             createdAtNanos: nowNanoseconds()
         )
@@ -535,6 +568,11 @@ actor CloudPauseCoordinator {
                 )
             }()
             emptyCursorSceneKey = sceneKey
+
+            if cachedReadAhead.map({ $0.richContext != request.richContext }) ?? false
+                || inFlightReadAhead.map({ $0.richContext != request.richContext }) ?? false {
+                clearReadAheadState()
+            }
 
             if screenMemoryEnabled(), let sceneKey {
                 // 1. Instant cache hit (~0 ms). The entry stays cached so a
@@ -576,6 +614,15 @@ actor CloudPauseCoordinator {
                 return nil
             }
             promptKind = .pauseEscalation
+
+        case .instructedReply:
+            // The writer's explicit request: a live turn only, never read
+            // ahead, never cached, and the empty-cursor cache is left alone.
+            guard let instruction = request.instruction,
+                  !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            promptKind = .instructedReply
 
         case .standard:
             return nil
@@ -626,6 +673,7 @@ actor CloudPauseCoordinator {
             cachedReadAhead = (
                 sceneKey: emptyCursorSceneKey,
                 backend: liveBackend,
+                richContext: request.richContext,
                 response: liveResponse,
                 createdAtNanos: cachedAt
             )
@@ -676,7 +724,9 @@ actor CloudPauseCoordinator {
         }
 
         let retrievalQuery = Self.buildRetrievalQuery(
-            context: request.scrubbedContext,
+            context: [request.instruction, request.scrubbedContext]
+                .compactMap { $0 }
+                .joined(separator: " "),
             scene: request.scrubbedScene
         )
 
@@ -735,7 +785,9 @@ actor CloudPauseCoordinator {
             register: request.register,
             scene: request.scrubbedScene,
             retrievedMemories: memories,
-            personalVoiceScaffold: voiceScaffoldProvider?(request.register, request.appBundleIdentifier)
+            personalVoiceScaffold: voiceScaffoldProvider?(request.register, request.appBundleIdentifier),
+            instruction: request.instruction,
+            richContext: request.richContext
         )
         let prompt = builtPrompt.combinedPrompt
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -743,6 +795,11 @@ actor CloudPauseCoordinator {
         }
         if promptKind == .pauseEscalation,
            builtPrompt.userPrompt.contains("TextBeforeCursor: \"\"") {
+            return (nil, .incomplete)
+        }
+        // An instruction that scrubbed to nothing fails closed.
+        if promptKind == .instructedReply,
+           builtPrompt.userPrompt.contains("Instruction: \"\"") {
             return (nil, .incomplete)
         }
 
@@ -783,7 +840,9 @@ actor CloudPauseCoordinator {
         }
         let result = await client.complete(
             prompt: prompt,
-            timeoutNanoseconds: turnTimeoutNanoseconds,
+            timeoutNanoseconds: promptKind == .instructedReply
+                ? instructedReplyTurnTimeoutNanoseconds
+                : turnTimeoutNanoseconds,
             scopeKey: scopeKey
         )
         guard isEnabled() else {
@@ -826,12 +885,20 @@ actor CloudPauseCoordinator {
             return (nil, .declined)
         }
 
-        guard let cleaned = CloudPausePromptBuilder.cleanAndSliceCloudOutput(
-            raw: raw,
-            textBeforeCursor: request.scrubbedContext,
-            isEmptyCursor: promptKind == .emptyCursor,
-            baselineTextBeforeCursor: request.scrubbedContext
-        ), !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let cleanedOutput = promptKind == .instructedReply
+            ? CloudPausePromptBuilder.cleanInstructedReplyOutput(
+                raw: raw,
+                richContext: request.richContext
+            )
+            : CloudPausePromptBuilder.cleanAndSliceCloudOutput(
+                raw: raw,
+                textBeforeCursor: request.scrubbedContext,
+                isEmptyCursor: promptKind == .emptyCursor,
+                baselineTextBeforeCursor: request.scrubbedContext,
+                richContext: request.richContext
+            )
+        guard let cleaned = cleanedOutput,
+              !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return (nil, CloudPausePromptBuilder.isExplicitDecline(raw) ? .declined : .filtered)
         }
 

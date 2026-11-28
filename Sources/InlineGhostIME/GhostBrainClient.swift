@@ -19,6 +19,9 @@ enum GhostBrainClient {
     /// Tier-1 inference so Gemini 4 Neon (2.2-4.2 s) and Codex complete cleanly,
     /// plus the app's up-to-1.2 s empty-cursor focus-settle wait.
     private static let cloudPauseTimeoutNanoseconds: UInt64 = 8_500_000_000
+    /// An `@@` instructed reply writes a whole message (the app gives the
+    /// cloud turn up to ~18 s); the keyboard restores the command after ~20 s.
+    static let instructedReplyTimeoutNanoseconds: UInt64 = 22_000_000_000
     private static let worker = DispatchQueue(
         label: "bar.r3d.tilde.ghost-client",
         qos: .userInitiated,
@@ -35,11 +38,10 @@ enum GhostBrainClient {
         experimentArm: String? = nil,
         opportunityID: String? = nil,
         requestKind: GhostBrainRequestKind? = nil,
+        instruction: String? = nil,
         onPartial: (@Sendable (GhostBrainResponse) -> Void)? = nil
     ) async -> GhostBrainResponse {
-        let timeout = (requestKind == nil || requestKind == .standard)
-            ? timeoutNanoseconds
-            : cloudPauseTimeoutNanoseconds
+        let timeout = socketTimeoutNanoseconds(for: requestKind)
         return await send(
             GhostBrainRequest(
                 context: context,
@@ -47,11 +49,21 @@ enum GhostBrainClient {
                 fieldSessionIdentifier: fieldSessionIdentifier,
                 experimentArm: experimentArm,
                 opportunityID: opportunityID,
-                requestKind: requestKind
+                requestKind: requestKind,
+                instruction: instruction
             ),
             timeoutNanoseconds: timeout,
             onPartial: onPartial
         )
+    }
+
+    /// The socket budget for one request kind. `internal` for tests.
+    static func socketTimeoutNanoseconds(for requestKind: GhostBrainRequestKind?) -> UInt64 {
+        switch requestKind ?? .standard {
+        case .standard: timeoutNanoseconds
+        case .emptyCursor, .pauseEscalation: cloudPauseTimeoutNanoseconds
+        case .instructedReply: instructedReplyTimeoutNanoseconds
+        }
     }
 
     static func recordPersonalHistory(

@@ -31,9 +31,24 @@ sample of the writer's own past messages as style examples when
 `CloudPauseSendsPersonalVoice` and Personal History are both ON.
 **Personal History is never sent off-device** (even when Cloud Pause Thinker is
 enabled), except as scrubbed style examples under the separate owner-approved
-`CloudPauseSendsPersonalVoice` opt-in (OFF by default); raw unscrubbed text, secrets, and local paths are never sent; macOS
+`CloudPauseSendsPersonalVoice` opt-in (OFF by default); raw unscrubbed text
+and secrets are never sent, and local paths are never sent unless the
+rich-context opt-in below is ON; macOS
 Secure Event Input and excluded apps always fail closed; and at most one cloud
 CLI child runs at a time (teardown is serialized before starting a replacement).
+**Instructed replies:** with Cloud Pause ON, typing `@@ <instruction>` and a
+plain Return is an explicit, user-invoked Cloud Pause request; the instruction
+is sent with the same scrubbing as text before cursor (plus the draft before
+`@@` and the usual gated sources; a sensitive scene is dropped, not sent), a
+marked spinner stands in for the command, and the finished message is inserted
+as real text via IMKit, never sent; any other ending restores the exact
+command; never read ahead or cached. **Rich context**
+(`CloudPauseSendsRichContext`, owner opt-in, OFF by default, effective only
+with Cloud Pause ON): every cloud prompt surface is scrubbed with
+`SecretRules.ScrubConfig.forPromptContext` and local paths are kept, so
+secrets are still removed while emails, phone numbers, names, window titles,
+and local paths may be sent; toggling it wipes the read-ahead cache; OFF is
+exactly today's scrubbing.
 **OpenAI Codex (`codex app-server`)** runs in a dedicated Tilde-owned `0700`
 `CODEX_HOME` (minimal `config.toml`, `history.persistence = "none"`, zero MCP
 servers, interactive/agentic tools and features disabled) and private `0700`
@@ -57,7 +72,9 @@ default, independent of Cloud Pause Thinker) keeps a local owner-only file
 replies (with the scrubbed scene, context, model, timings, and for cloud the
 exact scrubbed prompt and raw output), cloud attempts that showed nothing, the
 writer's outcomes, and every message the writer sends with a plain Return
-(scrubbed, never from excluded apps, Secure Input, or sensitive scenes). It is
+(scrubbed, never from excluded apps, Secure Input, or sensitive scenes;
+instructed replies keep their scrubbed instruction, and rich-context lines use
+the same scrub config the cloud saw). It is
 never synced or sent, and Delete Learning Data and the Cloud Pause memory-index
 delete both wipe both files.
 

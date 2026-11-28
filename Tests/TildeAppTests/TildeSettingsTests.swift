@@ -258,3 +258,29 @@ struct TildeSettingsTests {
         #expect(progress.detail.contains("of"))
     }
 }
+
+extension TildeSettingsTests {
+    @Test("Rich-context cloud scrubbing is strictly OFF by default and lives in the app defaults domain")
+    func cloudPauseSendsRichContextDefaultsOff() {
+        let keyboardName = "tilde.tests.keyboard.\(UUID().uuidString)"
+        let appName = "tilde.tests.app.\(UUID().uuidString)"
+        let keyboard = UserDefaults(suiteName: keyboardName)!
+        let app = UserDefaults(suiteName: appName)!
+        keyboard.removePersistentDomain(forName: keyboardName)
+        app.removePersistentDomain(forName: appName)
+        defer {
+            keyboard.removePersistentDomain(forName: keyboardName)
+            app.removePersistentDomain(forName: appName)
+        }
+        let settings = TildeSettings(keyboard: keyboard, app: app)
+
+        #expect(!settings.cloudPauseSendsRichContext)
+        #expect(app.object(forKey: "CloudPauseSendsRichContext") == nil)
+        settings.cloudPauseSendsRichContext = true
+        #expect(settings.cloudPauseSendsRichContext)
+        #expect(app.object(forKey: "CloudPauseSendsRichContext") as? Bool == true)
+        #expect(keyboard.object(forKey: "CloudPauseSendsRichContext") == nil)
+        settings.cloudPauseSendsRichContext = false
+        #expect(!settings.cloudPauseSendsRichContext)
+    }
+}
