@@ -411,7 +411,9 @@ extension ScreenScene {
             if signals.isCode { codeLines += 1 }
             if signals.isKeywordCode { keywordCodeLines += 1 }
         }
-        if codeLines * 2 >= bodyPaneBubbles.count || keywordCodeLines >= paneCodeKeywordLineThreshold {
+        if codeLines * 2 >= bodyPaneBubbles.count
+            || (keywordCodeLines >= paneCodeKeywordLineThreshold
+                && keywordCodeLines * 100 >= bodyPaneBubbles.count * paneCodeKeywordLineMinPercent) {
             return false
         }
         guard bodyPaneBubbles.count >= 3 else { return true }
@@ -459,15 +461,16 @@ extension ScreenScene {
         return false
     }
 
-    /// Minimum number of keyword-led code lines in a pane before treating the
-    /// pane as source code even when non-keyword lines outnumber them.
+    /// Minimum count and share of keyword-led code lines in a pane before
+    /// treating the pane as source code when non-keyword lines outnumber them.
     private static let paneCodeKeywordLineThreshold = 3
+    private static let paneCodeKeywordLineMinPercent = 25
 
     private static let unambiguousCodeKeywords: Set<Substring> = [
-        "func", "def", "struct", "enum", "const", "fileprivate",
+        "struct", "enum", "const", "fileprivate",
     ]
     private static let ambiguousCodeKeywords: Set<Substring> = [
-        "return", "class", "import", "public", "private", "internal",
+        "def", "func", "return", "class", "import", "public", "private", "internal",
     ]
     private static let accessModifierKeywords: Set<Substring> = [
         "public", "private", "internal",
@@ -513,9 +516,9 @@ extension ScreenScene {
         // Single-pass UTF-8 check for common code operator/comment digraphs
         // (->, =>, ::, !=, ==, &&, ||, // excluding any run of slashes right
         // after ":", /*) and, when a line starts with an English-ambiguous
-        // keyword, confirming code punctuation ((, =, {, }, ;) so ordinary
-        // chat like "return it tmrw?" or "class got cancelled" is not treated
-        // as code.
+        // keyword, confirming code punctuation (identifier-preceded (, =, {,
+        // }, ;) so ordinary chat like "return it tmrw?", "class got cancelled
+        // :(", or "import fees were wild (ugh)" is not treated as code.
         var prev: UInt8 = 0
         var inSchemeSlashes = false
         for byte in trimmed.utf8 {
@@ -528,8 +531,9 @@ extension ScreenScene {
             }
             if hasAmbiguousKeyword {
                 switch byte {
-                case UInt8(ascii: "("),
-                     UInt8(ascii: "="),
+                case UInt8(ascii: "(") where isASCIIIdentifierByte(prev):
+                    return (true, true)
+                case UInt8(ascii: "="),
                      UInt8(ascii: "{"),
                      UInt8(ascii: "}"),
                      UInt8(ascii: ";"):
@@ -577,11 +581,18 @@ extension ScreenScene {
         return delimiter == ":" || delimiter == "="
     }
 
+    private static func isASCIIIdentifierByte(_ byte: UInt8) -> Bool {
+        (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
+            || (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
+            || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+            || byte == UInt8(ascii: "_")
+    }
+
     private static func startsWithKeywordOrBindingDeclaration(_ text: Substring) -> Bool {
         let wordEnd = text.firstIndex(where: \.isWhitespace) ?? text.endIndex
         guard wordEnd < text.endIndex else { return false }
         let word = text[..<wordEnd]
-        if unambiguousCodeKeywords.contains(word) {
+        if unambiguousCodeKeywords.contains(word) || word == "func" {
             return true
         }
         if word == "let" || word == "var" {

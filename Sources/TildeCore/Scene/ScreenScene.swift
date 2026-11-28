@@ -250,16 +250,16 @@ public enum ScreenScene {
             // have kept separate, compute the exact scene base (pre-split,
             // pre-chrome-filter, same-speaker-only merge) would have returned
             // — either its unsplit replying scene or its cross-window
-            // referencing/empty fallback — unless `paneScene` is already
-            // sensitive. If `baseScene` is sensitive, return `baseScene` so
-            // sensitivity is never weaker than base and adds no new false
-            // positives beyond base. Also return `baseScene` when `paneScene`
-            // is `nil` so filtering never opens a new referencing path that
-            // base would not have taken.
+            // referencing/empty fallback. If `paneScene` is `nil`, return
+            // `baseScene` so filtering never opens a new referencing path that
+            // base would not have taken. Otherwise, skip scanning when both
+            // scenes carry identical turn texts; when `baseScene` is not
+            // sensitive, return `paneScene` without scanning it; and when
+            // `baseScene` is sensitive, return `paneScene` when it is also
+            // sensitive, else fall back to `baseScene`. Sensitivity is never
+            // weaker than base, and the fallback may only add positives drawn
+            // from on-screen pane text.
             if didSplit || didFilterChrome || paneResult.usedUnknownLeftMarginMerge {
-                if let paneScene, SensitiveScenePolicy.isSensitive(scene: paneScene) {
-                    return paneScene
-                }
                 let baseScene = baseEquivalentScene(
                     blocks: blocks,
                     ownWindowBlocks: ownWindowBlocks,
@@ -268,10 +268,17 @@ public enum ScreenScene {
                     normalizedField: normalizedField,
                     windowTitle: windowTitle
                 )
-                if SensitiveScenePolicy.isSensitive(scene: baseScene) {
+                guard let paneScene else {
                     return baseScene
                 }
-                if let paneScene {
+                if baseScene.referenceSnippets.isEmpty,
+                   hasSameTurnTexts(paneScene, baseScene) {
+                    return paneScene
+                }
+                if !SensitiveScenePolicy.isSensitive(scene: baseScene) {
+                    return paneScene
+                }
+                if SensitiveScenePolicy.isSensitive(scene: paneScene) {
                     return paneScene
                 }
                 return baseScene
@@ -321,6 +328,14 @@ public enum ScreenScene {
             fieldText: fieldText,
             normalizedField: normalizedField
         )
+    }
+
+    private static func hasSameTurnTexts(_ lhs: Scene, _ rhs: Scene) -> Bool {
+        guard lhs.conversationTurns.count == rhs.conversationTurns.count else { return false }
+        for (l, r) in zip(lhs.conversationTurns, rhs.conversationTurns) {
+            if l.text != r.text { return false }
+        }
+        return true
     }
 
     private static func baseEquivalentScene(

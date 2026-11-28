@@ -1591,7 +1591,61 @@ struct ScreenSceneSplitViewTests {
         #expect(ScreenScene.transcriptPaneBlocks(of: commentBlocks) == commentBlocks)
     }
 
-    @Test("Sensitivity invariant: whenever base-equivalent classification is sensitive, HEAD classification is also sensitive")
+    @Test("Chat slang, emoticons, and parentheticals in Messages pane still split while code panes do not")
+    func chatSlangEmoticonsAndParentheticalsStillSplit() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        let fullSidebar = fullHeightMessagesSidebar(rows: 13, frame: fullWindow)
+        let compose = line("iMessage", x: 0.36, y: 0.95, width: 0.10, height: 0.022, frame: fullWindow)
+
+        let slangBubbles: [(text: String, isSelf: Bool)] = [
+            ("def going tonight", false),
+            ("def not lol", true),
+            ("enum lol", false),
+            ("class got cancelled :(", true),
+            ("import fees were wild (ugh)", false),
+            ("func at 8?", true),
+            ("return the book (blue one) pls", false),
+            ("sounds good :)", true),
+            ("see you there!", false),
+            ("on my way", true),
+        ]
+        var slangPane: [ScreenScene.OCRBlock] = slangBubbles.enumerated().map { index, item in
+            let x = item.isSelf ? 0.72 : 0.35
+            let width = item.isSelf ? 0.24 : 0.28
+            return line(item.text, x: x, y: 0.14 + Double(index) * 0.068, width: width, height: 0.022, frame: fullWindow)
+        }
+        slangPane.append(compose)
+
+        #expect(ScreenScene.transcriptPaneBlocks(of: fullSidebar + slangPane).count == slangPane.count)
+        let slangScene = ScreenScene.classify(
+            blocks: fullSidebar + slangPane,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(slangScene.mode == .replying)
+        #expect(slangScene.conversationTurns.map(\.text) == Array(slangBubbles.map(\.text).suffix(ScreenScene.maxTurns)))
+        #expect(slangScene.conversationTurns.map(\.speaker) == [.other, .selfSpeaker, .other, .selfSpeaker, .other, .selfSpeaker, .other, .selfSpeaker])
+
+        // Relative keyword-line threshold (>=3 AND >=25% of body bubbles):
+        // 3 keyword-led lines in a 13-bubble chat (23% < 25%) still split,
+        // while 3 keyword-led lines in a 12-bubble pane (25%) stay unsplit.
+        let thirteenBubbleChat = (0..<13).map { index in
+            let text = index < 3 ? "enum topic \(index) lol" : "ordinary chat line \(index)"
+            let x = index.isMultiple(of: 2) ? 0.35 : 0.72
+            return line(text, x: x, y: 0.12 + Double(index) * 0.055, width: 0.24, height: 0.022, frame: fullWindow)
+        } + [compose]
+        #expect(ScreenScene.transcriptPaneBlocks(of: fullSidebar + thirteenBubbleChat).count == thirteenBubbleChat.count)
+
+        let twelveBubbleKeywordPane = (0..<12).map { index in
+            let text = index < 3 ? "enum Mode\(index)" : "ordinary chat line \(index)"
+            let x = index.isMultiple(of: 2) ? 0.35 : 0.72
+            return line(text, x: x, y: 0.12 + Double(index) * 0.055, width: 0.24, height: 0.022, frame: fullWindow)
+        } + [compose]
+        #expect(ScreenScene.transcriptPaneBlocks(of: fullSidebar + twelveBubbleKeywordPane) == fullSidebar + twelveBubbleKeywordPane)
+    }
+
+    @Test("Sensitivity invariant: whenever pinned 925f10f1~1 base is sensitive, HEAD classification is also sensitive")
     func sensitivityNeverWeakerThanBaseAcrossAllSceneFixtures() {
         struct Fixture {
             let name: String
@@ -1599,6 +1653,10 @@ struct ScreenSceneSplitViewTests {
             let app: String?
             let windowID: UInt32?
             let fieldText: String
+            /// Pinned oracle obtained by running the real pre-change `925f10f1~1`
+            /// `ScreenScene.classify` + `SensitiveScenePolicy.isSensitive` so this
+            /// test guards both `classify` and `classifyBaseEquivalent` against drift.
+            let expectedBaseSensitive: Bool
         }
 
         let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
@@ -1715,30 +1773,30 @@ struct ScreenSceneSplitViewTests {
         ]
 
         let fixtures: [Fixture] = [
-            Fixture(name: "standard split messages", blocks: sidebar + transcript, app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "dropped sidebar sensitive", blocks: sidebar + [line("funeral is friday", x: 0.08, y: 0.68, width: 0.18)] + transcript, app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "single-column sensitive chat", blocks: singleSensitiveChat, app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "sparse transcript", blocks: fullSidebar + sparseTranscript, app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "wrapped sensitive sidebar", blocks: wrappedSensitiveSidebar + sparseTranscript, app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "sensitive reaction single column", blocks: reactionSensitiveSingleColumn, app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "sensitive reaction split pane", blocks: fullSidebar + reactionSensitiveSplitPane, app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "sensitive sidebar chrome-only pane", blocks: sensitiveSidebar + chromeOnlyPane, app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "sensitive sidebar 1-bubble pane", blocks: sensitiveSidebar + [line("are you coming tonight?", x: 0.35, y: 0.70, width: 0.24, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "bottom sidebar sensitive empty field", blocks: bottomRowSensitiveSidebar + sparseTranscript + [compose], app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "bottom sidebar sensitive typed field", blocks: bottomRowSensitiveSidebar + sparseTranscript + [line("heading out now see ya", x: 0.36, y: 0.89, width: 0.20, frame: fullWindow)], app: messages, windowID: 42, fieldText: "heading out now see ya"),
-            Fixture(name: "N1s new thread sidebar sensitive", blocks: sensitiveSidebar + newThreadHeader + [line("hey are you free saturday", x: 0.35, y: 0.47, width: 0.22, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "N1p new thread bubble sensitive", blocks: fullSidebar + newThreadHeader + [line("so sorry, the funeral is friday", x: 0.35, y: 0.47, width: 0.25, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "N1r new thread reaction sensitive", blocks: fullSidebar + newThreadHeader + [line("hey are you free saturday", x: 0.35, y: 0.47, width: 0.22, frame: fullWindow), line("Loved “the funeral is friday”", x: 0.35, y: 0.55, width: 0.25, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "R1 sparse no other window", blocks: r1Blocks, app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting"),
-            Fixture(name: "R1b sparse other-window sensitive", blocks: r1Blocks + [sensitiveOtherWindow], app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting"),
-            Fixture(name: "R2 narrow bubbles no other window", blocks: r2Blocks, app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting"),
-            Fixture(name: "R2b narrow bubbles other-window sensitive", blocks: r2Blocks + [sensitiveOtherWindow], app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting"),
-            Fixture(name: "compose draft funeral", blocks: composeDraftChat, app: messages, windowID: 42, fieldText: draft),
-            Fixture(name: "U3 keyword chat", blocks: fullSidebar + u3Pane, app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "U4 file url chat", blocks: fullSidebar + u4Pane, app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "Z1 mixed-speaker paragraph sensitive tail", blocks: z1MixedSpeakerSensitiveFixture(), app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "Z2 long paragraph short sensitive last line", blocks: z2ParagraphSensitiveTailFixture(), app: messages, windowID: 42, fieldText: ""),
-            Fixture(name: "nil frontmost bundle", blocks: singleSensitiveChat, app: nil, windowID: nil, fieldText: ""),
+            Fixture(name: "standard split messages", blocks: sidebar + transcript, app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: false),
+            Fixture(name: "dropped sidebar sensitive", blocks: sidebar + [line("funeral is friday", x: 0.08, y: 0.68, width: 0.18)] + transcript, app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "single-column sensitive chat", blocks: singleSensitiveChat, app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "sparse transcript", blocks: fullSidebar + sparseTranscript, app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: false),
+            Fixture(name: "wrapped sensitive sidebar", blocks: wrappedSensitiveSidebar + sparseTranscript, app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "sensitive reaction single column", blocks: reactionSensitiveSingleColumn, app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "sensitive reaction split pane", blocks: fullSidebar + reactionSensitiveSplitPane, app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "sensitive sidebar chrome-only pane", blocks: sensitiveSidebar + chromeOnlyPane, app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "sensitive sidebar 1-bubble pane", blocks: sensitiveSidebar + [line("are you coming tonight?", x: 0.35, y: 0.70, width: 0.24, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "bottom sidebar sensitive empty field", blocks: bottomRowSensitiveSidebar + sparseTranscript + [compose], app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "bottom sidebar sensitive typed field", blocks: bottomRowSensitiveSidebar + sparseTranscript + [line("heading out now see ya", x: 0.36, y: 0.89, width: 0.20, frame: fullWindow)], app: messages, windowID: 42, fieldText: "heading out now see ya", expectedBaseSensitive: false),
+            Fixture(name: "N1s new thread sidebar sensitive", blocks: sensitiveSidebar + newThreadHeader + [line("hey are you free saturday", x: 0.35, y: 0.47, width: 0.22, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "N1p new thread bubble sensitive", blocks: fullSidebar + newThreadHeader + [line("so sorry, the funeral is friday", x: 0.35, y: 0.47, width: 0.25, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "N1r new thread reaction sensitive", blocks: fullSidebar + newThreadHeader + [line("hey are you free saturday", x: 0.35, y: 0.47, width: 0.22, frame: fullWindow), line("Loved “the funeral is friday”", x: 0.35, y: 0.55, width: 0.25, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "R1 sparse no other window", blocks: r1Blocks, app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting", expectedBaseSensitive: false),
+            Fixture(name: "R1b sparse other-window sensitive", blocks: r1Blocks + [sensitiveOtherWindow], app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting", expectedBaseSensitive: true),
+            Fixture(name: "R2 narrow bubbles no other window", blocks: r2Blocks, app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting", expectedBaseSensitive: false),
+            Fixture(name: "R2b narrow bubbles other-window sensitive", blocks: r2Blocks + [sensitiveOtherWindow], app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting", expectedBaseSensitive: true),
+            Fixture(name: "compose draft funeral", blocks: composeDraftChat, app: messages, windowID: 42, fieldText: draft, expectedBaseSensitive: false),
+            Fixture(name: "U3 keyword chat", blocks: fullSidebar + u3Pane, app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: false),
+            Fixture(name: "U4 file url chat", blocks: fullSidebar + u4Pane, app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: false),
+            Fixture(name: "Z1 mixed-speaker paragraph sensitive tail", blocks: z1MixedSpeakerSensitiveFixture(), app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "Z2 long paragraph short sensitive last line", blocks: z2ParagraphSensitiveTailFixture(), app: messages, windowID: 42, fieldText: "", expectedBaseSensitive: true),
+            Fixture(name: "nil frontmost bundle", blocks: singleSensitiveChat, app: nil, windowID: nil, fieldText: "", expectedBaseSensitive: false),
         ]
 
         var baseSensitiveCount = 0
@@ -1755,14 +1813,18 @@ struct ScreenSceneSplitViewTests {
                 targetWindowIdentifier: fixture.windowID,
                 fieldText: fixture.fieldText
             )
-            if SensitiveScenePolicy.isSensitive(scene: baseScene) {
+            #expect(
+                SensitiveScenePolicy.isSensitive(scene: baseScene) == fixture.expectedBaseSensitive,
+                "classifyBaseEquivalent drifted from pinned 925f10f1~1 base oracle on fixture '\(fixture.name)'"
+            )
+            if fixture.expectedBaseSensitive {
                 baseSensitiveCount += 1
                 #expect(
                     SensitiveScenePolicy.isSensitive(scene: headScene),
-                    "HEAD weakened sensitivity vs base on fixture '\(fixture.name)'"
+                    "HEAD weakened sensitivity vs pinned 925f10f1~1 base on fixture '\(fixture.name)'"
                 )
             }
         }
-        #expect(baseSensitiveCount >= 12)
+        #expect(baseSensitiveCount == 15)
     }
 }
