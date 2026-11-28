@@ -88,8 +88,9 @@ public enum DiagnosticsMetadataRedactor {
         // (`ScreenScene.Speaker` raw values; "unknown"/"none" above).
         "self", "other",
         // `cloud-pause-readahead` `reason` on `dropped`: the model declined
-        // or the reply was cleaned away, vs. state moved on mid-call.
-        "no-reply", "stale",
+        // with the no-suggestion sentinel, the output cleaner rejected its
+        // reply, or the turn never completed / state moved on mid-call.
+        "declined", "filtered", "stale",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {

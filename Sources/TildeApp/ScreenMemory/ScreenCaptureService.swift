@@ -1128,12 +1128,18 @@ actor ScreenCaptureService {
             let frontToBackWindows = content.windows.sorted {
                 Self.frontToBackPrecedes($0, $1, zRanks: zRanks)
             }
-            let windows = frontToBackWindows.map { window in
-                WindowAttribution.WindowInfo(
+            let windows = frontToBackWindows.compactMap { window -> WindowAttribution.WindowInfo? in
+                let frame = Self.normalize(window.frame, in: display.frame)
+                guard WindowAttribution.isAttributable(
+                    bundleIdentifier: window.owningApplication?.bundleIdentifier,
+                    layer: window.windowLayer,
+                    frame: frame
+                ) else { return nil }
+                return WindowAttribution.WindowInfo(
                     bundleIdentifier: window.owningApplication?.bundleIdentifier,
                     windowIdentifier: window.windowID,
                     title: window.title,
-                    frame: Self.normalize(window.frame, in: display.frame)
+                    frame: frame
                 )
             }
 

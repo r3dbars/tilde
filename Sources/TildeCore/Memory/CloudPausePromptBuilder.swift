@@ -138,6 +138,17 @@ public enum CloudPausePromptBuilder {
     ///   - baselineTextBeforeCursor: Optional text before cursor at the moment a pause
     ///     request was dispatched. When supplied, characters typed after the baseline are
     ///     checked for speculative prefix alignment (divergent typing returns `nil`).
+    /// True when the model explicitly declined with the no-suggestion
+    /// sentinel (on its first non-empty line, ignoring wrappers). Used only
+    /// for fixed-token diagnostics; never logs the output itself.
+    public static func isExplicitDecline(_ raw: String) -> Bool {
+        let firstLine = raw
+            .components(separatedBy: .newlines)
+            .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? ""
+        let cleaned = cleanWrappersAndLabels(firstLine).lowercased()
+        return cleaned.isEmpty || cleaned == noSuggestionSentinel
+    }
+
     public static func cleanAndSliceCloudOutput(
         raw: String,
         textBeforeCursor: String,

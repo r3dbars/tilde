@@ -424,7 +424,7 @@ actor CloudPauseCoordinator {
         token: UUID,
         epoch: UInt64
     ) async -> CloudPauseProviderResponse? {
-        let response = await executeCloudTurn(
+        let (response, emptyReason) = await executeCloudTurnDetailed(
             request,
             promptKind: .emptyCursor,
             useStandbyScope: true,
@@ -444,9 +444,10 @@ actor CloudPauseCoordinator {
               activeBackend == expectedBackend,
               tokenMatches,
               let response else {
-            // `no-reply`: the turn finished cleanly but the model declined
-            // or every candidate was cleaned away. `stale`: state moved on
-            // mid-call (toggle, backend, epoch, cancellation, superseded).
+            // `declined`: the model answered with the no-suggestion
+            // sentinel. `filtered`: it answered but the output cleaner
+            // rejected it. `stale`: the turn never completed or state moved
+            // on mid-call (toggle, backend, epoch, cancellation, timeout).
             let stillCurrent = isEnabled()
                 && screenMemoryEnabled()
                 && readAheadEpoch == epoch
@@ -456,7 +457,7 @@ actor CloudPauseCoordinator {
             recordReadAheadOutcome(
                 "dropped",
                 app: request.appBundleIdentifier,
-                reason: stillCurrent ? "no-reply" : "stale"
+                reason: stillCurrent && emptyReason != .incomplete ? emptyReason.rawValue : "stale"
             )
             return nil
         }
@@ -584,6 +585,16 @@ actor CloudPauseCoordinator {
         return liveResponse
     }
 
+    /// Why a cloud turn produced no reply, for fixed-token diagnostics only.
+    enum EmptyTurnReason: String {
+        /// The model answered with the no-suggestion sentinel (or nothing).
+        case declined
+        /// The model answered but the output cleaner rejected every line.
+        case filtered
+        /// The turn never completed (gates, timeout, cancellation, backend).
+        case incomplete
+    }
+
     private func executeCloudTurn(
         _ request: CloudPauseRequest,
         promptKind: CloudPauseRequestKind,
@@ -591,11 +602,27 @@ actor CloudPauseCoordinator {
         requiredBackend: CloudPauseBackendChoice?,
         expectedReadAheadEpoch: UInt64? = nil
     ) async -> CloudPauseProviderResponse? {
+        await executeCloudTurnDetailed(
+            request,
+            promptKind: promptKind,
+            useStandbyScope: useStandbyScope,
+            requiredBackend: requiredBackend,
+            expectedReadAheadEpoch: expectedReadAheadEpoch
+        ).response
+    }
+
+    private func executeCloudTurnDetailed(
+        _ request: CloudPauseRequest,
+        promptKind: CloudPauseRequestKind,
+        useStandbyScope: Bool,
+        requiredBackend: CloudPauseBackendChoice?,
+        expectedReadAheadEpoch: UInt64? = nil
+    ) async -> (response: CloudPauseProviderResponse?, emptyReason: EmptyTurnReason) {
         if let expectedReadAheadEpoch {
             guard activeLiveTurnCount == 0,
                   screenMemoryEnabled(),
                   readAheadEpoch == expectedReadAheadEpoch else {
-                return nil
+                return (nil, .incomplete)
             }
         }
 
@@ -609,13 +636,13 @@ actor CloudPauseCoordinator {
         }
         guard isEnabled(), !Task.isCancelled else {
             if !isEnabled() { await stop() }
-            return nil
+            return (nil, .incomplete)
         }
         if let expectedReadAheadEpoch {
             guard activeLiveTurnCount == 0,
                   screenMemoryEnabled(),
                   readAheadEpoch == expectedReadAheadEpoch else {
-                return nil
+                return (nil, .incomplete)
             }
         }
 
@@ -631,13 +658,13 @@ actor CloudPauseCoordinator {
 
         guard isEnabled(), !Task.isCancelled else {
             if !isEnabled() { await stop() }
-            return nil
+            return (nil, .incomplete)
         }
         if let expectedReadAheadEpoch {
             guard activeLiveTurnCount == 0,
                   screenMemoryEnabled(),
                   readAheadEpoch == expectedReadAheadEpoch else {
-                return nil
+                return (nil, .incomplete)
             }
         }
 
@@ -662,11 +689,11 @@ actor CloudPauseCoordinator {
         )
         let prompt = builtPrompt.combinedPrompt
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
+            return (nil, .incomplete)
         }
         if promptKind == .pauseEscalation,
            builtPrompt.userPrompt.contains("TextBeforeCursor: \"\"") {
-            return nil
+            return (nil, .incomplete)
         }
 
         let scopeKey: String? = useStandbyScope
@@ -677,10 +704,10 @@ actor CloudPauseCoordinator {
                 scene: request.scrubbedScene
             )
         guard let (usedBackend, client) = await resolveActiveClient() else {
-            return nil
+            return (nil, .incomplete)
         }
         if let requiredBackend, usedBackend != requiredBackend {
-            return nil
+            return (nil, .incomplete)
         }
         guard isEnabled(), !Task.isCancelled else {
             if !isEnabled() {
@@ -692,7 +719,7 @@ actor CloudPauseCoordinator {
             } else if client !== activeClient {
                 await client.stop()
             }
-            return nil
+            return (nil, .incomplete)
         }
         if let expectedReadAheadEpoch {
             guard activeLiveTurnCount == 0,
@@ -701,7 +728,7 @@ actor CloudPauseCoordinator {
                 if client !== activeClient {
                     await client.stop()
                 }
-                return nil
+                return (nil, .incomplete)
             }
         }
         let result = await client.complete(
@@ -715,24 +742,27 @@ actor CloudPauseCoordinator {
             if !wasActive {
                 await client.stop()
             }
-            return nil
+            return (nil, .incomplete)
         }
         guard client === activeClient,
               activeBackend == usedBackend else {
             await client.stop()
-            return nil
+            return (nil, .incomplete)
         }
         if let expectedReadAheadEpoch {
             guard screenMemoryEnabled(),
                   readAheadEpoch == expectedReadAheadEpoch else {
-                return nil
+                return (nil, .incomplete)
             }
         }
-        guard !Task.isCancelled,
-              result.outcome == .completed,
-              let raw = result.text,
-              !raw.isEmpty else {
-            return nil
+        guard !Task.isCancelled else {
+            return (nil, .incomplete)
+        }
+        guard result.outcome == .completed || result.outcome == .empty else {
+            return (nil, .incomplete)
+        }
+        guard let raw = result.text, !raw.isEmpty else {
+            return (nil, .declined)
         }
 
         guard let cleaned = CloudPausePromptBuilder.cleanAndSliceCloudOutput(
@@ -741,13 +771,13 @@ actor CloudPauseCoordinator {
             isEmptyCursor: promptKind == .emptyCursor,
             baselineTextBeforeCursor: request.scrubbedContext
         ), !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
+            return (nil, CloudPausePromptBuilder.isExplicitDecline(raw) ? .declined : .filtered)
         }
 
-        return CloudPauseProviderResponse(
+        return (CloudPauseProviderResponse(
             text: cleaned,
             groundingSnippets: memories.map(\.text)
-        )
+        ), .incomplete)
     }
 
     static func buildRetrievalQuery(

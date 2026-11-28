@@ -118,4 +118,42 @@ struct WindowAttributionTests {
         let box = rect(0.33, 0.44, 0.1, 0.2)
         #expect(WindowAttribution.mapWindowRelativeBox(box, windowFrame: windowFrame) == box)
     }
+
+    @Test("The Dock's invisible full-display window never wins attribution over the chat window under it")
+    func systemChromeOverlaysAreNotAttributable() {
+        let fullDisplay = rect(0, 0, 1, 1)
+        // Live 2026-11-27 window stack: Dock at layer 20 spanning the whole
+        // display, ranked ahead of every layer-0 app window.
+        #expect(!WindowAttribution.isAttributable(bundleIdentifier: "com.apple.dock", layer: 20, frame: fullDisplay))
+        #expect(!WindowAttribution.isAttributable(bundleIdentifier: nil, layer: 24, frame: rect(0, 0, 1, 0.04)))
+        #expect(!WindowAttribution.isAttributable(bundleIdentifier: "com.apple.notificationcenterui", layer: -2_147_483_601, frame: rect(0.1, 0.1, 0.3, 0.3)))
+        // Any transparent overlay spanning (nearly) the display is skipped.
+        #expect(!WindowAttribution.isAttributable(bundleIdentifier: "com.example.overlay", layer: 25, frame: rect(-0.01, 0, 1.02, 1)))
+        // Normal app windows always count, even full-screen ones.
+        #expect(WindowAttribution.isAttributable(bundleIdentifier: "com.apple.MobileSMS", layer: 0, frame: rect(0.16, 0.08, 0.67, 0.74)))
+        #expect(WindowAttribution.isAttributable(bundleIdentifier: "com.google.Chrome", layer: 0, frame: fullDisplay))
+        // A real app's floating panel or menu keeps its own text.
+        #expect(WindowAttribution.isAttributable(bundleIdentifier: "com.apple.MobileSMS", layer: 101, frame: rect(0.3, 0.3, 0.2, 0.3)))
+
+        let messages = WindowAttribution.WindowInfo(
+            bundleIdentifier: "com.apple.MobileSMS",
+            windowIdentifier: 412,
+            title: "Messages",
+            frame: rect(0.16, 0.08, 0.67, 0.74)
+        )
+        let dock = WindowAttribution.WindowInfo(
+            bundleIdentifier: "com.apple.dock",
+            windowIdentifier: 7,
+            title: nil,
+            frame: fullDisplay
+        )
+        let bubble = rect(0.25, 0.5, 0.2, 0.03)
+        // Unfiltered, front-to-back order hands the bubble to the Dock...
+        #expect(WindowAttribution.attribute(boundingBox: bubble, frontToBackWindows: [dock, messages])?.bundleIdentifier == "com.apple.dock")
+        // ...so the capture path drops non-attributable windows first.
+        let attributable = [(dock, 20), (messages, 0)].filter {
+            WindowAttribution.isAttributable(bundleIdentifier: $0.0.bundleIdentifier, layer: $0.1, frame: $0.0.frame)
+        }.map(\.0)
+        #expect(WindowAttribution.attribute(boundingBox: bubble, frontToBackWindows: attributable)?.windowIdentifier == 412)
+    }
 }

@@ -34,6 +34,39 @@ enum WindowAttribution {
     /// wins, so a block sitting in the overlap of two windows attributes to
     /// whichever is actually on top, not whichever the OS happened to
     /// enumerate first.
+    /// System chrome that can sit above app windows without owning any of
+    /// their text. The Dock keeps an invisible full-display window at
+    /// layer 20 (live 2026-11-27): ranked front-to-back it won every
+    /// full-display attribution, so no block was ever attributed to the
+    /// app being typed into and every display capture read as `composing`.
+    static let systemChromeBundleIdentifiers: Set<String> = [
+        "com.apple.dock",
+        "com.apple.WindowManager",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.systemuiserver",
+    ]
+
+    /// Whether a window may own OCR'd text in a full-display capture.
+    /// Normal app windows (layer 0) always may; desktop-level windows
+    /// (negative layers) never do; windows above the normal layer may only
+    /// when they are a real app's panel or menu, not system chrome and not a
+    /// transparent overlay spanning (nearly) the whole display.
+    static func isAttributable(
+        bundleIdentifier: String?,
+        layer: Int,
+        frame: NormalizedDisplayRect
+    ) -> Bool {
+        if layer == 0 { return true }
+        if layer < 0 { return false }
+        guard let bundleIdentifier, !systemChromeBundleIdentifiers.contains(bundleIdentifier) else {
+            return false
+        }
+        let visibleWidth = max(0, min(1, frame.x + frame.width) - max(0, frame.x))
+        let visibleHeight = max(0, min(1, frame.y + frame.height) - max(0, frame.y))
+        return visibleWidth * visibleHeight < 0.9
+    }
+
     static func attribute(boundingBox: NormalizedDisplayRect, frontToBackWindows windows: [WindowInfo]) -> WindowInfo? {
         windows.first { $0.frame.contains(x: boundingBox.centerX, y: boundingBox.centerY) }
     }
