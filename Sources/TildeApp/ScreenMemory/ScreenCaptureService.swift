@@ -364,18 +364,27 @@ actor ScreenCaptureService {
         // any kind get a turn — that is where reference snippets from
         // other windows come from.
         var scene: ScreenScene.Scene?
-        if latestWindowSnapshot != latestSnapshot,
+        var classifiedSnapshot: ScreenSnapshot?
+        var classifiedFromWindow = false
+        let filteredWindowSnapshot = latestWindowSnapshot != latestSnapshot
+            ? filtered(latestWindowSnapshot)
+            : nil
+        if let filteredWindowSnapshot,
            let windowScene = ScreenScene.freshScene(
-               from: filtered(latestWindowSnapshot),
+               from: filteredWindowSnapshot,
                now: now,
                frontmostBundleID: frontmostBundleID,
                fieldText: fieldText
            ),
            windowScene.mode == .replying {
             scene = windowScene
+            classifiedSnapshot = filteredWindowSnapshot
+            classifiedFromWindow = true
         } else {
+            classifiedSnapshot = filtered(latestSnapshot)
+            classifiedFromWindow = latestSnapshot != nil && latestSnapshot == latestWindowSnapshot
             scene = ScreenScene.freshScene(
-                from: filtered(latestSnapshot),
+                from: classifiedSnapshot,
                 now: now,
                 frontmostBundleID: frontmostBundleID,
                 fieldText: fieldText
@@ -398,14 +407,46 @@ actor ScreenCaptureService {
         // bucketing) is the part worth a percentile.
         if let scene {
             let classificationMilliseconds = Self.milliseconds(from: classificationStart, to: self.now())
-            diagnostics("scene-classified", [
+            var metadata = [
                 "mode": scene.mode.rawValue,
                 "turns": String(scene.conversationTurns.count),
                 "refs": String(scene.referenceSnippets.count),
                 "milliseconds": String(classificationMilliseconds),
-            ])
+                "newest": Self.newestSpeakerToken(scene),
+            ]
+            // Count-only attribution shape (2026-11-27 empty-cursor dogfood:
+            // a click classified `composing` right after a read-ahead saw a
+            // reply thread). Which capture answered, how old it was, and how
+            // many blocks were attributed to the typing app and to its exact
+            // target window. Integers and fixed tokens only, never text.
+            if let classifiedSnapshot {
+                let targetWindow = classifiedSnapshot.evidence.target?.windowIdentifier
+                let appBlocks = classifiedSnapshot.blocks.filter {
+                    frontmostBundleID != nil && $0.windowOwnerBundleIdentifier == frontmostBundleID
+                }
+                metadata["capture"] = classifiedFromWindow ? "window" : "display"
+                metadata["blocks"] = String(classifiedSnapshot.blocks.count)
+                metadata["appBlocks"] = String(appBlocks.count)
+                metadata["windowBlocks"] = String(appBlocks.filter {
+                    targetWindow != nil && $0.windowIdentifier == targetWindow
+                }.count)
+                metadata["targetWindow"] = targetWindow == nil ? "false" : "true"
+                metadata["ageMilliseconds"] = String(max(0, Int(
+                    (now.timeIntervalSince(classifiedSnapshot.evidence.observedAt) * 1_000).rounded()
+                )))
+            }
+            diagnostics("scene-classified", metadata)
         }
         return scene
+    }
+
+    /// Fixed token for the newest non-empty turn's speaker (`none` when the
+    /// scene has no turns). Never any turn text.
+    static func newestSpeakerToken(_ scene: ScreenScene.Scene) -> String {
+        guard let newest = scene.conversationTurns.last(where: {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else { return "none" }
+        return newest.speaker.rawValue
     }
 
     /// Turning the Screen Memory master toggle off has to do more than stop

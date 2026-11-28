@@ -84,6 +84,12 @@ public enum DiagnosticsMetadataRedactor {
         // (`GhostBrainServerHost.handleCloudPause`): where a Tier-2 reply came
         // from and the last gate it reached. Fixed tokens only, never text.
         "live", "none", "served", "scene-waited",
+        // `scene-classified`'s `newest` speaker token
+        // (`ScreenScene.Speaker` raw values; "unknown"/"none" above).
+        "self", "other",
+        // `cloud-pause-readahead` `reason` on `dropped`: the model declined
+        // or the reply was cleaned away, vs. state moved on mid-call.
+        "no-reply", "stale",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {
@@ -118,18 +124,26 @@ public enum DiagnosticsMetadataRedactor {
              "heldMilliseconds",
              // `cloud-pause-funnel`: how long an empty-cursor request waited
              // for focus to settle (target + focus capture) before gating.
-             "sceneWaitMilliseconds":
+             "sceneWaitMilliseconds",
+             // `scene-classified` attribution shape: total blocks in the
+             // classified capture, blocks owned by the typing app and by its
+             // exact target window, and the capture's age. Counts only.
+             "appBlocks", "windowBlocks", "ageMilliseconds":
             safe = matches(value, #"^(?:[0-9]+(?:\.[0-9]+)?|none|unknown)$"#)
         case "willRestart", "firstInstall", "lora",
              // `llama-completion-timing`: whether the stream was cut once the
              // display cap had settled the visible text. A bare flag, no text.
              "stoppedAtCap",
              // `cloud-pause-timing`: whether the warm Codex thread rotated.
-             "rotatedThread":
+             "rotatedThread",
+             // `scene-classified`: whether the capture carried a target window id.
+             "targetWindow":
             safe = value == "true" || value == "false"
         case "reason", "status", "mode", "source", "kind", "outcome", "ocrScope",
              // `cloud-pause-funnel`: last gate reached and reply origin.
-             "stage", "origin":
+             "stage", "origin",
+             // `scene-classified`: which capture answered and newest speaker.
+             "capture", "newest":
             safe = enumValues.contains(value)
         case "app":
             safe = value == "unknown"

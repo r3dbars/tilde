@@ -125,8 +125,11 @@ actor CloudPauseCoordinator {
         return (now - createdAtNanos) < readAheadTTLNanoseconds
     }
 
-    private func recordReadAheadOutcome(_ outcome: String) {
-        diagnostics.record("cloud-pause-readahead", metadata: ["outcome": outcome])
+    private func recordReadAheadOutcome(_ outcome: String, app: String? = nil, reason: String? = nil) {
+        var metadata = ["outcome": outcome]
+        if let app, !app.isEmpty { metadata["app"] = app }
+        if let reason { metadata["reason"] = reason }
+        diagnostics.record("cloud-pause-readahead", metadata: metadata)
     }
 
     private func clearReadAheadState() {
@@ -385,7 +388,7 @@ actor CloudPauseCoordinator {
         let token = UUID()
         let epoch = readAheadEpoch
         lastPrefetchedSceneKey = (key: sceneKey, atNanos: now)
-        recordReadAheadOutcome("started")
+        recordReadAheadOutcome("started", app: app)
 
         let prefetchRequest = CloudPauseRequest(
             kind: .emptyCursor,
@@ -441,10 +444,23 @@ actor CloudPauseCoordinator {
               activeBackend == expectedBackend,
               tokenMatches,
               let response else {
-            recordReadAheadOutcome("dropped")
+            // `no-reply`: the turn finished cleanly but the model declined
+            // or every candidate was cleaned away. `stale`: state moved on
+            // mid-call (toggle, backend, epoch, cancellation, superseded).
+            let stillCurrent = isEnabled()
+                && screenMemoryEnabled()
+                && readAheadEpoch == epoch
+                && !Task.isCancelled
+                && activeBackend == expectedBackend
+                && tokenMatches
+            recordReadAheadOutcome(
+                "dropped",
+                app: request.appBundleIdentifier,
+                reason: stillCurrent ? "no-reply" : "stale"
+            )
             return nil
         }
-        recordReadAheadOutcome("stored")
+        recordReadAheadOutcome("stored", app: request.appBundleIdentifier)
 
         cachedReadAhead = (
             sceneKey: sceneKey,
@@ -487,7 +503,7 @@ actor CloudPauseCoordinator {
                    cached.sceneKey.matches(sceneKey),
                    cached.backend == backend,
                    isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
-                    recordReadAheadOutcome("hit")
+                    recordReadAheadOutcome("hit", app: request.appBundleIdentifier)
                     return cached.response.withOrigin(.readAheadHit)
                 }
 
@@ -497,7 +513,7 @@ actor CloudPauseCoordinator {
                    inFlight.backend == backend {
                     activeJoinedReadAheadCount += 1
                     defer { activeJoinedReadAheadCount -= 1 }
-                    recordReadAheadOutcome("joined")
+                    recordReadAheadOutcome("joined", app: request.appBundleIdentifier)
                     let joinedTask = inFlight.task
                     let joinedResponse = await withTaskCancellationHandler {
                         await joinedTask.value

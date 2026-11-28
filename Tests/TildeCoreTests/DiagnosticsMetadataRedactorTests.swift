@@ -90,6 +90,32 @@ struct DiagnosticsMetadataRedactorTests {
         // Nothing free-text ever gets through the "mode"/"turns"/"refs" keys.
         #expect(field("mode", "hey are you around") == "mode=String(18 chars)")
         #expect(field("turns", "3 (Slack)") == "turns=String(9 chars)")
+        // Attribution shape added for empty-cursor click diagnostics.
+        #expect(field("capture", "window") == "capture=window")
+        #expect(field("capture", "display") == "capture=display")
+        #expect(field("newest", "other") == "newest=other")
+        #expect(field("newest", "self") == "newest=self")
+        #expect(field("newest", "none") == "newest=none")
+        #expect(field("appBlocks", "12") == "appBlocks=12")
+        #expect(field("windowBlocks", "0") == "windowBlocks=0")
+        #expect(field("ageMilliseconds", "840") == "ageMilliseconds=840")
+        #expect(field("targetWindow", "true") == "targetWindow=true")
+        #expect(field("newest", "Can we meet?") == "newest=String(12 chars)")
+        #expect(field("capture", "Messages") == "capture=String(8 chars)")
+    }
+
+    @Test("Cloud pause funnel and read-ahead drop reasons survive as fixed tokens")
+    func keepsCloudPauseFunnelFields() {
+        #expect(field("stage", "served") == "stage=served")
+        #expect(field("stage", "scene-not-actionable") == "stage=scene-not-actionable")
+        #expect(field("origin", "hit") == "origin=hit")
+        #expect(field("origin", "joined") == "origin=joined")
+        #expect(field("origin", "live") == "origin=live")
+        #expect(field("reason", "no-reply") == "reason=no-reply")
+        #expect(field("reason", "stale") == "reason=stale")
+        #expect(field("sceneWaitMilliseconds", "173") == "sceneWaitMilliseconds=173")
+        #expect(field("app", "com.apple.MobileSMS") == "app=com.apple.MobileSMS")
+        #expect(field("stage", "Thursday works") == "stage=String(14 chars)")
     }
 
     @Test("The screen-capture-completed/-failed kind field survives as its literal enum case")

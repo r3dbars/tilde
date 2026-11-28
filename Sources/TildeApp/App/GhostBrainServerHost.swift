@@ -798,11 +798,13 @@ final class GhostBrainServerHost: @unchecked Sendable {
         var stage = "none"
         var origin = "none"
         var sceneWaitMilliseconds: Int?
+        var app: String?
     }
 
     private func recordCloudPauseFunnel(kind: GhostBrainRequestKind, trace: CloudPauseFunnelTrace) {
         var metadata = [
             "kind": kind.rawValue,
+            "app": trace.app ?? "unknown",
             "stage": trace.stage,
             "origin": trace.origin,
             "totalMilliseconds": String(Self.milliseconds(since: trace.startedAt)),
@@ -850,6 +852,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
         // last gate reached, where the reply came from, and how long focus
         // settling and the whole request took. Fixed tokens and integers only.
         let trace = CloudPauseFunnelTrace()
+        if let app = completionRequest.app, PersonalHistoryEvent.validBundleIdentifier(app) {
+            trace.app = app
+        }
         defer { recordCloudPauseFunnel(kind: kind, trace: trace) }
         guard cloudPauseGate?() == true,
               let cloudPauseProvider else {
