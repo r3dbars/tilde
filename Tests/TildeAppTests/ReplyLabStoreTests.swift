@@ -136,22 +136,30 @@ struct ReplyLabStoreTests {
         #expect(ReplyOutcomeEvent(replyID: replyID, kind: .acceptedAll, acceptedCharacters: 2_000).isValid)
         #expect(ReplyOutcomeEvent(replyID: replyID, kind: .dismissed).isValid)
         #expect(ReplyOutcomeEvent(replyID: replyID, kind: .typedPast).isValid)
+        #expect(ReplyOutcomeEvent(replyID: replyID, kind: .retracted).isValid)
+        #expect(ReplyOutcomeEvent(replyID: replyID, kind: .retracted, latencyMilliseconds: 100).isValid)
         #expect(ReplyOutcomeEvent(replyID: replyID, kind: .sent, sentText: "see you at 10").isValid)
 
         // Invalid shapes: bad UUID, acceptedCharacters outside 0...2000 or on non-accept kinds,
         // missing/empty sentText on .sent, or sentText on non-.sent kinds.
         #expect(!ReplyOutcomeEvent(replyID: "not-a-uuid", kind: .dismissed).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: "not-a-uuid", kind: .retracted).isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .acceptedWord, acceptedCharacters: -1).isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .acceptedAll, acceptedCharacters: 2_001).isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .shown, acceptedCharacters: 4).isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .dismissed, acceptedCharacters: 4).isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .typedPast, acceptedCharacters: 4).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .retracted, acceptedCharacters: 4).isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .sent, acceptedCharacters: 4, sentText: "ok").isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .sent, sentText: nil).isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .sent, sentText: "").isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .sent, sentText: "  \n ").isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .dismissed, sentText: "hi").isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .shown, sentText: "hi").isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .retracted, sentText: "hi").isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .retracted, app: "com.apple.MobileSMS").isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .retracted, linkedReplyIDs: [replyID]).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .retracted, fieldSessionIdentifier: replyID).isValid)
         let long = String(repeating: "a", count: ReplyOutcomeEvent.maximumSentCharacters + 50)
         #expect(ReplyOutcomeEvent(replyID: replyID, kind: .sent, sentText: long).sentText?.count
             == ReplyOutcomeEvent.maximumSentCharacters)
@@ -160,6 +168,11 @@ struct ReplyLabStoreTests {
         let decoded = try JSONDecoder().decode(GhostBrainRequest.self, from: JSONEncoder().encode(request))
         #expect(decoded.replyOutcomeEvent?.kind == .shown)
         #expect(decoded.context.isEmpty && decoded.app == nil && decoded.requestKind == nil)
+        let retractedReq = GhostBrainRequest(replyOutcomeEvent: ReplyOutcomeEvent(replyID: replyID, kind: .retracted, latencyMilliseconds: 120))
+        let retractedDecoded = try JSONDecoder().decode(GhostBrainRequest.self, from: JSONEncoder().encode(retractedReq))
+        #expect(retractedDecoded.replyOutcomeEvent?.kind == .retracted)
+        #expect(retractedDecoded.replyOutcomeEvent?.sentText == nil)
+        #expect(retractedDecoded.replyOutcomeEvent?.latencyMilliseconds == 120)
         // A pre-Reply-Lab completion payload still decodes with no event.
         let legacy = #"{"v":1,"context":"hello ","app":"com.apple.MobileSMS"}"#
         let legacyDecoded = try JSONDecoder().decode(GhostBrainRequest.self, from: Data(legacy.utf8))
@@ -198,6 +211,30 @@ struct ReplyLabStoreTests {
         #expect(routed.replyLabEnabled == true)
         #expect(outcomes.all == [validEvent])
 
+        // Text-free `.retracted` correction outcome routes to the outcome recorder and writes cleanly to ReplyLabStore.
+        let retractedEvent = ReplyOutcomeEvent(replyID: replyID, kind: .retracted, latencyMilliseconds: 95)
+        let retractedData = try JSONEncoder().encode(GhostBrainRequest(replyOutcomeEvent: retractedEvent))
+        #expect(GhostBrainServerHost.parseWireRequest(retractedData) == .replyOutcome(retractedEvent))
+        let retractedRouted = await host.handleReplyOutcomeWireData(retractedData)
+        #expect(retractedRouted.outcome == .recorded)
+        #expect(outcomes.all == [validEvent, retractedEvent])
+
+        let storeRoot = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: storeRoot) }
+        let storeURL = storeRoot.appendingPathComponent("ReplyLab/reply-lab.jsonl")
+        let store = ReplyLabStore(fileURL: storeURL, isEnabled: { true })
+        await store.recordServed(servedRecord(replyID: replyID))
+        await store.recordOutcome(ReplyOutcomeEvent(replyID: replyID, kind: .acceptedAll, acceptedCharacters: 12))
+        await store.recordOutcome(retractedEvent)
+        let storeLines = try lines(at: storeURL)
+        #expect(storeLines.count == 3)
+        #expect(storeLines[2]["type"] as? String == "outcome")
+        #expect(storeLines[2]["replyID"] as? String == replyID)
+        #expect(storeLines[2]["outcome"] as? String == "retracted")
+        #expect(storeLines[2]["latencyMilliseconds"] as? Int == 95)
+        #expect(storeLines[2]["sentText"] == nil)
+        #expect(storeLines[2]["acceptedCharacters"] == nil)
+
         // Mixed fields must all fail parseRequest.
         let sessionID = UUID().uuidString
         let mixedPayloads: [String] = [
@@ -221,6 +258,8 @@ struct ReplyLabStoreTests {
             #"{"v":1,"context":"","app":"com.apple.MobileSMS","replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"shown"}}"#,
             // replyOutcomeEvent + invalid .sent (empty sentText)
             #"{"v":1,"context":"","replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"sent","sentText":""}}"#,
+            // replyOutcomeEvent + invalid .retracted (carrying text)
+            #"{"v":1,"context":"","replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"retracted","sentText":"oops"}}"#,
         ]
         for json in mixedPayloads {
             let data = Data(json.utf8)
@@ -228,7 +267,7 @@ struct ReplyLabStoreTests {
             let resp = await host.handleReplyOutcomeWireData(data)
             #expect(resp.outcome == .invalidRequest)
         }
-        #expect(outcomes.all.count == 1)
+        #expect(outcomes.all.count == 2)
     }
 
     @Test("Delete generation prevents an in-flight write from recreating the file after Delete Learning Data")

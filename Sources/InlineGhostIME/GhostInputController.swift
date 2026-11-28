@@ -266,10 +266,10 @@ final class GhostInputController: IMKInputController {
         let generation: Int
         /// The cloud reply this send answers, when one was shown in this
         /// field within the outcome window; `nil` for any other message.
-        let replyID: String?
+        var replyID: String?
         let bundleIdentifier: String
         let snapshot: String
-        let linkedReplyIDs: [String]
+        var linkedReplyIDs: [String]
         let messageStartedAt: Date?
     }
 
@@ -299,9 +299,9 @@ final class GhostInputController: IMKInputController {
     private var replyLabSendGeneration = 0
     /// Monotonic field-boundary counter for Reply Lab attribution. Advances
     /// only on real field boundaries (`activateServer`, `deactivateServer`,
-    /// `commitComposition`, content-reset detection, Secure Input stop, and any
-    /// observed bundle change) — never on local Backspace, navigation, or
-    /// shortcut edits within the same field.
+    /// `commitComposition`, real same-app field switches, content-reset
+    /// detection, Secure Input stop, and any observed bundle change) — never
+    /// on local Backspace, navigation, or shortcut edits within the same field.
     private var replyLabFieldGeneration = 0
     private var lastObservedBundleIdentifier: String?
     /// Test seam: when non-nil, captures Reply Lab outcome events synchronously
@@ -394,6 +394,9 @@ final class GhostInputController: IMKInputController {
     /// Test seam: invoked after an instructed-reply declined ghost note is
     /// cleared (by timeout, key, click, or blur). Always `nil` in production.
     var onInstructedReplyDeclinedNoteClearedForTesting: (() -> Void)?
+    /// Test seam: invoked after a deferred calm-host spinner/note cleanup
+    /// settles. Always `nil` in production.
+    var onInstructedReplyCalmCleanupCompletedForTesting: (() -> Void)?
     /// How long an `@@` request may run before the spinner is removed.
     var instructedReplyTimeoutSeconds: TimeInterval = GhostInputController.defaultInstructedReplyTimeoutSeconds
     /// How often the `@@` spinner advances its frame.
@@ -415,12 +418,54 @@ final class GhostInputController: IMKInputController {
         var provisionallyAttributed: Bool = false
     }
     private var pendingInstructedReplyVerification: PendingInstructedReplyVerification?
+    /// Deferred post-clear cleanup for async (`usesCalmReveal`) hosts when
+    /// `markedRange()` reported `NSNotFound` (either because the host honestly
+    /// committed the spinner/note into real text, or because it misreported
+    /// `markedRange()` while the text was still marked). Waits the same ~100 ms
+    /// settle delay as post-insert verification so `setMarkedText("")` has
+    /// settled before inspecting `attributedSubstring`.
+    private final class PendingInstructedReplyCalmCleanup {
+        enum Kind {
+            case spinner(
+                bundle: String,
+                commandRange: NSRange,
+                commandText: String,
+                startLocation: Int,
+                frame: String,
+                restoreReason: InstructedReplyRestoreReason?
+            )
+            case failureNote(
+                job: InstructedReplyJob,
+                noteKind: InstructedReplyFailureNoteKind,
+                suppressed: Bool
+            )
+            case note(
+                bundle: String,
+                commandRange: NSRange,
+                commandText: String,
+                startLocation: Int,
+                text: String
+            )
+        }
+
+        let id: UUID
+        var kind: Kind
+        var task: Task<Void, Never>?
+
+        init(id: UUID = UUID(), kind: Kind) {
+            self.id = id
+            self.kind = kind
+        }
+    }
+    private var pendingCalmArtifactCleanup: PendingInstructedReplyCalmCleanup?
     /// Brief ghost note shown after the command when an `@@` request returns
     /// empty/declined; never inserted as real text and cleared on any key,
     /// click, blur, or timeout.
     private struct InstructedReplyDeclinedNote {
         let id: UUID
         let bundleIdentifier: String
+        let commandRange: NSRange
+        let commandText: String
         let startLocation: Int
         let text: String
         var dismissTask: Task<Void, Never>?
@@ -484,6 +529,7 @@ final class GhostInputController: IMKInputController {
         speculativeChain?.task?.cancel()
         instructedReplyJob?.cancelTasks()
         pendingInstructedReplyVerification?.task.cancel()
+        pendingCalmArtifactCleanup?.task?.cancel()
         instructedReplyDeclinedNote?.dismissTask?.cancel()
         if let held = heldHistorySegment {
             personalHistoryCapture.discardCommandSuffix(held.commandSuffix, sessionIdentifier: held.id)
@@ -534,6 +580,7 @@ final class GhostInputController: IMKInputController {
         // The host is about to place the caret and may finalize marked text:
         // the writer's command goes back first, never the spinner or note.
         restoreInstructedReply(client, reason: .click)
+        suppressPendingCalmFailureNote()
         clearInstructedReplyDeclinedNote(client)
         lastSwallowedOffsetMismatch = nil
         if heldHistorySegment != nil || historyOwner != nil {
@@ -670,6 +717,7 @@ final class GhostInputController: IMKInputController {
 
         // Any key clears a brief `@@` declined ghost note before the host acts
         // on the key (never inserted as real text). Escape swallows the key.
+        suppressPendingCalmFailureNote()
         if instructedReplyDeclinedNote != nil {
             clearInstructedReplyDeclinedNote(client)
             if event.keyCode == 53, !isSecureEventInputEnabled() {
@@ -842,13 +890,26 @@ final class GhostInputController: IMKInputController {
         noteObservedBundle(insertionObservation.bundle)
         emptyCursorFocusUntouchedSince = nil
         if ownerChanged {
-            let awaitingSameAppInsertSettle = pendingInstructedReplyVerification?.bundle == insertionObservation.bundle
-            if !awaitingSameAppInsertSettle,
-               Self.isRealFallbackOwnerSwitch(
-                   previous: previousFallbackOwner,
-                   current: insertionObservation.owner
-               ) {
-                clearActiveCloudReply()
+            if Self.isRealFallbackOwnerSwitch(
+                previous: previousFallbackOwner,
+                current: insertionObservation.owner
+            ) {
+                let isSettlingInstructedReplyInsert: Bool
+                if let pending = pendingInstructedReplyVerification {
+                    isSettlingInstructedReplyInsert = Self.isInstructedReplyInsertSettleCaretLag(
+                        previous: previousFallbackOwner,
+                        current: insertionObservation.owner,
+                        pendingBundle: pending.bundle,
+                        spinnerStartLocation: pending.job.spinnerStartLocation,
+                        expectedSettledCaret: pending.job.commandRange.location + pending.text.utf16.count
+                    )
+                } else {
+                    isSettlingInstructedReplyInsert = false
+                }
+                if !isSettlingInstructedReplyInsert {
+                    bumpReplyLabFieldGeneration()
+                    cancelPendingInstructedReplyVerification()
+                }
             }
             cancelCloudPauseWork(cancelInFlight: true)
             notifyScreenMemory(.textFieldFocused)
@@ -1069,6 +1130,7 @@ final class GhostInputController: IMKInputController {
     override func commitComposition(_ sender: Any!) {
         let liveClient = (sender as? IMKTextInput) ?? activeClient()
         restoreInstructedReply(liveClient, reason: .commitComposition)
+        suppressPendingCalmFailureNote()
         clearInstructedReplyDeclinedNote(liveClient)
         cancelPendingInstructedReplyVerification()
         secureInputReturnLatchUntil = nil
@@ -1097,6 +1159,7 @@ final class GhostInputController: IMKInputController {
                 discardInstructedReply()
             }
         }
+        suppressPendingCalmFailureNote()
         if let note = instructedReplyDeclinedNote {
             let liveClient = (sender as? IMKTextInput) ?? activeClient()
             if let liveClient, liveClient.bundleIdentifier() == note.bundleIdentifier {
@@ -1138,6 +1201,7 @@ final class GhostInputController: IMKInputController {
 
     func handleDeactivateServer(client: IMKTextInput?) {
         restoreInstructedReply(client, reason: .focusLost)
+        suppressPendingCalmFailureNote()
         clearInstructedReplyDeclinedNote(client)
         cancelPendingInstructedReplyVerification()
         secureInputReturnLatchUntil = nil
@@ -1260,6 +1324,37 @@ final class GhostInputController: IMKInputController {
     ) -> Bool {
         guard let previous, let current else { return false }
         return previous != current
+    }
+
+    /// True iff a same-app fallback owner change during a pending async
+    /// instructed-reply post-insert verification reflects a lagging caret
+    /// snapshot in the same field rather than a real switch to another field.
+    static func isInstructedReplyInsertSettleCaretLag(
+        previous: FallbackOwner?,
+        current: FallbackOwner?,
+        pendingBundle: String,
+        spinnerStartLocation: Int,
+        expectedSettledCaret: Int
+    ) -> Bool {
+        guard let previous, let current,
+              previous.bundle == pendingBundle,
+              current.bundle == pendingBundle else {
+            return false
+        }
+        if current.caret == spinnerStartLocation || current.caret == expectedSettledCaret {
+            return true
+        }
+        if previous.caret > spinnerStartLocation,
+           current.caret > spinnerStartLocation,
+           current.caret < previous.caret {
+            return true
+        }
+        if previous.caret > expectedSettledCaret,
+           current.caret > expectedSettledCaret,
+           current.caret < previous.caret {
+            return true
+        }
+        return false
     }
 
     /// True iff the live field still matches the tracked bundle and field
@@ -1775,6 +1870,7 @@ final class GhostInputController: IMKInputController {
         for effect in effects {
             switch effect {
             case .hide:
+                suppressPendingCalmFailureNote()
                 discardInstructedReplyDeclinedNote()
                 cachedGhostStyle = nil
                 client.setMarkedText(
@@ -1811,6 +1907,7 @@ final class GhostInputController: IMKInputController {
                     )
                 }
             case let .show(text):
+                suppressPendingCalmFailureNote()
                 discardInstructedReplyDeclinedNote()
                 client.setMarkedText(
                     NSAttributedString(string: text, attributes: ghostStyle(client)),
@@ -4612,6 +4709,7 @@ final class GhostInputController: IMKInputController {
         }
         lastSwallowedOffsetMismatch = nil
         cancelPendingInstructedReplyVerification()
+        cancelPendingCalmArtifactCleanup()
         clearInstructedReplyDeclinedNote(client)
 
         // Any visible ghost goes first and is never committed.
@@ -4911,20 +5009,32 @@ final class GhostInputController: IMKInputController {
         let postClearSelection = client.selectedRange()
         let postClearNonEmptySelection = postClearSelection.location != NSNotFound && postClearSelection.length > 0
         guard commandStillPresent, draftTailMatches, !postClearNonEmptySelection else {
-            // Verification failed: drop the reply, remove an exact committed
-            // spinner frame ONLY on synchronous hosts when no marked range
-            // existed before clear and the selection is empty, and log "lost".
-            // On calm/stale-read hosts, `attributedSubstring` may still reflect
-            // a just-cleared marked spinner if `markedRange()` was misreported.
-            if !hadMarkedSpinner,
-               !isCalmHost,
-               !postClearNonEmptySelection,
-               let committed = Self.committedSpinnerRange(
-                   at: job.spinnerStartLocation,
-                   frame: job.spinnerFrame,
-                   client: client
-               ) {
-                client.insertText("", replacementRange: committed)
+            if !isCalmHost {
+                // On synchronous hosts, a fresh read after `setMarkedText("")`
+                // is reliable — check regardless of `hadMarkedSpinner` so
+                // commit-on-clear hosts never leave the spinner as real text.
+                if !postClearNonEmptySelection,
+                   let committed = Self.committedSpinnerRange(
+                       at: job.spinnerStartLocation,
+                       frame: job.spinnerFrame,
+                       client: client
+                   ) {
+                    client.insertText("", replacementRange: committed)
+                }
+            } else if !hadMarkedSpinner, !postClearNonEmptySelection {
+                // On calm/async hosts when `markedRange()` reported `NSNotFound`,
+                // wait ~100 ms for `setMarkedText("")` to settle before deciding
+                // whether a pre-committed spinner remains after the untouched command.
+                scheduleCalmArtifactCleanup(
+                    .spinner(
+                        bundle: bundle,
+                        commandRange: job.commandRange,
+                        commandText: job.commandText,
+                        startLocation: job.spinnerStartLocation,
+                        frame: job.spinnerFrame,
+                        restoreReason: nil
+                    )
+                )
             }
             recordInstructedReplyStage("lost")
             reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
@@ -5048,6 +5158,7 @@ final class GhostInputController: IMKInputController {
         discardInstructedReplyDeclinedNote()
 
         let noteText = kind.ghostNote
+        let isCalmHost = usesCalmReveal(for: job.bundleIdentifier)
         let markedBeforeClear = client.markedRange()
         let hadMarkedSpinner = markedBeforeClear.location != NSNotFound && markedBeforeClear.length > 0
         if hadMarkedSpinner {
@@ -5058,39 +5169,63 @@ final class GhostInputController: IMKInputController {
                 selectionRange: NSRange(location: 0, length: 0),
                 replacementRange: Self.unset
             )
-        } else {
-            let selection = client.selectedRange()
-            if selection.location != NSNotFound, selection.length > 0 {
-                if !state.isVisible { removeClickMonitor() }
-                recordInstructedReplyStage("lost", reason: .failed)
-                reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
-                return
-            }
-            client.setMarkedText(
-                "",
-                selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: Self.unset
-            )
-            if let committed = Self.committedSpinnerRange(
-                at: job.spinnerStartLocation,
-                frame: job.spinnerFrame,
-                client: client
-            ) {
-                client.insertText("", replacementRange: committed)
-            }
-            guard client.attributedSubstring(from: job.commandRange)?.string == job.commandText else {
-                if !state.isVisible { removeClickMonitor() }
-                recordInstructedReplyStage("lost", reason: .failed)
-                reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
-                return
-            }
-            client.setMarkedText(
-                NSAttributedString(string: noteText, attributes: job.style),
-                selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: Self.unset
-            )
+            armInstructedReplyDeclinedNote(kind, for: job)
+            reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
+            return
         }
 
+        let selection = client.selectedRange()
+        if selection.location != NSNotFound, selection.length > 0 {
+            if !state.isVisible { removeClickMonitor() }
+            recordInstructedReplyStage("lost", reason: .failed)
+            reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
+            return
+        }
+        client.setMarkedText(
+            "",
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        if isCalmHost {
+            // On calm/async hosts when `markedRange()` reported `NSNotFound`,
+            // never delete a committed spinner synchronously (reads may still
+            // reflect a just-cleared hidden marked spinner). Wait ~100 ms for
+            // the clear to settle before removing any genuinely committed
+            // spinner and showing the failure note.
+            scheduleCalmArtifactCleanup(
+                .failureNote(job: job, noteKind: kind, suppressed: false)
+            )
+            reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
+            return
+        }
+        if let committed = Self.committedSpinnerRange(
+            at: job.spinnerStartLocation,
+            frame: job.spinnerFrame,
+            client: client
+        ) {
+            client.insertText("", replacementRange: committed)
+        }
+        guard client.attributedSubstring(from: job.commandRange)?.string == job.commandText else {
+            if !state.isVisible { removeClickMonitor() }
+            recordInstructedReplyStage("lost", reason: .failed)
+            reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
+            return
+        }
+        client.setMarkedText(
+            NSAttributedString(string: noteText, attributes: job.style),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        armInstructedReplyDeclinedNote(kind, for: job)
+        reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
+    }
+
+    @MainActor
+    private func armInstructedReplyDeclinedNote(
+        _ kind: InstructedReplyFailureNoteKind,
+        for job: InstructedReplyJob
+    ) {
+        let noteText = kind.ghostNote
         let noteID = UUID()
         let delay = instructedReplyDeclinedNoteNanoseconds
         let sleep = sleepNanosecondsForTesting
@@ -5110,13 +5245,14 @@ final class GhostInputController: IMKInputController {
         instructedReplyDeclinedNote = InstructedReplyDeclinedNote(
             id: noteID,
             bundleIdentifier: job.bundleIdentifier,
+            commandRange: job.commandRange,
+            commandText: job.commandText,
             startLocation: job.spinnerStartLocation,
             text: noteText,
             dismissTask: dismissTask
         )
         installClickMonitorIfNeeded(bundle: job.bundleIdentifier)
         recordInstructedReplyStage(kind.diagnosticStage)
-        reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
     }
 
     private func clearInstructedReplyDeclinedNote(_ client: IMKTextInput?) {
@@ -5124,12 +5260,9 @@ final class GhostInputController: IMKInputController {
         instructedReplyDeclinedNote = nil
         note.dismissTask?.cancel()
         if !state.isVisible && instructedReplyJob == nil { removeClickMonitor() }
+        var deferredCalmCleanup = false
         if let client {
-            // Same "decide from markedRange before mutating" rule: if the note
-            // is still marked, clearing marked text removes it without reading
-            // stale caches on async hosts. Never touch a different app or a
-            // non-empty selection, and under Secure Input read nothing beyond
-            // `markedRange`.
+            let isCalmHost = usesCalmReveal(for: note.bundleIdentifier)
             let markedBeforeClear = client.markedRange()
             let hadMarkedNote = markedBeforeClear.location != NSNotFound && markedBeforeClear.length > 0
             if isSecureEventInputEnabled() {
@@ -5147,6 +5280,20 @@ final class GhostInputController: IMKInputController {
                         selectionRange: NSRange(location: 0, length: 0),
                         replacementRange: Self.unset
                     )
+                    if !isCalmHost {
+                        // Sync commit-on-clear hosts may commit the marked note
+                        // on `setMarkedText("")`; a fresh read is reliable here.
+                        let postSelection = client.selectedRange()
+                        let postSelectionEmpty = postSelection.location == NSNotFound || postSelection.length == 0
+                        if postSelectionEmpty,
+                           let committed = Self.committedSpinnerRange(
+                               at: note.startLocation,
+                               frame: note.text,
+                               client: client
+                           ) {
+                            client.insertText("", replacementRange: committed)
+                        }
+                    }
                 } else {
                     let selection = client.selectedRange()
                     let hasNonEmptySelection = selection.location != NSNotFound && selection.length > 0
@@ -5156,7 +5303,22 @@ final class GhostInputController: IMKInputController {
                             selectionRange: NSRange(location: 0, length: 0),
                             replacementRange: Self.unset
                         )
-                        if let committed = Self.committedSpinnerRange(
+                        if isCalmHost {
+                            // Calm host where `markedRange()` reported `NSNotFound`:
+                            // wait ~100 ms for the clear to settle before deleting
+                            // an exact committed note (only if the command is still
+                            // at `commandRange` and the selection is empty).
+                            deferredCalmCleanup = true
+                            scheduleCalmArtifactCleanup(
+                                .note(
+                                    bundle: note.bundleIdentifier,
+                                    commandRange: note.commandRange,
+                                    commandText: note.commandText,
+                                    startLocation: note.startLocation,
+                                    text: note.text
+                                )
+                            )
+                        } else if let committed = Self.committedSpinnerRange(
                             at: note.startLocation,
                             frame: note.text,
                             client: client
@@ -5167,7 +5329,9 @@ final class GhostInputController: IMKInputController {
                 }
             }
         }
-        onInstructedReplyDeclinedNoteClearedForTesting?()
+        if !deferredCalmCleanup {
+            onInstructedReplyDeclinedNoteClearedForTesting?()
+        }
     }
 
     private func discardInstructedReplyDeclinedNote() {
@@ -5175,6 +5339,134 @@ final class GhostInputController: IMKInputController {
         instructedReplyDeclinedNote = nil
         note.dismissTask?.cancel()
         if !state.isVisible && instructedReplyJob == nil { removeClickMonitor() }
+    }
+
+    private func scheduleCalmArtifactCleanup(_ kind: PendingInstructedReplyCalmCleanup.Kind) {
+        cancelPendingCalmArtifactCleanup()
+        let pending = PendingInstructedReplyCalmCleanup(kind: kind)
+        let pendingID = pending.id
+        let sleep = sleepNanosecondsForTesting
+        let delay = Self.instructedReplyAsyncPostInsertVerifyNanoseconds
+        pending.task = Task { @MainActor [weak self] in
+            if let sleep {
+                try? await sleep(delay)
+            } else {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  let live = self.pendingCalmArtifactCleanup,
+                  live.id == pendingID else {
+                return
+            }
+            self.pendingCalmArtifactCleanup = nil
+            self.finishCalmArtifactCleanup(live.kind)
+        }
+        pendingCalmArtifactCleanup = pending
+    }
+
+    private func suppressPendingCalmFailureNote() {
+        guard let pending = pendingCalmArtifactCleanup else { return }
+        if case let .failureNote(job, noteKind, false) = pending.kind {
+            pending.kind = .failureNote(job: job, noteKind: noteKind, suppressed: true)
+        }
+    }
+
+    private func cancelPendingCalmArtifactCleanup() {
+        pendingCalmArtifactCleanup?.task?.cancel()
+        pendingCalmArtifactCleanup = nil
+    }
+
+    @MainActor
+    private func finishCalmArtifactCleanup(_ kind: PendingInstructedReplyCalmCleanup.Kind) {
+        switch kind {
+        case let .spinner(bundle, commandRange, commandText, startLocation, frame, restoreReason):
+            let intact: Bool
+            if !isSecureEventInputEnabled(),
+               let liveClient = activeClient(),
+               (liveClient.bundleIdentifier() ?? "") == bundle {
+                let selection = liveClient.selectedRange()
+                let selectionEmpty = selection.location == NSNotFound || selection.length == 0
+                let commandStillPresent = liveClient.attributedSubstring(from: commandRange)?.string == commandText
+                if selectionEmpty, commandStillPresent {
+                    if let committed = Self.committedSpinnerRange(
+                        at: startLocation,
+                        frame: frame,
+                        client: liveClient
+                    ) {
+                        liveClient.insertText("", replacementRange: committed)
+                    }
+                    intact = true
+                } else {
+                    intact = false
+                }
+            } else {
+                intact = false
+            }
+            if let restoreReason {
+                recordInstructedReplyStage(intact ? "restored" : "lost", reason: restoreReason)
+            }
+            onInstructedReplyCalmCleanupCompletedForTesting?()
+
+        case let .failureNote(job, noteKind, suppressed):
+            var showedNote = false
+            if !isSecureEventInputEnabled(),
+               let liveClient = activeClient(),
+               (liveClient.bundleIdentifier() ?? "") == job.bundleIdentifier {
+                let selection = liveClient.selectedRange()
+                let selectionEmpty = selection.location == NSNotFound || selection.length == 0
+                let commandStillPresent = liveClient.attributedSubstring(from: job.commandRange)?.string == job.commandText
+                if selectionEmpty, commandStillPresent {
+                    if let committed = Self.committedSpinnerRange(
+                        at: job.spinnerStartLocation,
+                        frame: job.spinnerFrame,
+                        client: liveClient
+                    ) {
+                        liveClient.insertText("", replacementRange: committed)
+                    }
+                    if !suppressed,
+                       instructedReplyJob == nil,
+                       instructedReplyDeclinedNote == nil,
+                       ServedConfiguration.cloudPauseEnabled,
+                       Self.suggestionsActiveInDefaults(),
+                       !Self.isOutcomeExcluded(bundleIdentifier: job.bundleIdentifier) {
+                        liveClient.setMarkedText(
+                            NSAttributedString(string: noteKind.ghostNote, attributes: job.style),
+                            selectionRange: NSRange(location: 0, length: 0),
+                            replacementRange: Self.unset
+                        )
+                        armInstructedReplyDeclinedNote(noteKind, for: job)
+                        showedNote = true
+                    }
+                }
+            }
+            if !showedNote, !suppressed {
+                if !state.isVisible && instructedReplyJob == nil && instructedReplyDeclinedNote == nil {
+                    removeClickMonitor()
+                }
+                recordInstructedReplyStage("lost", reason: .failed)
+            }
+            onInstructedReplyCalmCleanupCompletedForTesting?()
+
+        case let .note(bundle, commandRange, commandText, startLocation, text):
+            if !isSecureEventInputEnabled(),
+               let liveClient = activeClient(),
+               (liveClient.bundleIdentifier() ?? "") == bundle {
+                let selection = liveClient.selectedRange()
+                let selectionEmpty = selection.location == NSNotFound || selection.length == 0
+                let commandStillPresent = liveClient.attributedSubstring(from: commandRange)?.string == commandText
+                if selectionEmpty, commandStillPresent,
+                   let committed = Self.committedSpinnerRange(
+                       at: startLocation,
+                       frame: text,
+                       client: liveClient
+                   ) {
+                    liveClient.insertText("", replacementRange: committed)
+                }
+            }
+            onInstructedReplyDeclinedNoteClearedForTesting?()
+            onInstructedReplyCalmCleanupCompletedForTesting?()
+        }
     }
 
     private func attributeInsertedInstructedReply(
@@ -5219,9 +5511,18 @@ final class GhostInputController: IMKInputController {
         // commandRange (host ignored replacementRange), never insert again.
         if !commandVerifiedAbsent,
            client.attributedSubstring(from: job.commandRange)?.string == job.commandText {
+            let retractedShownAt = activeCloudReply?.replyID == job.replyID ? activeCloudReply?.shownAt : nil
             clearActiveCloudReply()
             if alreadyAttributed {
                 messageAcceptedReplyIDs.removeAll { $0 == job.replyID }
+                if var pendingSend = pendingReplyLabSend {
+                    if pendingSend.replyID == job.replyID {
+                        pendingSend.replyID = nil
+                    }
+                    pendingSend.linkedReplyIDs.removeAll { $0 == job.replyID }
+                    pendingReplyLabSend = pendingSend
+                }
+                reportCloudReplyOutcome(.retracted, replyID: job.replyID, shownAt: retractedShownAt)
             }
             recordInstructedReplyStage("replacement-ignored")
             return
@@ -5264,22 +5565,45 @@ final class GhostInputController: IMKInputController {
         if let client {
             // Decide from `markedRange()` BEFORE mutating: when a marked range
             // exists, clearing marked text removes the spinner without reading
-            // `attributedSubstring` (which can be stale on Chromium/Electron
-            // hosts). Only search for a committed spinner frame when no marked
-            // range existed before the clear, and never on calm/stale-read hosts
-            // where a misreported `markedRange()` would otherwise read the
-            // just-cleared spinner and delete text after the caret.
+            // stale caches on async hosts. On synchronous hosts, check for a
+            // committed frame after clearing regardless of `hadMarkedSpinner`
+            // so commit-on-clear hosts never leave the spinner as real text.
+            // On calm/async hosts when `markedRange()` reports `NSNotFound`,
+            // schedule the ~100 ms settle check before checking for a committed
+            // frame and logging `"restored"` vs `"lost"`.
+            let isCalmHost = usesCalmReveal(for: job.bundleIdentifier)
             let markedBeforeClear = client.markedRange()
             let hadMarkedSpinner = markedBeforeClear.location != NSNotFound && markedBeforeClear.length > 0
-            if hadMarkedSpinner {
+            if isSecureEventInputEnabled() {
+                if hadMarkedSpinner {
+                    client.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: Self.unset
+                    )
+                    recordInstructedReplyStage("restored", reason: reason)
+                } else {
+                    recordInstructedReplyStage("lost", reason: reason)
+                }
+            } else if hadMarkedSpinner {
                 client.setMarkedText(
                     "",
                     selectionRange: NSRange(location: 0, length: 0),
                     replacementRange: Self.unset
                 )
+                if !isCalmHost {
+                    let postSelection = client.selectedRange()
+                    let postSelectionEmpty = postSelection.location == NSNotFound || postSelection.length == 0
+                    if postSelectionEmpty,
+                       let committed = Self.committedSpinnerRange(
+                           at: job.spinnerStartLocation,
+                           frame: job.spinnerFrame,
+                           client: client
+                       ) {
+                        client.insertText("", replacementRange: committed)
+                    }
+                }
                 recordInstructedReplyStage("restored", reason: reason)
-            } else if isSecureEventInputEnabled() {
-                recordInstructedReplyStage("lost", reason: reason)
             } else {
                 let selection = client.selectedRange()
                 if selection.location != NSNotFound, selection.length > 0 {
@@ -5287,25 +5611,40 @@ final class GhostInputController: IMKInputController {
                 } else {
                     // No marked range reported and empty selection: clear any
                     // hidden marked text (for hosts that misreport
-                    // `markedRange() == NSNotFound`), then on synchronous hosts
-                    // remove an exact committed spinner frame if present.
+                    // `markedRange() == NSNotFound`).
                     client.setMarkedText(
                         "",
                         selectionRange: NSRange(location: 0, length: 0),
                         replacementRange: Self.unset
                     )
-                    if !usesCalmReveal(for: job.bundleIdentifier),
-                       let committed = Self.committedSpinnerRange(
-                           at: job.spinnerStartLocation,
-                           frame: job.spinnerFrame,
-                           client: client
-                       ) {
-                        client.insertText("", replacementRange: committed)
-                        recordInstructedReplyStage("restored", reason: reason)
-                    } else if client.attributedSubstring(from: job.commandRange)?.string == job.commandText {
-                        recordInstructedReplyStage("restored", reason: reason)
+                    if isCalmHost {
+                        scheduleCalmArtifactCleanup(
+                            .spinner(
+                                bundle: job.bundleIdentifier,
+                                commandRange: job.commandRange,
+                                commandText: job.commandText,
+                                startLocation: job.spinnerStartLocation,
+                                frame: job.spinnerFrame,
+                                restoreReason: reason
+                            )
+                        )
                     } else {
-                        recordInstructedReplyStage("lost", reason: reason)
+                        let postSelection = client.selectedRange()
+                        let postSelectionEmpty = postSelection.location == NSNotFound || postSelection.length == 0
+                        if postSelectionEmpty,
+                           let committed = Self.committedSpinnerRange(
+                               at: job.spinnerStartLocation,
+                               frame: job.spinnerFrame,
+                               client: client
+                           ) {
+                            client.insertText("", replacementRange: committed)
+                        }
+                        if postSelectionEmpty,
+                           client.attributedSubstring(from: job.commandRange)?.string == job.commandText {
+                            recordInstructedReplyStage("restored", reason: reason)
+                        } else {
+                            recordInstructedReplyStage("lost", reason: reason)
+                        }
                     }
                 }
             }
@@ -5495,6 +5834,7 @@ final class GhostInputController: IMKInputController {
     }
     var hasPendingReplyLabSendForTesting: Bool { pendingReplyLabSend != nil }
     var pendingReplyLabSendReplyIDForTesting: String? { pendingReplyLabSend?.replyID }
+    var pendingReplyLabSendLinkedReplyIDsForTesting: [String]? { pendingReplyLabSend?.linkedReplyIDs }
     var activeLocalReplyIDForTesting: String? { activeLocalReply?.replyID }
     var messageAcceptedReplyIDsForTesting: [String] { messageAcceptedReplyIDs }
     var suggestionSessionIdentifierForTesting: String { suggestionSessionIdentifier }

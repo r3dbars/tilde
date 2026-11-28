@@ -230,6 +230,11 @@ public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
         /// fresh message ID; `linkedReplyIDs` names the replies accepted while
         /// writing it, and `app` the host it was sent from.
         case message
+        /// A provisional attribution (e.g., an async instructed reply whose
+        /// early verification was inconclusive) was later found not to have
+        /// replaced the command (`replacement-ignored`). Text-free correction
+        /// so the answer key is not left with a false `.acceptedAll`.
+        case retracted
     }
 
     public static let maximumAcceptedCharacters = 2_000

@@ -420,6 +420,52 @@ struct GhostInputControllerTests {
         #expect(!GhostInputController.isRealFallbackOwnerSwitch(previous: nil, current: ownerB))
         #expect(!GhostInputController.isRealFallbackOwnerSwitch(previous: ownerA, current: nil))
         #expect(!GhostInputController.isRealFallbackOwnerSwitch(previous: nil, current: nil))
+
+        // Insert-settle caret lag only matches lagging carets in the same field,
+        // never a real same-app switch to an unrelated caret (such as caret 0).
+        let chrome = "com.google.Chrome"
+        #expect(GhostInputController.isInstructedReplyInsertSettleCaretLag(
+            previous: GhostInputController.FallbackOwner(bundle: chrome, caret: 53),
+            current: GhostInputController.FallbackOwner(bundle: chrome, caret: 52),
+            pendingBundle: chrome,
+            spinnerStartLocation: 52,
+            expectedSettledCaret: 49
+        ))
+        #expect(GhostInputController.isInstructedReplyInsertSettleCaretLag(
+            previous: GhostInputController.FallbackOwner(bundle: chrome, caret: 53),
+            current: GhostInputController.FallbackOwner(bundle: chrome, caret: 49),
+            pendingBundle: chrome,
+            spinnerStartLocation: 52,
+            expectedSettledCaret: 49
+        ))
+        #expect(GhostInputController.isInstructedReplyInsertSettleCaretLag(
+            previous: GhostInputController.FallbackOwner(bundle: chrome, caret: 55),
+            current: GhostInputController.FallbackOwner(bundle: chrome, caret: 53),
+            pendingBundle: chrome,
+            spinnerStartLocation: 52,
+            expectedSettledCaret: 49
+        ))
+        #expect(!GhostInputController.isInstructedReplyInsertSettleCaretLag(
+            previous: GhostInputController.FallbackOwner(bundle: chrome, caret: 53),
+            current: GhostInputController.FallbackOwner(bundle: chrome, caret: 0),
+            pendingBundle: chrome,
+            spinnerStartLocation: 52,
+            expectedSettledCaret: 49
+        ))
+        #expect(!GhostInputController.isInstructedReplyInsertSettleCaretLag(
+            previous: GhostInputController.FallbackOwner(bundle: chrome, caret: 53),
+            current: GhostInputController.FallbackOwner(bundle: chrome, caret: 200),
+            pendingBundle: chrome,
+            spinnerStartLocation: 52,
+            expectedSettledCaret: 49
+        ))
+        #expect(!GhostInputController.isInstructedReplyInsertSettleCaretLag(
+            previous: GhostInputController.FallbackOwner(bundle: chrome, caret: 53),
+            current: GhostInputController.FallbackOwner(bundle: "com.apple.Notes", caret: 52),
+            pendingBundle: chrome,
+            spinnerStartLocation: 52,
+            expectedSettledCaret: 49
+        ))
     }
 
     @Test("ServedInteractionPolicy adopts replyLabEnabled (defaulting off for older apps) and gates outcome reporting")
@@ -720,9 +766,11 @@ struct GhostInputControllerReplyLabLifecycleTests {
             controller.resolvePendingReplyLabSendForTesting(client: notesClient, final: false)
             #expect(!controller.hasPendingReplyLabSendForTesting)
 
-            // 6. Real non-nil -> different non-nil fallbackOwner switch in the same app clears activeCloudReply.
+            // 6. Real non-nil -> different non-nil fallbackOwner switch in the same app bumps
+            //    replyLabFieldGeneration and clears activeCloudReply.
             chatClient.setText("Sounds good")
             _ = presentReply()
+            let genBeforeSameAppSwitch = controller.replyLabFieldGenerationForTesting
             #expect(controller.activeCloudReplyIDForTesting != nil)
             #expect(controller.fallbackOwnerForTesting == GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 11))
             let otherFieldSameApp = FakeIMKTextInputClient(
@@ -744,6 +792,7 @@ struct GhostInputControllerReplyLabLifecycleTests {
             ) {
                 _ = controller.handle(keyEvent, client: otherFieldSameApp)
             }
+            #expect(controller.replyLabFieldGenerationForTesting != genBeforeSameAppSwitch)
             #expect(controller.activeCloudReplyIDForTesting == nil)
         }
     }
@@ -3984,7 +4033,9 @@ struct GhostInputControllerInstructedReplyTests {
 
         // 5. Async host that ACTUALLY ignores `replacementRange`: an early key
         //    before settle stays inconclusive, then the deferred timer after settle
-        //    concludes "replacement-ignored" and clears provisional attribution.
+        //    concludes "replacement-ignored", clears provisional attribution,
+        //    strips matching IDs from pendingReplyLabSend, and emits a text-free
+        //    `.retracted` correction outcome so events() stay consistent.
         try await withCloudPause {
             let gate = InstructedReplyGate()
             let h = makeHarness(bundle: "com.google.Chrome", gate: gate)
@@ -3999,10 +4050,67 @@ struct GhostInputControllerInstructedReplyTests {
             _ = h.controller.handle(key("!", keyCode: 18), client: h.client)
             #expect(h.stages.stages == ["writing"])
             #expect(h.controller.activeCloudReplyIDForTesting == replyID)
+            #expect(h.events().map(\.kind) == [.shown, .acceptedAll])
+
+            // Simulate a plain-Return pending send captured during the provisional
+            // window (referencing `replyID` in both `replyID` and `linkedReplyIDs`).
+            h.controller.noteCommitKeyForTesting(h.client, sends: true)
+            #expect(h.controller.pendingReplyLabSendReplyIDForTesting == replyID)
+            #expect(h.controller.pendingReplyLabSendLinkedReplyIDsForTesting == [replyID])
 
             h.client.settle()
             #expect(h.clock.fireFirst(where: { $0 == verifyDelay }) != nil)
             #expect(await waitUntilDone(h) == "replacement-ignored")
+            #expect(h.controller.activeCloudReplyIDForTesting == nil)
+            #expect(h.controller.messageAcceptedReplyIDsForTesting.isEmpty)
+            #expect(h.controller.pendingReplyLabSendReplyIDForTesting == nil)
+            #expect(h.controller.pendingReplyLabSendLinkedReplyIDsForTesting == [])
+            #expect(h.events().map(\.kind) == [.shown, .acceptedAll, .retracted])
+            let retracted = try #require(h.events().last)
+            #expect(retracted.replyID == replyID)
+            #expect(retracted.sentText == nil)
+            #expect(retracted.acceptedCharacters == nil)
+            #expect(retracted.isValid)
+
+            // When the pending send later clears, no `.sent` is emitted for the
+            // retracted reply and `.message` carries no link to it.
+            h.client.setText("")
+            h.controller.resolvePendingReplyLabSendForTesting(client: h.client, final: true)
+            #expect(h.events().map(\.kind) == [.shown, .acceptedAll, .retracted, .message])
+            #expect(!h.events().contains { $0.kind == .sent })
+            #expect(h.events().last?.linkedReplyIDs == [])
+        }
+
+        // 6. During the deferred verification window on a calm host, a lagging
+        //    caret in the same field does NOT bump `replyLabFieldGeneration`,
+        //    while a REAL same-app field switch DOES bump it, clears provisional
+        //    attribution, and cancels the pending verification.
+        try await withCloudPause {
+            let gate = InstructedReplyGate()
+            let h = makeHarness(bundle: "com.google.Chrome", gate: gate)
+            h.client.readsLagMutations = true
+            #expect(h.controller.handle(returnKey, client: h.client))
+            let replyID = await waitForStart(gate)
+            h.client.settle()
+            gate.release(with: defaultSuccessResponse(replyID: replyID))
+
+            await h.clock.waitForSleep(nanoseconds: verifyDelay)
+            readopt()
+            // Key 1 in the same field triggers provisional attribution and sets fallbackOwner.
+            let genBeforeKeys = h.controller.replyLabFieldGenerationForTesting
+            _ = h.controller.handle(key("!", keyCode: 18), client: h.client)
+            #expect(h.controller.replyLabFieldGenerationForTesting == genBeforeKeys)
+            #expect(h.controller.activeCloudReplyIDForTesting == replyID)
+            // Key 2 sees the lagging pre-insert caret in the same field: still NOT a real switch.
+            _ = h.controller.handle(key("?", keyCode: 44), client: h.client)
+            #expect(h.controller.replyLabFieldGenerationForTesting == genBeforeKeys)
+            #expect(h.controller.activeCloudReplyIDForTesting == replyID)
+
+            // Now simulate a REAL same-app field switch in Chrome (different caret 0)
+            // even while `attributedSubstring` at commandRange still happens to match.
+            h.client.setText(original, caret: 0)
+            _ = h.controller.handle(key("a", keyCode: 0), client: h.client)
+            #expect(h.controller.replyLabFieldGenerationForTesting != genBeforeKeys)
             #expect(h.controller.activeCloudReplyIDForTesting == nil)
             #expect(h.controller.messageAcceptedReplyIDsForTesting.isEmpty)
         }
@@ -4216,6 +4324,11 @@ struct GhostInputControllerInstructedReplyTests {
             h.client.settle()
 
             #expect(h.controller.handle(escapeKey, client: h.client))
+            await h.clock.waitForSleep(nanoseconds: verifyDelay)
+            readopt()
+            h.client.settle()
+            #expect(h.clock.fireFirst(where: { $0 == verifyDelay }) != nil)
+            #expect(await waitUntilDone(h) == "restored")
             h.client.settle()
             #expect(h.client.insertTextCalls.isEmpty)
             #expect(h.client.text == before + cmd + after)
@@ -4248,6 +4361,225 @@ struct GhostInputControllerInstructedReplyTests {
                 #expect(await waitUntilDone(h) == "inserted", "committed-calm \(label)")
                 h.client.settle()
                 #expect(h.client.text == before + replyText + after, "committed-calm \(label)")
+            }
+        }
+
+        // 8. Calm host with honestly committed spinner (`simulateHostUnmark()`)
+        //    on lost and restore: schedules the ~100 ms settle check, deletes
+        //    ONLY the exact spinner frame when command is still at commandRange
+        //    and selection is empty, and logs "restored" only when that holds.
+        for (label, after) in tailCases {
+            // 8a. Calm lost with pre-committed spinner (draft tail changed, command still present).
+            try await withCloudPause {
+                let gate = InstructedReplyGate()
+                let h = makeHarness(text: before + cmd + after, bundle: "com.google.Chrome", gate: gate)
+                h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+                h.client.readsLagMutations = true
+                h.client.clampOutOfRangeReplacement = true
+                let cleaned = SignalBox()
+                h.controller.onInstructedReplyCalmCleanupCompletedForTesting = { cleaned.signal() }
+
+                #expect(h.controller.handle(returnKey, client: h.client))
+                let replyID = await waitForStart(gate)
+                h.client.settle()
+                h.client.simulateHostUnmark()
+                let mutatedPrefix = "Yo there "
+                h.client.text = mutatedPrefix + cmd + GhostInputController.instructedReplySpinnerFrames[0] + after
+                h.client.settle()
+
+                gate.release(with: Self.stamped(
+                    GhostBrainResponse.suggestion(replyText, register: .chat, source: .cloudPause)
+                        .stamped(opportunityID: replyID, reason: .shown, generated: true)
+                ))
+                #expect(await waitUntilDone(h) == "lost", "calm-lost-precommit \(label)")
+                await h.clock.waitForSleep(nanoseconds: verifyDelay)
+                readopt()
+                h.client.settle()
+                #expect(h.clock.fireFirst(where: { $0 == verifyDelay }) != nil)
+                await cleaned.wait()
+                h.client.settle()
+                #expect(h.client.text == mutatedPrefix + cmd + after, "calm-lost-precommit \(label)")
+            }
+
+            // 8b. Calm restore with pre-committed spinner -> deletes spinner after settle and logs "restored".
+            try await withCloudPause {
+                let gate = InstructedReplyGate()
+                let h = makeHarness(text: before + cmd + after, bundle: "com.google.Chrome", gate: gate)
+                h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+                h.client.readsLagMutations = true
+                h.client.clampOutOfRangeReplacement = true
+
+                #expect(h.controller.handle(returnKey, client: h.client))
+                _ = await waitForStart(gate)
+                h.client.settle()
+                h.client.simulateHostUnmark()
+
+                #expect(h.controller.handle(escapeKey, client: h.client))
+                await h.clock.waitForSleep(nanoseconds: verifyDelay)
+                readopt()
+                h.client.settle()
+                #expect(h.clock.fireFirst(where: { $0 == verifyDelay }) != nil)
+                #expect(await waitUntilDone(h) == "restored", "calm-restore-precommit \(label)")
+                h.client.settle()
+                #expect(h.client.text == before + cmd + after, "calm-restore-precommit \(label)")
+            }
+        }
+
+        // 8c. Calm restore when command disappeared (or selection became non-empty)
+        //     before settle: deletes nothing and logs "lost" (never "restored").
+        for scenario in ["command-changed", "non-empty-selection"] {
+            try await withCloudPause {
+                let after = " -- sent from my phone, call me later"
+                let gate = InstructedReplyGate()
+                let h = makeHarness(text: before + cmd + after, bundle: "com.google.Chrome", gate: gate)
+                h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+                h.client.readsLagMutations = true
+                h.client.clampOutOfRangeReplacement = true
+
+                #expect(h.controller.handle(returnKey, client: h.client))
+                _ = await waitForStart(gate)
+                h.client.settle()
+                h.client.simulateHostUnmark()
+
+                #expect(h.controller.handle(escapeKey, client: h.client))
+                await h.clock.waitForSleep(nanoseconds: verifyDelay)
+                readopt()
+                let frame0 = GhostInputController.instructedReplySpinnerFrames[0]
+                if scenario == "command-changed" {
+                    h.client.setText(before + "@@ zzz zz" + frame0 + after, caret: (before + "@@ zzz zz").utf16.count)
+                } else {
+                    h.client.selection = NSRange(location: 0, length: 5)
+                    h.client.settle()
+                }
+                let expectedUnchanged = h.client.text
+                #expect(h.clock.fireFirst(where: { $0 == verifyDelay }) != nil)
+                #expect(await waitUntilDone(h) == "lost", "\(scenario)")
+                #expect(!h.stages.stages.contains("restored"), "\(scenario)")
+                #expect(h.client.insertTextCalls.isEmpty, "\(scenario)")
+                #expect(h.client.text == expectedUnchanged, "\(scenario)")
+            }
+        }
+
+        // 9. Calm host note path (including timeout -> unreachable note) with
+        //    stale reads + misreported markedRange AND with host-committed
+        //    spinner/note: never deletes text after caret synchronously, and
+        //    cleans committed spinner/note after ~100 ms settle.
+        for preCommitAll in [false, true] {
+            try await withCloudPause {
+                let after = " -- sent from my phone, call me later"
+                let gate = InstructedReplyGate()
+                let h = makeHarness(text: before + cmd + after, bundle: "com.google.Chrome", gate: gate)
+                h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+                h.client.readsLagMutations = true
+                h.client.clampOutOfRangeReplacement = true
+                if !preCommitAll {
+                    h.client.markedRangeOverride = NSRange(location: NSNotFound, length: 0)
+                }
+                h.controller.instructedReplyTimeoutSeconds = 20
+                let cleared = SignalBox()
+                h.controller.onInstructedReplyDeclinedNoteClearedForTesting = { cleared.signal() }
+
+                #expect(h.controller.handle(returnKey, client: h.client))
+                _ = await waitForStart(gate)
+                h.client.settle()
+                if preCommitAll {
+                    h.client.simulateHostUnmark()
+                }
+
+                // Trigger timeout -> enters showInstructedReplyFailureNote(.unreachable).
+                await h.clock.waitForSleeps(count: 2)
+                readopt()
+                let timeoutNS = UInt64(20 * 1_000_000_000)
+                #expect(h.clock.fireFirst(where: { $0 == timeoutNS }) != nil)
+                await h.clock.waitForSleep(nanoseconds: verifyDelay)
+                readopt()
+                // Before settle: zero synchronous insertText("") deletions.
+                #expect(h.client.insertTextCalls.isEmpty, "preCommitAll=\(preCommitAll)")
+
+                h.client.settle()
+                #expect(h.clock.fireFirst(where: { $0 == verifyDelay }) != nil)
+                #expect(await waitUntilDone(h) == "unreachable-note", "preCommitAll=\(preCommitAll)")
+                h.client.settle()
+                #expect(
+                    h.client.text == before + cmd + GhostInputController.instructedReplyUnreachableGhostNote + after,
+                    "preCommitAll=\(preCommitAll)"
+                )
+
+                if preCommitAll {
+                    h.client.simulateHostUnmark()
+                }
+                #expect(h.controller.handle(escapeKey, client: h.client))
+                await h.clock.waitForSleep(nanoseconds: verifyDelay)
+                readopt()
+                h.client.settle()
+                #expect(h.clock.fireFirst(where: { $0 == verifyDelay }) != nil)
+                await cleared.wait()
+                h.client.settle()
+                #expect(h.client.text == before + cmd + after, "preCommitAll=\(preCommitAll)")
+                if !preCommitAll {
+                    #expect(h.client.insertTextCalls.isEmpty)
+                }
+            }
+        }
+
+        // 10. Sync commit-on-clear host (`commitsMarkedTextOnClear = true`) for
+        //     lost, restore, and note clear: fresh read after clearing removes
+        //     committed spinners and notes regardless of hadMarkedSpinner/hadMarkedNote.
+        for (label, after) in tailCases {
+            // 10a. Commit-on-clear `lost` (draft tail changed while spinner marked).
+            try await withCloudPause {
+                let gate = InstructedReplyGate()
+                let h = makeHarness(text: before + cmd + after, gate: gate)
+                h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+                h.client.commitsMarkedTextOnClear = true
+
+                #expect(h.controller.handle(returnKey, client: h.client))
+                let replyID = await waitForStart(gate)
+                let mutatedPrefix = "Yo there "
+                h.client.text = mutatedPrefix + cmd + GhostInputController.instructedReplySpinnerFrames[0] + after
+
+                gate.release(with: Self.stamped(
+                    GhostBrainResponse.suggestion(replyText, register: .chat, source: .cloudPause)
+                        .stamped(opportunityID: replyID, reason: .shown, generated: true)
+                ))
+                #expect(await waitUntilDone(h) == "lost", "coc-lost \(label)")
+                #expect(h.client.text == mutatedPrefix + cmd + after, "coc-lost \(label)")
+            }
+
+            // 10b. Commit-on-clear `restore` (Escape while spinner marked).
+            try await withCloudPause {
+                let gate = InstructedReplyGate()
+                let h = makeHarness(text: before + cmd + after, gate: gate)
+                h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+                h.client.commitsMarkedTextOnClear = true
+
+                #expect(h.controller.handle(returnKey, client: h.client))
+                _ = await waitForStart(gate)
+                #expect(h.controller.handle(escapeKey, client: h.client))
+                #expect(h.stages.stages.contains("restored"), "coc-restore \(label)")
+                #expect(h.client.text == before + cmd + after, "coc-restore \(label)")
+                #expect(h.client.markedText.isEmpty, "coc-restore \(label)")
+            }
+
+            // 10c. Commit-on-clear `note clear` (decline note shown, then cleared by Escape).
+            try await withCloudPause {
+                let h = makeHarness(
+                    text: before + cmd + after,
+                    reply: { id in
+                        Self.stamped(GhostBrainResponse.silence(reason: .emptyOutput, opportunityID: id, generated: true))
+                    }
+                )
+                h.client.setText(before + cmd + after, caret: (before + cmd as NSString).length)
+                h.client.commitsMarkedTextOnClear = true
+
+                #expect(h.controller.handle(returnKey, client: h.client))
+                #expect(await waitUntilDone(h) == "declined-note", "coc-note \(label)")
+                #expect(h.client.markedText == GhostInputController.instructedReplyDeclinedGhostNote, "coc-note \(label)")
+
+                #expect(h.controller.handle(escapeKey, client: h.client))
+                #expect(!h.controller.isInstructedReplyDeclinedNoteVisibleForTesting, "coc-note \(label)")
+                #expect(h.client.text == before + cmd + after, "coc-note \(label)")
+                #expect(h.client.markedText.isEmpty, "coc-note \(label)")
             }
         }
     }
