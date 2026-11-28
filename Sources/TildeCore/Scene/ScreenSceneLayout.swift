@@ -404,10 +404,14 @@ extension ScreenScene {
         paneWidth: Double
     ) -> Bool {
         guard !bodyPaneBubbles.isEmpty, paneWidth > 0 else { return false }
-        let codeLines = bodyPaneBubbles.reduce(0) { count, item in
-            count + (looksLikeCodeLine(item.block.text) ? 1 : 0)
+        var codeLines = 0
+        var keywordCodeLines = 0
+        for item in bodyPaneBubbles {
+            let signals = codeLineSignals(item.block.text)
+            if signals.isCode { codeLines += 1 }
+            if signals.isKeywordCode { keywordCodeLines += 1 }
         }
-        if codeLines * 2 >= bodyPaneBubbles.count {
+        if codeLines * 2 >= bodyPaneBubbles.count || keywordCodeLines >= paneCodeKeywordLineThreshold {
             return false
         }
         guard bodyPaneBubbles.count >= 3 else { return true }
@@ -455,36 +459,81 @@ extension ScreenScene {
         return false
     }
 
-    private static let codeLeadingKeywords: Set<Substring> = [
-        "func", "struct", "class", "enum", "import", "return", "const", "def", "public", "private", "internal", "fileprivate",
+    /// Minimum number of keyword-led code lines in a pane before treating the
+    /// pane as source code even when non-keyword lines outnumber them.
+    private static let paneCodeKeywordLineThreshold = 3
+
+    private static let unambiguousCodeKeywords: Set<Substring> = [
+        "func", "def", "struct", "enum", "const", "fileprivate",
+    ]
+    private static let ambiguousCodeKeywords: Set<Substring> = [
+        "return", "class", "import", "public", "private", "internal",
+    ]
+    private static let accessModifierKeywords: Set<Substring> = [
+        "public", "private", "internal",
     ]
 
-    private static func looksLikeCodeLine(_ text: String) -> Bool {
+    private static func codeLineSignals(_ text: String) -> (isCode: Bool, isKeywordCode: Bool) {
         let trimmed = trimmedSubstring(text)
-        guard !trimmed.isEmpty else { return false }
-        if let last = trimmed.last, last == ";" || last == "{" || last == "}" {
-            return true
-        }
+        guard !trimmed.isEmpty else { return (false, false) }
+
         let firstWordEnd = trimmed.firstIndex(where: \.isWhitespace) ?? trimmed.endIndex
-        let hasCodeLeadingKeyword = firstWordEnd < trimmed.endIndex
-            && codeLeadingKeywords.contains(trimmed[..<firstWordEnd])
+        let firstWord = trimmed[..<firstWordEnd]
+        let hasTrailingText = firstWordEnd < trimmed.endIndex
+        let remainder = hasTrailingText ? trimmedSubstring(trimmed[firstWordEnd...]) : Substring()
+
+        if hasTrailingText {
+            if unambiguousCodeKeywords.contains(firstWord) {
+                return (true, true)
+            }
+            if (firstWord == "let" || firstWord == "var"),
+               startsWithBindingDeclaration(remainder) {
+                return (true, true)
+            }
+        }
+
+        let hasAmbiguousKeyword = hasTrailingText && ambiguousCodeKeywords.contains(firstWord)
+        if hasAmbiguousKeyword {
+            if accessModifierKeywords.contains(firstWord),
+               startsWithKeywordOrBindingDeclaration(remainder) {
+                return (true, true)
+            }
+            if trimmed.last == ":" || hasSelfPrefix(remainder) {
+                return (true, true)
+            }
+        }
+
+        if let last = trimmed.last, last == ";" || last == "{" || last == "}" {
+            return (true, hasAmbiguousKeyword)
+        }
+        if hasSelfPrefix(trimmed) {
+            return (true, false)
+        }
 
         // Single-pass UTF-8 check for common code operator/comment digraphs
-        // (->, =>, ::, !=, ==, &&, ||, // excluding URL "://", /*) and, when
-        // a line starts with a code keyword, confirming code punctuation
-        // ((, =, {, }, ;) so ordinary chat like "return it tmrw?" or
-        // "class got cancelled" is not treated as code.
-        var prev2: UInt8 = 0
+        // (->, =>, ::, !=, ==, &&, ||, // excluding any run of slashes right
+        // after ":", /*) and, when a line starts with an English-ambiguous
+        // keyword, confirming code punctuation ((, =, {, }, ;) so ordinary
+        // chat like "return it tmrw?" or "class got cancelled" is not treated
+        // as code.
         var prev: UInt8 = 0
+        var inSchemeSlashes = false
         for byte in trimmed.utf8 {
-            if hasCodeLeadingKeyword {
+            if byte == UInt8(ascii: "/") {
+                if prev == UInt8(ascii: ":") {
+                    inSchemeSlashes = true
+                }
+            } else {
+                inSchemeSlashes = false
+            }
+            if hasAmbiguousKeyword {
                 switch byte {
                 case UInt8(ascii: "("),
                      UInt8(ascii: "="),
                      UInt8(ascii: "{"),
                      UInt8(ascii: "}"),
                      UInt8(ascii: ";"):
-                    return true
+                    return (true, true)
                 default:
                     break
                 }
@@ -498,16 +547,56 @@ extension ScreenScene {
                  (UInt8(ascii: "&"), UInt8(ascii: "&")),
                  (UInt8(ascii: "|"), UInt8(ascii: "|")),
                  (UInt8(ascii: "/"), UInt8(ascii: "*")):
-                return true
-            case (UInt8(ascii: "/"), UInt8(ascii: "/")) where prev2 != UInt8(ascii: ":"):
-                return true
+                return (true, hasAmbiguousKeyword)
+            case (UInt8(ascii: "/"), UInt8(ascii: "/")) where !inSchemeSlashes:
+                return (true, hasAmbiguousKeyword)
             default:
                 break
             }
-            prev2 = prev
             prev = byte
         }
+        return (false, false)
+    }
+
+    private static func startsWithBindingDeclaration(_ text: Substring) -> Bool {
+        guard let first = text.first, first.isLetter || first == "_" else { return false }
+        var index = text.index(after: text.startIndex)
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch.isLetter || ch.isNumber || ch == "_" {
+                index = text.index(after: index)
+            } else {
+                break
+            }
+        }
+        while index < text.endIndex && text[index].isWhitespace {
+            index = text.index(after: index)
+        }
+        guard index < text.endIndex else { return false }
+        let delimiter = text[index]
+        return delimiter == ":" || delimiter == "="
+    }
+
+    private static func startsWithKeywordOrBindingDeclaration(_ text: Substring) -> Bool {
+        let wordEnd = text.firstIndex(where: \.isWhitespace) ?? text.endIndex
+        guard wordEnd < text.endIndex else { return false }
+        let word = text[..<wordEnd]
+        if unambiguousCodeKeywords.contains(word) {
+            return true
+        }
+        if word == "let" || word == "var" {
+            let afterWord = trimmedSubstring(text[wordEnd...])
+            return startsWithBindingDeclaration(afterWord)
+        }
         return false
+    }
+
+    private static func hasSelfPrefix(_ text: Substring) -> Bool {
+        guard text.hasPrefix("self.") else { return false }
+        let afterDot = text.index(text.startIndex, offsetBy: 5)
+        guard afterDot < text.endIndex else { return false }
+        let ch = text[afterDot]
+        return ch.isLetter || ch == "_"
     }
 
     private static func sharedRowCount(
@@ -803,6 +892,10 @@ extension ScreenScene {
     }()
 
     private static func trimmedSubstring(_ text: String) -> Substring {
+        trimmedSubstring(text[...])
+    }
+
+    private static func trimmedSubstring(_ text: Substring) -> Substring {
         var start = text.startIndex
         while start < text.endIndex && text[start].isWhitespace {
             start = text.index(after: start)

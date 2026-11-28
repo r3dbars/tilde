@@ -1320,4 +1320,449 @@ struct ScreenSceneSplitViewTests {
         }
         #expect(ScreenScene.transcriptPaneBlocks(of: explorerSidebar + codePane) == explorerSidebar + codePane)
     }
+
+    // MARK: - Review round 5 regressions
+
+    private func editorBlocks(
+        _ lines: [String],
+        x0: Double,
+        pitch: Double = 0.026,
+        y0: Double = 0.08,
+        app: String = "com.example.codeeditor",
+        frame: ScreenScene.NormalizedRect = ScreenScene.NormalizedRect(x: 0.1, y: 0.05, width: 0.8, height: 0.9)
+    ) -> [ScreenScene.OCRBlock] {
+        var out: [ScreenScene.OCRBlock] = []
+        for (index, raw) in lines.enumerated() where !raw.isEmpty {
+            let indent = Double(raw.prefix(while: { $0 == " " }).count) * 0.008
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            out.append(
+                line(
+                    trimmed,
+                    x: x0 + indent,
+                    y: y0 + Double(index) * pitch,
+                    width: max(0.10, Double(trimmed.count) * 0.011),
+                    height: 0.02,
+                    app: app,
+                    frame: frame
+                )
+            )
+        }
+        return out
+    }
+
+    private func z1MixedSpeakerSensitiveFixture() -> [ScreenScene.OCRBlock] {
+        let frame = ScreenScene.NormalizedRect(x: 0.1, y: 0.05, width: 0.8, height: 0.9)
+        let longLine = "this is a fairly long line of ordinary paragraph prose about the weekend plans and errands"
+        let shortLine = "short wrapped tail line here ok"
+        var blocks: [ScreenScene.OCRBlock] = []
+        for i in 0..<34 {
+            let y = 0.04 + Double(i) * 0.024
+            let isLong = i.isMultiple(of: 2)
+            var text = isLong ? "\(longLine) \(i)" : "\(shortLine) \(i)"
+            if i == 33 { text = "and then her funeral is friday" }
+            blocks.append(line(text, x: 0.05, y: y, width: isLong ? 0.8 : 0.3, height: 0.02, frame: frame))
+        }
+        blocks.append(line("\(longLine) B1", x: 0.05, y: 0.90, width: 0.8, height: 0.02, frame: frame))
+        blocks.append(line("\(shortLine) B2", x: 0.05, y: 0.924, width: 0.3, height: 0.02, frame: frame))
+        return blocks
+    }
+
+    private func z2ParagraphSensitiveTailFixture() -> [ScreenScene.OCRBlock] {
+        let frame = ScreenScene.NormalizedRect(x: 0.1, y: 0.05, width: 0.8, height: 0.9)
+        let longLine = "this is a fairly long line of ordinary paragraph prose about the weekend plans and errands"
+        var blocks: [ScreenScene.OCRBlock] = []
+        for i in 0..<25 {
+            blocks.append(line("\(longLine) \(i)", x: 0.05, y: 0.04 + Double(i) * 0.024, width: 0.8, height: 0.02, frame: frame))
+        }
+        blocks.append(line("my dad passed away.", x: 0.05, y: 0.04 + 25 * 0.024, width: 0.2, height: 0.02, frame: frame))
+        blocks.append(line("Talk soon, call me when you can", x: 0.05, y: 0.75, width: 0.3, height: 0.02, frame: frame))
+        blocks.append(line("Love, Sam", x: 0.05, y: 0.80, width: 0.15, height: 0.02, frame: frame))
+        return blocks
+    }
+
+    @Test("Single-column mixed-speaker wrapped paragraphs preserve base-equivalent sensitivity (Z1 and Z2)")
+    func singleColumnMixedSpeakerParagraphsPreserveBaseSensitivity() {
+        let z1Blocks = z1MixedSpeakerSensitiveFixture()
+        let z1Base = ScreenScene.classifyBaseEquivalent(
+            blocks: z1Blocks,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        let z1Head = ScreenScene.classify(
+            blocks: z1Blocks,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(SensitiveScenePolicy.isSensitive(scene: z1Base))
+        #expect(SensitiveScenePolicy.isSensitive(scene: z1Head))
+        #expect(SensitiveScenePolicy.matchedCategory(scene: z1Head) == .bereavement)
+
+        let z2Blocks = z2ParagraphSensitiveTailFixture()
+        let z2Base = ScreenScene.classifyBaseEquivalent(
+            blocks: z2Blocks,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        let z2Head = ScreenScene.classify(
+            blocks: z2Blocks,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(SensitiveScenePolicy.isSensitive(scene: z2Base))
+        #expect(SensitiveScenePolicy.isSensitive(scene: z2Head))
+        #expect(SensitiveScenePolicy.matchedCategory(scene: z2Head) == .bereavement)
+    }
+
+    @Test("File explorer beside Python and Swift editors does not split (P1, P1c, P2, P3)")
+    func explorerBesidePythonAndSwiftEditorsDoesNotSplit() {
+        let frame = ScreenScene.NormalizedRect(x: 0.1, y: 0.05, width: 0.8, height: 0.9)
+        let ideApp = "com.example.codeeditor"
+        let explorer = (0..<25).map { i in
+            line("file_\(i).py", x: 0.02, y: 0.06 + Double(i) * 0.033, width: 0.12, height: 0.02, app: ideApp, frame: frame)
+        }
+
+        let pythonFile = [
+            "import os",
+            "import sys",
+            "import json",
+            "from pathlib import Path",
+            "",
+            "class Loader:",
+            "    \"\"\"Loads config files.\"\"\"",
+            "",
+            "    def __init__(self, root):",
+            "        self.root = root",
+            "",
+            "    def load(self, name):",
+            "        path = self.root / name",
+            "        with open(path) as fh:",
+            "            data = json.load(fh)",
+            "        return data",
+            "",
+            "    def names(self):",
+            "        return sorted(os.listdir(self.root))",
+            "",
+            "def main():",
+            "    loader = Loader(Path(sys.argv[1]))",
+            "    print(loader.names())",
+            "    return 0",
+        ]
+        // P1: pitch 0.026
+        let p1Blocks = explorer + editorBlocks(pythonFile, x0: 0.22, pitch: 0.026, y0: 0.08, app: ideApp, frame: frame)
+        #expect(ScreenScene.transcriptPaneBlocks(of: p1Blocks) == p1Blocks)
+        // P1c: half-offset pitch 0.0165
+        let p1cBlocks = explorer + editorBlocks(pythonFile, x0: 0.22, pitch: 0.0165, y0: 0.0685, app: ideApp, frame: frame)
+        #expect(ScreenScene.transcriptPaneBlocks(of: p1cBlocks) == p1cBlocks)
+
+        // P2: Python imports, type annotations, class/def/return self.name
+        let pythonImportsAndAnnotations = [
+            "import os",
+            "import sys",
+            "import json",
+            "import re",
+            "import time",
+            "import logging",
+            "",
+            "from typing import Any",
+            "",
+            "log = logging.getLogger(__name__)",
+            "",
+            "class Config:",
+            "    name: str",
+            "    path: str",
+            "    retries: int",
+            "",
+            "    def describe(self):",
+            "        return self.name",
+            "",
+            "class Runner:",
+            "    pass",
+        ]
+        let p2Blocks = explorer + editorBlocks(pythonImportsAndAnnotations, x0: 0.22, pitch: 0.026, y0: 0.08, app: ideApp, frame: frame)
+        #expect(ScreenScene.transcriptPaneBlocks(of: p2Blocks) == p2Blocks)
+
+        // P3: Swift file with braces dropped by OCR
+        let swiftWithoutBraces = [
+            "import Foundation",
+            "import SwiftUI",
+            "import Combine",
+            "",
+            "struct Settings: Codable",
+            "    public var name: String",
+            "    public var count: Int",
+            "    private let id: UUID",
+            "    internal var tags: [String]",
+            "",
+            "    public init(name: String, count: Int)",
+            "        self.name = name",
+            "        self.count = count",
+            "        self.id = UUID()",
+            "        self.tags = []",
+            "",
+            "    func describe() -> String",
+            "        return name",
+            "",
+            "enum Mode",
+            "    case fast",
+            "    case slow",
+        ]
+        let p3Blocks = explorer + editorBlocks(swiftWithoutBraces, x0: 0.22, pitch: 0.026, y0: 0.08, app: ideApp, frame: frame)
+        #expect(ScreenScene.transcriptPaneBlocks(of: p3Blocks) == p3Blocks)
+
+        // Unconditional `let`/`var` bindings with `:` or `=` mark code even
+        // when non-code lines outnumber them, while English "let me know..."
+        // in chat still splits cleanly.
+        let bindingCode = [
+            "let title: String",
+            "var count = 0",
+            "let enabled = true",
+            "title",
+            "count",
+            "enabled",
+            "done",
+            "ready",
+        ]
+        let bindingBlocks = explorer + editorBlocks(bindingCode, x0: 0.22, pitch: 0.04, y0: 0.12, app: ideApp, frame: frame)
+        #expect(ScreenScene.transcriptPaneBlocks(of: bindingBlocks) == bindingBlocks)
+
+        let chatSidebar = fullHeightMessagesSidebar(rows: 13, frame: frame)
+        let letEnglishChat = [
+            line("let me know if you want more", x: 0.35, y: 0.35, width: 0.26, height: 0.022, frame: frame),
+            line("let us grab lunch at noon", x: 0.72, y: 0.43, width: 0.24, height: 0.022, frame: frame),
+            line("let him bring the snacks", x: 0.35, y: 0.51, width: 0.24, height: 0.022, frame: frame),
+            line("sounds good!", x: 0.78, y: 0.59, width: 0.16, height: 0.022, frame: frame),
+            line("iMessage", x: 0.36, y: 0.95, width: 0.10, height: 0.022, frame: frame),
+        ]
+        #expect(ScreenScene.transcriptPaneBlocks(of: chatSidebar + letEnglishChat).count == letEnglishChat.count)
+    }
+
+    @Test("file:/// URLs in chat bubbles are not treated as // code comments (U4)")
+    func fileSchemeURLsInChatBubblesStillSplit() {
+        let frame = ScreenScene.NormalizedRect(x: 0.1, y: 0.05, width: 0.8, height: 0.9)
+        let sidebarBlocks = fullHeightMessagesSidebar(rows: 13, frame: frame)
+        let compose = line("iMessage", x: 0.36, y: 0.95, width: 0.10, height: 0.022, frame: frame)
+
+        // U4: 3 bubbles with a file:/// URL
+        let u4Pane = [
+            line("open file:///example/project/notes.txt", x: 0.35, y: 0.60, width: 0.28, height: 0.022, frame: frame),
+            line("ok cool", x: 0.80, y: 0.67, width: 0.12, height: 0.022, frame: frame),
+            line("thanks", x: 0.35, y: 0.74, width: 0.12, height: 0.022, frame: frame),
+            compose,
+        ]
+        #expect(ScreenScene.transcriptPaneBlocks(of: sidebarBlocks + u4Pane).count == u4Pane.count)
+        let u4Scene = ScreenScene.classify(
+            blocks: sidebarBlocks + u4Pane,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(u4Scene.mode == .replying)
+        #expect(u4Scene.conversationTurns.map(\.text) == [
+            "open file:///example/project/notes.txt",
+            "ok cool",
+            "thanks",
+        ])
+
+        // 2-bubble thread with a file:/// URL (1 of 2 bubbles would trip >=50%
+        // code detection if "file:///" were misread as a "//" comment).
+        let u4TwoBubblePane = [
+            line("open file:///example/project/notes.txt", x: 0.35, y: 0.68, width: 0.28, height: 0.022, frame: frame),
+            line("ok cool", x: 0.80, y: 0.76, width: 0.12, height: 0.022, frame: frame),
+            compose,
+        ]
+        #expect(ScreenScene.transcriptPaneBlocks(of: sidebarBlocks + u4TwoBubblePane).count == u4TwoBubblePane.count)
+
+        // A real "//" comment later on the same line after "file:///" is still code.
+        let ideApp = "com.example.codeeditor"
+        let explorer = (0..<25).map { i in
+            line("file_\(i).swift", x: 0.02, y: 0.06 + Double(i) * 0.033, width: 0.12, height: 0.02, app: ideApp, frame: frame)
+        }
+        let commentPane = [
+            "file:///example/a.txt // local fixture",
+            "file:///example/b.txt // second fixture",
+            "plain text line one",
+            "plain text line two",
+        ]
+        let commentBlocks = explorer + editorBlocks(commentPane, x0: 0.22, pitch: 0.05, y0: 0.20, app: ideApp, frame: frame)
+        #expect(ScreenScene.transcriptPaneBlocks(of: commentBlocks) == commentBlocks)
+    }
+
+    @Test("Sensitivity invariant: whenever base-equivalent classification is sensitive, HEAD classification is also sensitive")
+    func sensitivityNeverWeakerThanBaseAcrossAllSceneFixtures() {
+        struct Fixture {
+            let name: String
+            let blocks: [ScreenScene.OCRBlock]
+            let app: String?
+            let windowID: UInt32?
+            let fieldText: String
+        }
+
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        let nonFullWindow = ScreenScene.NormalizedRect(x: 0.1, y: 0.05, width: 0.8, height: 0.9)
+        let docApp = "com.example.docviewer"
+        let docWindow = ScreenScene.NormalizedRect(x: 0.0, y: 0.0, width: 0.3, height: 1.0)
+        let sensitiveOtherWindow = ScreenScene.OCRBlock(
+            text: "the memorial service meeting is at noon, she passed away",
+            boundingBox: ScreenScene.NormalizedRect(x: 0.01, y: 0.5, width: 0.25, height: 0.02),
+            windowOwnerBundleID: docApp,
+            windowIdentifier: 9,
+            windowTitle: "Notes",
+            windowFrame: docWindow
+        )
+
+        let fullSidebar = fullHeightMessagesSidebar(rows: 13, frame: fullWindow)
+        let sensitiveSidebar = fullHeightMessagesSidebar(rows: 13, sensitiveRow: 4, frame: fullWindow)
+        let wrappedSensitiveSidebar = fullHeightMessagesSidebar(rows: 13, wrappedSensitiveRow: 3, frame: fullWindow)
+        let compose = line("iMessage", x: 0.36, y: 0.95, width: 0.10, frame: fullWindow)
+
+        let sparseTranscript = [
+            line("are we still on for dinner tonight?", x: 0.34, y: 0.55, width: 0.28, frame: fullWindow),
+            line("yes! 7pm at the usual place", x: 0.70, y: 0.63, width: 0.25, frame: fullWindow),
+            line("perfect, should I book a table for 7?", x: 0.34, y: 0.71, width: 0.28, frame: fullWindow),
+        ]
+
+        let singleSensitiveChat = [
+            line("Mom", x: 0.03, y: 0.02, width: 0.10, frame: fullWindow),
+            line("FaceTime", x: 0.85, y: 0.02, width: 0.12, frame: fullWindow),
+            line("funeral is friday", x: 0.03, y: 0.15, width: 0.22, frame: fullWindow),
+            line("ok", x: 0.86, y: 0.22, width: 0.05, frame: fullWindow),
+            line("can you drive?", x: 0.03, y: 0.30, width: 0.20, frame: fullWindow),
+            line("yes I can drive", x: 0.72, y: 0.38, width: 0.23, frame: fullWindow),
+            line("Type a message", x: 0.03, y: 0.95, width: 0.20, frame: fullWindow),
+            line("Send", x: 0.90, y: 0.95, width: 0.06, frame: fullWindow),
+        ]
+
+        let reactionSensitiveSingleColumn = [
+            line("hey checking in on you", x: 0.04, y: 0.30, width: 0.30, frame: fullWindow),
+            line("thanks for reaching out", x: 0.65, y: 0.45, width: 0.30, frame: fullWindow),
+            line("Loved “so sorry, the funeral is friday”", x: 0.04, y: 0.60, width: 0.40, frame: fullWindow),
+        ]
+
+        var reactionSensitiveSplitPane: [ScreenScene.OCRBlock] = []
+        for i in 0..<8 {
+            let y = 0.20 + Double(i) * 0.07
+            if i.isMultiple(of: 2) {
+                reactionSensitiveSplitPane.append(line("incoming message number \(i) here", x: 0.35, y: y, width: 0.26, frame: fullWindow))
+            } else {
+                reactionSensitiveSplitPane.append(line("my reply number \(i) ok", x: 0.72, y: y, width: 0.24, frame: fullWindow))
+            }
+        }
+        reactionSensitiveSplitPane.append(line("Loved “so sorry, the funeral is friday”", x: 0.35, y: 0.85, width: 0.30, frame: fullWindow))
+        reactionSensitiveSplitPane.append(compose)
+
+        let chromeOnlyPane = [
+            line("Today 9:41 AM", x: 0.55, y: 0.30, width: 0.15, frame: fullWindow),
+            line("Loved “see you soon”", x: 0.35, y: 0.50, width: 0.22, frame: fullWindow),
+            line("Liked “ok then”", x: 0.35, y: 0.60, width: 0.22, frame: fullWindow),
+            compose,
+        ]
+
+        let narrowSidebar = (0..<14).map { i in
+            line("chan\(i)", x: 0.05, y: 0.10 + Double(i) * 0.055, width: 0.06, height: 0.02, app: "com.example.guildchat", frame: nonFullWindow)
+        }
+        let r1Blocks = narrowSidebar + [
+            line("hey can we reschedule the meeting with grandma", x: 0.30, y: 0.43, width: 0.40, height: 0.02, app: "com.example.guildchat", frame: nonFullWindow),
+        ]
+        var r2Blocks = narrowSidebar
+        for i in 0..<6 {
+            let text = i.isMultiple(of: 2) ? "ok sure \(i)" : "lol yes \(i)"
+            let x = i.isMultiple(of: 2) ? 0.30 : 0.85
+            r2Blocks.append(line(text, x: x, y: 0.10 + Double(i) * 0.11, width: 0.10, height: 0.02, app: "com.example.guildchat", frame: nonFullWindow))
+        }
+
+        let draft = "I can't saturday, I have to go to a funeral"
+        let composeDraftChat = [
+            line("hey are you free saturday?", x: 0.03, y: 0.20, width: 0.30, frame: fullWindow),
+            line("probably, what's up", x: 0.72, y: 0.28, width: 0.25, frame: fullWindow),
+            line("want to help me move?", x: 0.03, y: 0.36, width: 0.28, frame: fullWindow),
+            line(draft, x: 0.03, y: 0.93, width: 0.45, frame: fullWindow),
+        ]
+
+        var bottomRowSensitiveSidebar: [ScreenScene.OCRBlock] = []
+        for i in 0..<13 {
+            let y = 0.10 + Double(i) * 0.065
+            bottomRowSensitiveSidebar.append(line("Contact \(i)", x: 0.06, y: y, width: 0.12, height: 0.018, frame: fullWindow))
+            bottomRowSensitiveSidebar.append(line("9:0\(i % 10) AM", x: 0.25, y: y, width: 0.05, height: 0.018, frame: fullWindow))
+            let preview = (i == 12) ? "my dad passed away" : "see you later \(i)"
+            bottomRowSensitiveSidebar.append(line(preview, x: 0.06, y: y + 0.02, width: 0.24, height: 0.018, frame: fullWindow))
+            bottomRowSensitiveSidebar.append(line("ok sounds good to me then", x: 0.06, y: y + 0.04, width: 0.22, height: 0.018, frame: fullWindow))
+        }
+
+        let newThreadHeader = [
+            line("iMessage", x: 0.57, y: 0.38, width: 0.08, height: 0.016, frame: fullWindow),
+            line("Today 9:41 AM", x: 0.55, y: 0.41, width: 0.12, height: 0.016, frame: fullWindow),
+        ]
+
+        let u3Pane = [
+            line("return it tmrw?", x: 0.35, y: 0.30, width: 0.16, height: 0.022, frame: fullWindow),
+            line("class got cancelled lol", x: 0.75, y: 0.38, width: 0.20, height: 0.022, frame: fullWindow),
+            line("import fees were wild", x: 0.35, y: 0.46, width: 0.20, height: 0.022, frame: fullWindow),
+            line("public pool opens at 9", x: 0.75, y: 0.54, width: 0.20, height: 0.022, frame: fullWindow),
+            line("see https://pool.example.com", x: 0.35, y: 0.62, width: 0.25, height: 0.022, frame: fullWindow),
+            line("ok sounds good", x: 0.75, y: 0.70, width: 0.18, height: 0.022, frame: fullWindow),
+            compose,
+        ]
+
+        let u4Pane = [
+            line("open file:///example/project/notes.txt", x: 0.35, y: 0.60, width: 0.28, height: 0.022, frame: fullWindow),
+            line("ok cool", x: 0.80, y: 0.67, width: 0.12, height: 0.022, frame: fullWindow),
+            line("thanks", x: 0.35, y: 0.74, width: 0.12, height: 0.022, frame: fullWindow),
+            compose,
+        ]
+
+        let fixtures: [Fixture] = [
+            Fixture(name: "standard split messages", blocks: sidebar + transcript, app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "dropped sidebar sensitive", blocks: sidebar + [line("funeral is friday", x: 0.08, y: 0.68, width: 0.18)] + transcript, app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "single-column sensitive chat", blocks: singleSensitiveChat, app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "sparse transcript", blocks: fullSidebar + sparseTranscript, app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "wrapped sensitive sidebar", blocks: wrappedSensitiveSidebar + sparseTranscript, app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "sensitive reaction single column", blocks: reactionSensitiveSingleColumn, app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "sensitive reaction split pane", blocks: fullSidebar + reactionSensitiveSplitPane, app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "sensitive sidebar chrome-only pane", blocks: sensitiveSidebar + chromeOnlyPane, app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "sensitive sidebar 1-bubble pane", blocks: sensitiveSidebar + [line("are you coming tonight?", x: 0.35, y: 0.70, width: 0.24, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "bottom sidebar sensitive empty field", blocks: bottomRowSensitiveSidebar + sparseTranscript + [compose], app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "bottom sidebar sensitive typed field", blocks: bottomRowSensitiveSidebar + sparseTranscript + [line("heading out now see ya", x: 0.36, y: 0.89, width: 0.20, frame: fullWindow)], app: messages, windowID: 42, fieldText: "heading out now see ya"),
+            Fixture(name: "N1s new thread sidebar sensitive", blocks: sensitiveSidebar + newThreadHeader + [line("hey are you free saturday", x: 0.35, y: 0.47, width: 0.22, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "N1p new thread bubble sensitive", blocks: fullSidebar + newThreadHeader + [line("so sorry, the funeral is friday", x: 0.35, y: 0.47, width: 0.25, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "N1r new thread reaction sensitive", blocks: fullSidebar + newThreadHeader + [line("hey are you free saturday", x: 0.35, y: 0.47, width: 0.22, frame: fullWindow), line("Loved “the funeral is friday”", x: 0.35, y: 0.55, width: 0.25, frame: fullWindow), compose], app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "R1 sparse no other window", blocks: r1Blocks, app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting"),
+            Fixture(name: "R1b sparse other-window sensitive", blocks: r1Blocks + [sensitiveOtherWindow], app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting"),
+            Fixture(name: "R2 narrow bubbles no other window", blocks: r2Blocks, app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting"),
+            Fixture(name: "R2b narrow bubbles other-window sensitive", blocks: r2Blocks + [sensitiveOtherWindow], app: "com.example.guildchat", windowID: 42, fieldText: "sure, the meeting"),
+            Fixture(name: "compose draft funeral", blocks: composeDraftChat, app: messages, windowID: 42, fieldText: draft),
+            Fixture(name: "U3 keyword chat", blocks: fullSidebar + u3Pane, app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "U4 file url chat", blocks: fullSidebar + u4Pane, app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "Z1 mixed-speaker paragraph sensitive tail", blocks: z1MixedSpeakerSensitiveFixture(), app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "Z2 long paragraph short sensitive last line", blocks: z2ParagraphSensitiveTailFixture(), app: messages, windowID: 42, fieldText: ""),
+            Fixture(name: "nil frontmost bundle", blocks: singleSensitiveChat, app: nil, windowID: nil, fieldText: ""),
+        ]
+
+        var baseSensitiveCount = 0
+        for fixture in fixtures {
+            let baseScene = ScreenScene.classifyBaseEquivalent(
+                blocks: fixture.blocks,
+                frontmostBundleID: fixture.app,
+                targetWindowIdentifier: fixture.windowID,
+                fieldText: fixture.fieldText
+            )
+            let headScene = ScreenScene.classify(
+                blocks: fixture.blocks,
+                frontmostBundleID: fixture.app,
+                targetWindowIdentifier: fixture.windowID,
+                fieldText: fixture.fieldText
+            )
+            if SensitiveScenePolicy.isSensitive(scene: baseScene) {
+                baseSensitiveCount += 1
+                #expect(
+                    SensitiveScenePolicy.isSensitive(scene: headScene),
+                    "HEAD weakened sensitivity vs base on fixture '\(fixture.name)'"
+                )
+            }
+        }
+        #expect(baseSensitiveCount >= 12)
+    }
 }
