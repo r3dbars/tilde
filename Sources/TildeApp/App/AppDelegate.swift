@@ -223,6 +223,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         replyLabOutcomeRecorder: launchMode == .production
             ? Self.replyLabOutcomeRecorder
             : nil,
+        replyLabAttemptRecorder: launchMode == .production
+            ? Self.replyLabAttemptRecorder
+            : nil,
+        replyLabMessageRecorder: launchMode == .production
+            ? Self.replyLabMessageRecorder
+            : nil,
         replyLabGate: launchMode == .production
             ? Self.replyLabGate
             : nil,
@@ -254,6 +260,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) async {
         await ReplyLabStore.shared.recordOutcome(
             event,
+            expectedGeneration: expectedGeneration
+        )
+    }
+
+    @Sendable private nonisolated static func replyLabAttemptRecorder(
+        _ record: ReplyLabAttemptRecord,
+        expectedGeneration: UInt64?
+    ) async {
+        await ReplyLabStore.shared.recordAttempt(
+            record,
+            expectedGeneration: expectedGeneration
+        )
+    }
+
+    @Sendable private nonisolated static func replyLabMessageRecorder(
+        _ event: ReplyOutcomeEvent,
+        scene: ScreenScene.Scene?,
+        expectedGeneration: UInt64?
+    ) async {
+        await ReplyLabStore.shared.recordMessage(
+            event,
+            scene: scene,
             expectedGeneration: expectedGeneration
         )
     }

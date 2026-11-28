@@ -242,10 +242,27 @@ final class GhostInputController: IMKInputController {
 
     private struct PendingReplyLabSend {
         let generation: Int
-        let replyID: String
+        /// The cloud reply this send answers, when one was shown in this
+        /// field within the outcome window; `nil` for any other message.
+        let replyID: String?
         let bundleIdentifier: String
         let snapshot: String
+        let linkedReplyIDs: [String]
+        let messageStartedAt: Date?
     }
+
+    /// The Tier-1 local suggestion currently on screen (or last shown), for
+    /// Reply Lab v2. `replyID` is the opportunity UUID the request carried.
+    private struct ActiveLocalReply: Equatable {
+        let replyID: String
+        let shownAt: Date
+    }
+
+    private var activeLocalReply: ActiveLocalReply?
+    /// Replies (cloud or local) accepted while writing the current message,
+    /// linked to its `.message` event; reset on every field boundary.
+    private var messageAcceptedReplyIDs: [String] = []
+    private var messageStartedAt: Date?
 
     /// The cloud reply currently on screen (or last shown in this field), for
     /// the owner-approved Reply Lab answer key. `replyID` is the random
@@ -446,10 +463,10 @@ final class GhostInputController: IMKInputController {
 
         case 53: // Escape dismisses only when something is visible.
             let wasVisible = state.isVisible
-            let dismissedCloudReply = wasVisible && isCloudReplyVisible
+            let dismissedReply = wasVisible ? visibleReplyLabReply : nil
             dismiss(client)
-            if dismissedCloudReply, let reply = activeCloudReply {
-                reportCloudReplyOutcome(.dismissed, replyID: reply.replyID)
+            if let dismissedReply {
+                reportCloudReplyOutcome(.dismissed, replyID: dismissedReply.replyID, shownAt: dismissedReply.shownAt)
             }
             if wasVisible {
                 GhostOutcomeLedger.noteDismissed()
@@ -495,14 +512,15 @@ final class GhostInputController: IMKInputController {
                 policy: Self.flowReveal
             )
             let wasVisible = state.isVisible
-            let cloudReplyWasVisible = wasVisible && isCloudReplyVisible
+            let replyWasVisible = wasVisible ? visibleReplyLabReply : nil
+            if messageStartedAt == nil, ServedConfiguration.replyLabEnabled { messageStartedAt = Date() }
             let effects = state.reduce(.type(grapheme, current: current, advanced: advanced))
             // Typed past rather than through: the reducer only reschedules
             // when the key did not follow the ghost. Noted before `apply`,
             // so the request this key schedules already sees the cooldown.
             if wasVisible, !state.isVisible, effects.contains(.schedule(afterTyping: grapheme)) {
-                if cloudReplyWasVisible, let reply = activeCloudReply {
-                    reportCloudReplyOutcome(.typedPast, replyID: reply.replyID)
+                if let reply = replyWasVisible {
+                    reportCloudReplyOutcome(.typedPast, replyID: reply.replyID, shownAt: reply.shownAt)
                 }
                 let shownAt = ghostShownAtUptime ?? keyUptime
                 refractory.noteGhostClosed(
@@ -579,6 +597,7 @@ final class GhostInputController: IMKInputController {
         replyLabFieldGeneration &+= 1
         clearActiveCloudReply()
         cancelPendingReplyLabSend()
+        resetReplyLabMessage()
         lastObservedBundleIdentifier = nil
         screenMemoryTypingTask?.cancel()
         screenMemoryTypingTask = nil
@@ -715,30 +734,40 @@ final class GhostInputController: IMKInputController {
     private func noteCommitKey(_ client: IMKTextInput, sends: Bool = true) {
         var scheduledReplyLabGeneration: Int?
         if ServedConfiguration.replyLabEnabled {
-            if sends, let reply = activeCloudReply {
+            if sends {
                 if IsSecureEventInputEnabled() {
                     handleReplyLabSecureInputStop()
                 } else {
                     let currentBundle = client.bundleIdentifier() ?? ""
                     noteObservedBundle(currentBundle)
-                    if !Self.matchesActiveCloudReplyField(
-                        replyBundle: reply.bundleIdentifier,
-                        replyFieldGeneration: reply.fieldGeneration,
-                        currentBundle: currentBundle,
-                        currentFieldGeneration: replyLabFieldGeneration
-                    ) {
-                        clearActiveCloudReply()
-                    } else if Date().timeIntervalSince(reply.shownAt) < Self.cloudReplyOutcomeWindowSeconds,
-                              !Self.isOutcomeExcluded(bundleIdentifier: reply.bundleIdentifier),
-                              let snapshot = readableReplyLabContextBeforeCaret(client),
-                              !snapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    var cloudReplyID: String?
+                    if let reply = activeCloudReply {
+                        if !Self.matchesActiveCloudReplyField(
+                            replyBundle: reply.bundleIdentifier,
+                            replyFieldGeneration: reply.fieldGeneration,
+                            currentBundle: currentBundle,
+                            currentFieldGeneration: replyLabFieldGeneration
+                        ) {
+                            clearActiveCloudReply()
+                        } else if Date().timeIntervalSince(reply.shownAt) < Self.cloudReplyOutcomeWindowSeconds {
+                            cloudReplyID = reply.replyID
+                        }
+                    }
+                    // Every plain-Return send is a `.message` candidate (Reply
+                    // Lab v2), confirmed only once the field clears.
+                    if !currentBundle.isEmpty,
+                       !Self.isOutcomeExcluded(bundleIdentifier: currentBundle),
+                       let snapshot = readableReplyLabContextBeforeCaret(client),
+                       !snapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         replyLabSendGeneration &+= 1
                         let generation = replyLabSendGeneration
                         pendingReplyLabSend = PendingReplyLabSend(
                             generation: generation,
-                            replyID: reply.replyID,
-                            bundleIdentifier: reply.bundleIdentifier,
-                            snapshot: snapshot
+                            replyID: cloudReplyID,
+                            bundleIdentifier: currentBundle,
+                            snapshot: snapshot,
+                            linkedReplyIDs: messageAcceptedReplyIDs,
+                            messageStartedAt: messageStartedAt
                         )
                         scheduledReplyLabGeneration = generation
                     }
@@ -747,6 +776,7 @@ final class GhostInputController: IMKInputController {
         } else {
             clearActiveCloudReply()
             cancelPendingReplyLabSend()
+            resetReplyLabMessage()
         }
         refractory.reset()
         let ledgerGeneration = GhostOutcomeLedger.noteCommitKey(readWindow: { [self] in
@@ -824,10 +854,22 @@ final class GhostInputController: IMKInputController {
         ) {
         case .send:
             cancelPendingReplyLabSend()
-            if activeCloudReply?.replyID == pending.replyID {
-                activeCloudReply = nil
+            if let replyID = pending.replyID {
+                let shownAt = activeCloudReply?.replyID == replyID ? activeCloudReply?.shownAt : nil
+                if activeCloudReply?.replyID == replyID {
+                    activeCloudReply = nil
+                }
+                reportCloudReplyOutcome(.sent, replyID: replyID, sentText: pending.snapshot, shownAt: shownAt)
             }
-            reportCloudReplyOutcome(.sent, replyID: pending.replyID, sentText: pending.snapshot)
+            reportCloudReplyOutcome(
+                .message,
+                replyID: UUID().uuidString,
+                sentText: pending.snapshot,
+                shownAt: pending.messageStartedAt,
+                app: pending.bundleIdentifier,
+                linkedReplyIDs: pending.linkedReplyIDs
+            )
+            resetReplyLabMessage()
         case .wait:
             break
         case .drop:
@@ -847,12 +889,14 @@ final class GhostInputController: IMKInputController {
     private func bumpReplyLabFieldGeneration() {
         replyLabFieldGeneration &+= 1
         clearActiveCloudReply()
+        resetReplyLabMessage()
     }
 
     private func handleReplyLabSecureInputStop() {
         replyLabFieldGeneration &+= 1
         clearActiveCloudReply()
         cancelPendingReplyLabSend()
+        resetReplyLabMessage()
         lastObservedBundleIdentifier = nil
     }
 
@@ -865,6 +909,7 @@ final class GhostInputController: IMKInputController {
             replyLabFieldGeneration &+= 1
             clearActiveCloudReply()
             cancelPendingReplyLabSend()
+            resetReplyLabMessage()
         }
         lastObservedBundleIdentifier = bundle
     }
@@ -952,6 +997,7 @@ final class GhostInputController: IMKInputController {
             open.ticket == state.visibleTicket ? open : nil
         }
         if answered != nil { openOpportunity = nil }
+        noteReplyLabLocalShown(answeredID: answered?.id, source: provenance.source)
         GhostOutcomeLedger.noteShown(
             opportunityID: answered?.id,
             sessionIdentifier: suggestionSessionIdentifier,
@@ -965,6 +1011,20 @@ final class GhostInputController: IMKInputController {
             receipt: provenance.receipt,
             typingSpeed: Self.cadence.speedBucket
         )
+    }
+
+    /// Starts tracking a Tier-1 local suggestion for Reply Lab when the shown
+    /// ghost answers the opportunity whose UUID the request carried. Cloud
+    /// replies are tracked by `finalizeCloudReplyPresentation` instead.
+    private func noteReplyLabLocalShown(answeredID: UUID?, source: TextFreeCandidateSource) {
+        guard ServedConfiguration.replyLabEnabled,
+              source != .cloudPause,
+              let answeredID else {
+            activeLocalReply = nil
+            return
+        }
+        activeLocalReply = ActiveLocalReply(replyID: answeredID.uuidString, shownAt: Date())
+        reportCloudReplyOutcome(.shown, replyID: answeredID.uuidString)
     }
 
     /// Whether a model request may go out from `context`, and the boundary
@@ -1207,7 +1267,7 @@ final class GhostInputController: IMKInputController {
             return false
         }
         let match = matchingVisibleState(for: client)
-        let cloudReplyWasVisible = isCloudReplyVisible
+        let replyWasVisible = visibleReplyLabReply
         cancelPendingWork(preservingSpeculativeChain: true)
         let effects = state.reduce(.acceptNextWord(
             current: match?.ticket,
@@ -1232,8 +1292,14 @@ final class GhostInputController: IMKInputController {
             observation: observation
         )
         GhostStats.recordAccepted(accepted)
-        if cloudReplyWasVisible, let reply = activeCloudReply {
-            reportCloudReplyOutcome(.acceptedWord, replyID: reply.replyID, acceptedCharacters: accepted.count)
+        if let reply = replyWasVisible {
+            reportCloudReplyOutcome(
+                .acceptedWord,
+                replyID: reply.replyID,
+                acceptedCharacters: accepted.count,
+                shownAt: reply.shownAt
+            )
+            noteReplyLabAccepted(reply.replyID)
         }
         GhostOutcomeLedger.noteAccepted(
             accepted,
@@ -1670,7 +1736,7 @@ final class GhostInputController: IMKInputController {
             return false
         }
         let match = matchingVisibleState(for: client)
-        let cloudReplyWasVisible = isCloudReplyVisible
+        let replyWasVisible = visibleReplyLabReply
         cancelPendingWork(preservingSpeculativeChain: true)
         let effects = state.reduce(.acceptAll(
             current: match?.ticket,
@@ -1694,8 +1760,14 @@ final class GhostInputController: IMKInputController {
             observation: observation
         )
         GhostStats.recordAccepted(accepted)
-        if cloudReplyWasVisible, let reply = activeCloudReply {
-            reportCloudReplyOutcome(.acceptedAll, replyID: reply.replyID, acceptedCharacters: accepted.count)
+        if let reply = replyWasVisible {
+            reportCloudReplyOutcome(
+                .acceptedAll,
+                replyID: reply.replyID,
+                acceptedCharacters: accepted.count,
+                shownAt: reply.shownAt
+            )
+            noteReplyLabAccepted(reply.replyID)
         }
         GhostOutcomeLedger.noteAccepted(
             accepted,
@@ -2904,6 +2976,9 @@ final class GhostInputController: IMKInputController {
 
     var activeCloudReplyIDForTesting: String? { activeCloudReply?.replyID }
     var hasPendingReplyLabSendForTesting: Bool { pendingReplyLabSend != nil }
+    var pendingReplyLabSendReplyIDForTesting: String? { pendingReplyLabSend?.replyID }
+    var activeLocalReplyIDForTesting: String? { activeLocalReply?.replyID }
+    var messageAcceptedReplyIDsForTesting: [String] { messageAcceptedReplyIDs }
     var replyLabFieldGenerationForTesting: Int { replyLabFieldGeneration }
     var fallbackOwnerForTesting: FallbackOwner? { fallbackOwner }
 
@@ -2938,6 +3013,48 @@ final class GhostInputController: IMKInputController {
             && presentedProvenance?.provenance.source == .cloudPause
     }
 
+    /// True while the visible ghost is a Tier-1 local suggestion Reply Lab
+    /// is tracking.
+    private var isLocalReplyVisible: Bool {
+        state.isVisible
+            && activeLocalReply != nil
+            && presentedProvenance?.provenance.source != .cloudPause
+    }
+
+    /// The reply (cloud or local) on screen right now, if Reply Lab tracks it.
+    private var visibleReplyLabReply: (replyID: String, shownAt: Date)? {
+        if isCloudReplyVisible, let reply = activeCloudReply {
+            return (reply.replyID, reply.shownAt)
+        }
+        if isLocalReplyVisible, let reply = activeLocalReply {
+            return (reply.replyID, reply.shownAt)
+        }
+        return nil
+    }
+
+    static func latencyMilliseconds(since shownAt: Date, now: Date = Date()) -> Int {
+        max(0, Int((now.timeIntervalSince(shownAt) * 1_000).rounded()))
+    }
+
+    private func noteReplyLabAccepted(_ replyID: String) {
+        guard ServedConfiguration.replyLabEnabled else { return }
+        if messageStartedAt == nil { messageStartedAt = Date() }
+        if !messageAcceptedReplyIDs.contains(replyID) {
+            messageAcceptedReplyIDs.append(replyID)
+            if messageAcceptedReplyIDs.count > ReplyOutcomeEvent.maximumLinkedReplyIDs {
+                messageAcceptedReplyIDs.removeFirst(
+                    messageAcceptedReplyIDs.count - ReplyOutcomeEvent.maximumLinkedReplyIDs
+                )
+            }
+        }
+    }
+
+    private func resetReplyLabMessage() {
+        activeLocalReply = nil
+        messageAcceptedReplyIDs = []
+        messageStartedAt = nil
+    }
+
     static func shouldReportCloudReplyOutcome(
         replyLabEnabled: Bool,
         isSecureInput: Bool
@@ -2949,7 +3066,10 @@ final class GhostInputController: IMKInputController {
         _ kind: ReplyOutcomeEvent.Kind,
         replyID: String,
         acceptedCharacters: Int? = nil,
-        sentText: String? = nil
+        sentText: String? = nil,
+        shownAt: Date? = nil,
+        app: String? = nil,
+        linkedReplyIDs: [String]? = nil
     ) {
         guard Self.shouldReportCloudReplyOutcome(
             replyLabEnabled: ServedConfiguration.replyLabEnabled,
@@ -2959,7 +3079,10 @@ final class GhostInputController: IMKInputController {
             replyID: replyID,
             kind: kind,
             acceptedCharacters: acceptedCharacters,
-            sentText: sentText
+            sentText: sentText,
+            latencyMilliseconds: kind == .shown ? nil : shownAt.map { Self.latencyMilliseconds(since: $0) },
+            app: app,
+            linkedReplyIDs: linkedReplyIDs
         )
         guard event.isValid else { return }
         if let onReplyLabOutcomeForTesting {

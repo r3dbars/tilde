@@ -114,12 +114,14 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     }
 }
 
-/// What the writer did with one served cloud reply, keyed by the random
-/// `replyID` the keyboard minted as the request's `opportunityID`. Feeds the
-/// owner-approved, local-only Reply Lab answer key; never sent off-device.
+/// What the writer did with one served reply (Tier-2 cloud or Tier-1 local),
+/// keyed by the random `replyID` the keyboard minted as the request's
+/// `opportunityID`, plus `.message`: one message the writer actually sent,
+/// with or without help. Feeds the owner-approved, local-only Reply Lab answer
+/// key; never sent off-device.
 public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
-        /// The served cloud reply actually became visible on screen.
+        /// The served reply actually became visible on screen.
         case shown
         /// Tab accepted the next word.
         case acceptedWord = "accepted-word"
@@ -129,29 +131,58 @@ public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
         case dismissed
         /// The writer typed something other than the reply.
         case typedPast = "typed-past"
-        /// The writer pressed a send/commit key; `sentText` is the field as
-        /// it stood just before the host handled that key.
+        /// The writer sent a message after a cloud reply was shown; `sentText`
+        /// is the field as it stood just before the host handled Return.
         case sent
+        /// The writer sent a message (confirmed by the field clearing after a
+        /// plain Return), whether or not any suggestion helped. `replyID` is a
+        /// fresh message ID; `linkedReplyIDs` names the replies accepted while
+        /// writing it, and `app` the host it was sent from.
+        case message
     }
 
     public static let maximumAcceptedCharacters = 2_000
     public static let maximumSentCharacters = 2_000
+    public static let maximumLinkedReplyIDs = 32
+    public static let maximumLatencyMilliseconds = 3_600_000
 
     public let replyID: String
     public let kind: Kind
     public let acceptedCharacters: Int?
     public let sentText: String?
+    /// Milliseconds since the reply first became visible (outcome kinds other
+    /// than `.shown`), or since the message started (`.message`).
+    public let latencyMilliseconds: Int?
+    /// `.message` only: the host app the message was sent from.
+    public let app: String?
+    /// `.message` only: replies accepted (word or all) while writing it.
+    public let linkedReplyIDs: [String]?
 
-    public init(replyID: String, kind: Kind, acceptedCharacters: Int? = nil, sentText: String? = nil) {
+    public init(
+        replyID: String,
+        kind: Kind,
+        acceptedCharacters: Int? = nil,
+        sentText: String? = nil,
+        latencyMilliseconds: Int? = nil,
+        app: String? = nil,
+        linkedReplyIDs: [String]? = nil
+    ) {
         self.replyID = replyID
         self.kind = kind
         self.acceptedCharacters = acceptedCharacters
         self.sentText = sentText.map { String($0.suffix(Self.maximumSentCharacters)) }
+        self.latencyMilliseconds = latencyMilliseconds.map {
+            min(max(0, $0), Self.maximumLatencyMilliseconds)
+        }
+        self.app = app
+        self.linkedReplyIDs = linkedReplyIDs.map { Array($0.suffix(Self.maximumLinkedReplyIDs)) }
     }
 
-    /// Wire validity: a UUID reply id, accepted count only on accept events
-    /// (0...2_000), and non-empty sent text required on `.sent` and forbidden
-    /// everywhere else.
+    /// Wire validity: a UUID reply id; accepted count only on accept events
+    /// (0...2_000); non-empty sent text required on `.sent`/`.message` and
+    /// forbidden everywhere else; `app` and `linkedReplyIDs` only on
+    /// `.message` (a valid bundle identifier and at most 32 UUIDs); latency
+    /// within 0...3_600_000 and never on `.shown`.
     public var isValid: Bool {
         guard UUID(uuidString: replyID) != nil else { return false }
         if let acceptedCharacters {
@@ -161,13 +192,31 @@ public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
                 return false
             }
         }
-        if kind == .sent {
+        if kind == .sent || kind == .message {
             guard let sentText,
                   !sentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   sentText.count <= Self.maximumSentCharacters else {
                 return false
             }
         } else if sentText != nil {
+            return false
+        }
+        if let latencyMilliseconds {
+            guard kind != .shown,
+                  latencyMilliseconds >= 0,
+                  latencyMilliseconds <= Self.maximumLatencyMilliseconds else {
+                return false
+            }
+        }
+        if kind == .message {
+            guard let app, PersonalHistoryEvent.validBundleIdentifier(app) else { return false }
+            if let linkedReplyIDs {
+                guard linkedReplyIDs.count <= Self.maximumLinkedReplyIDs,
+                      linkedReplyIDs.allSatisfy({ UUID(uuidString: $0) != nil }) else {
+                    return false
+                }
+            }
+        } else if app != nil || linkedReplyIDs != nil {
             return false
         }
         return true

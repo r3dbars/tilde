@@ -435,7 +435,7 @@ struct ReplyLabStoreTests {
         #expect(sizeAfterSecond == sizeAfterFirst)
     }
 
-    @Test("Voice-provider gate requires all three settings and Reply Lab gate stays off when Cloud Pause is off")
+    @Test("Voice-provider gate requires all three settings and the Reply Lab gate follows only its own toggle")
     func voiceProviderAndReplyLabGatesWithInjectableSettings() async throws {
         let keyboardSuite = "tilde.tests.voice-gate.kb.\(UUID().uuidString)"
         let appSuite = "tilde.tests.voice-gate.app.\(UUID().uuidString)"
@@ -502,12 +502,6 @@ struct ReplyLabStoreTests {
             }
         )
 
-        settings.replyLabCaptureEnabled = true
-        settings.cloudPauseThinkerEnabled = false
-        #expect(!AppDelegate.isReplyLabCaptureEnabled(settings: settings))
-        await store.recordServed(servedRecord())
-        #expect(!FileManager.default.fileExists(atPath: url.path))
-
         settings.replyLabCaptureEnabled = false
         settings.cloudPauseThinkerEnabled = true
         #expect(!AppDelegate.isReplyLabCaptureEnabled(settings: settings))
@@ -520,7 +514,12 @@ struct ReplyLabStoreTests {
         await store.recordServed(servedRecord())
         #expect(try lines(at: url).count == 1)
 
-        // Also check GhostBrainServerHost.isReplyLabEnabled requires Cloud Pause ON too.
+        // Reply Lab v2 records local suggestions and sent messages too, so its
+        // own toggle is enough: Cloud Pause may be off.
+        settings.cloudPauseThinkerEnabled = false
+        #expect(AppDelegate.isReplyLabCaptureEnabled(settings: settings))
+        await store.recordServed(servedRecord())
+        #expect(try lines(at: url).count == 2)
         let runtime = LlamaServerProcessHost(port: 19_916, assetResolver: { nil })
         let hostCloudOff = GhostBrainServerHost(
             runtime: runtime,
@@ -531,7 +530,17 @@ struct ReplyLabStoreTests {
             diagnostics: .disabled,
             productProfile: .production
         )
-        #expect(!hostCloudOff.isReplyLabEnabled)
+        #expect(hostCloudOff.isReplyLabEnabled)
+        let hostReplyLabOff = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            cloudPauseProvider: { _ in nil },
+            replyLabGate: { false },
+            cloudPauseGate: { true },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+        #expect(!hostReplyLabOff.isReplyLabEnabled)
     }
 
     @Test("A served empty-cursor cloud reply is recorded with its scrubbed scene only when the request carried a reply id")
@@ -557,6 +566,7 @@ struct ReplyLabStoreTests {
             screenMemoryToggleGate: { true },
             cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "Thursday afternoon works for me.") },
             replyLabServedRecorder: { record, _ in box.append(record) },
+            replyLabGate: { true },
             cloudPauseGate: { true },
             excludedAppsProvider: { [] },
             secureEventInputChecker: { false },
@@ -651,5 +661,260 @@ struct ReplyLabStoreTests {
         #expect(with.contains("VoiceExamples (style only"))
         #expect(with.contains("yeah totally, see you then"))
         #expect(!with.contains("morgan.ash@example.com"))
+    }
+
+    // MARK: Reply Lab v2
+
+    @Test("v2 writes attempts and messages without a served allowlist entry, scrubbed, and a delete blocks stale writes")
+    func attemptsAndMessages() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("ReplyLab/reply-lab.jsonl")
+        let store = ReplyLabStore(fileURL: url, isEnabled: { true })
+
+        var attempt = ReplyLabAttemptRecord(
+            attemptID: UUID().uuidString,
+            app: "com.apple.MobileSMS",
+            kind: .emptyCursor,
+            stage: "provider-empty",
+            origin: "live",
+            requestMilliseconds: 2_400
+        )
+        attempt.model = "antigravity-hydrogen"
+        attempt.prompt = "System rules\nReply to riley.park@example.com"
+        attempt.rawOutput = "NO_SUGGESTION"
+        await store.recordAttempt(attempt)
+
+        let messageID = UUID().uuidString
+        let linked = UUID().uuidString
+        await store.recordMessage(
+            ReplyOutcomeEvent(
+                replyID: messageID,
+                kind: .message,
+                sentText: "sure, email me at riley.park@example.com",
+                latencyMilliseconds: 9_000,
+                app: "com.apple.MobileSMS",
+                linkedReplyIDs: [linked]
+            ),
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: "send me the notes?")],
+                referenceSnippets: [],
+                windowTitle: "Riley"
+            )
+        )
+        // A non-message event is never written by recordMessage, and
+        // recordOutcome never writes a message.
+        await store.recordMessage(ReplyOutcomeEvent(replyID: UUID().uuidString, kind: .shown), scene: nil)
+        await store.recordOutcome(ReplyOutcomeEvent(
+            replyID: UUID().uuidString,
+            kind: .message,
+            sentText: "hi",
+            app: "com.apple.MobileSMS"
+        ))
+
+        let written = try lines(at: url)
+        #expect(written.count == 2)
+        let attemptLine = try #require(written.first)
+        #expect(attemptLine["type"] as? String == "attempt")
+        #expect(attemptLine["stage"] as? String == "provider-empty")
+        #expect(attemptLine["model"] as? String == "antigravity-hydrogen")
+        #expect((attemptLine["prompt"] as? String)?.contains("riley.park@example.com") == false)
+        let messageLine = try #require(written.last)
+        #expect(messageLine["type"] as? String == "message")
+        #expect(messageLine["messageID"] as? String == messageID)
+        #expect(messageLine["linkedReplyIDs"] as? [String] == [linked])
+        #expect(messageLine["composeMilliseconds"] as? Int == 9_000)
+        #expect((messageLine["sentText"] as? String)?.hasPrefix("sure, email me at") == true)
+        #expect((messageLine["sentText"] as? String)?.contains("riley.park@example.com") == false)
+        #expect((messageLine["scene"] as? [String: Any])?["title"] as? String == "Riley")
+
+        let staleGeneration = await store.currentGeneration
+        _ = await store.deleteAll()
+        await store.recordAttempt(attempt, expectedGeneration: staleGeneration)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test("v2 served lines carry source, model, prompt, raw output, and timings, with prompt and raw output re-scrubbed")
+    func servedV2Fields() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("ReplyLab/reply-lab.jsonl")
+        let store = ReplyLabStore(fileURL: url, isEnabled: { true })
+        var record = servedRecord()
+        record.source = "cloud"
+        record.model = "antigravity-sonnet"
+        record.prompt = "VoiceExamples ... call 415-555-0134"
+        record.rawOutput = "sure! my number is 415-555-0134"
+        record.requestMilliseconds = 3_100
+        record.sceneWaitMilliseconds = 400
+        record.register = "chat"
+        await store.recordServed(record)
+        let line = try #require(try lines(at: url).first)
+        #expect(line["source"] as? String == "cloud")
+        #expect(line["model"] as? String == "antigravity-sonnet")
+        #expect(line["requestMilliseconds"] as? Int == 3_100)
+        #expect(line["sceneWaitMilliseconds"] as? Int == 400)
+        #expect(line["register"] as? String == "chat")
+        #expect((line["prompt"] as? String)?.contains("415-555-0134") == false)
+        #expect((line["rawOutput"] as? String)?.contains("415-555-0134") == false)
+    }
+
+    @Test("Message outcomes are recorded with the app's scrubbed scene, never for excluded apps, Secure Input, sensitive scenes, or with Reply Lab off")
+    func hostRoutesMessages() async throws {
+        final class MessageBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [(ReplyOutcomeEvent, ScreenScene.Scene?)] = []
+            func append(_ event: ReplyOutcomeEvent, _ scene: ScreenScene.Scene?) {
+                lock.withLock { items.append((event, scene)) }
+            }
+            var all: [(ReplyOutcomeEvent, ScreenScene.Scene?)] { lock.withLock { items } }
+        }
+        let box = MessageBox()
+        let secure = FlagBox(false)
+        let replyLab = FlagBox(true)
+        let sensitive = FlagBox(false)
+        let runtime = LlamaServerProcessHost(port: 19_917, assetResolver: { nil })
+        let host = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            sceneProvider: { _, _, _, _ in
+                ScreenScene.Scene(
+                    mode: .replying,
+                    conversationTurns: [ScreenScene.ConversationTurn(
+                        speaker: .other,
+                        text: sensitive.current ? "my dad passed away this morning" : "lunch at noon? ping quinn@example.com"
+                    )],
+                    referenceSnippets: [],
+                    windowTitle: "Quinn"
+                )
+            },
+            replyLabMessageRecorder: { event, scene, _ in box.append(event, scene) },
+            replyLabGate: { replyLab.current },
+            excludedAppsProvider: { ["com.example.vault"] },
+            secureEventInputChecker: { secure.current },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+        func message(app: String) -> ReplyOutcomeEvent {
+            ReplyOutcomeEvent(replyID: UUID().uuidString, kind: .message, sentText: "noon works", app: app)
+        }
+        await host.recordReplyOutcome(message(app: "com.apple.MobileSMS"))
+        #expect(box.all.count == 1)
+        let turn = try #require(box.all.first?.1?.conversationTurns.first?.text)
+        #expect(turn.hasPrefix("lunch at noon?"))
+        #expect(!turn.contains("quinn@example.com"))
+
+        await host.recordReplyOutcome(message(app: "com.example.vault"))
+        secure.current = true
+        await host.recordReplyOutcome(message(app: "com.apple.MobileSMS"))
+        secure.current = false
+        sensitive.current = true
+        await host.recordReplyOutcome(message(app: "com.apple.MobileSMS"))
+        sensitive.current = false
+        replyLab.current = false
+        await host.recordReplyOutcome(message(app: "com.apple.MobileSMS"))
+        #expect(box.all.count == 1)
+    }
+
+    @Test("A cloud attempt that showed nothing is recorded with the prompt it sent, and text-free before the scene gates pass")
+    func hostRecordsCloudAttempts() async throws {
+        final class AttemptBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [ReplyLabAttemptRecord] = []
+            func append(_ record: ReplyLabAttemptRecord) { lock.withLock { items.append(record) } }
+            var all: [ReplyLabAttemptRecord] { lock.withLock { items } }
+        }
+        let box = AttemptBox()
+        let hasScene = FlagBox(true)
+        let runtime = LlamaServerProcessHost(port: 19_918, assetResolver: { nil })
+        let host = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            sceneProvider: { _, _, _, _ in
+                hasScene.current
+                    ? ScreenScene.Scene(
+                        mode: .replying,
+                        conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: "are you coming tonight?")],
+                        referenceSnippets: [],
+                        windowTitle: "Sam"
+                    )
+                    : nil
+            },
+            suggestionsGate: { true },
+            screenMemoryToggleGate: { true },
+            cloudPauseProvider: { _ in
+                CloudPauseAttemptSink.current?.record(CloudPauseTurnTrace(
+                    model: "antigravity-hydrogen",
+                    prompt: "prompt text",
+                    rawOutput: "NO_SUGGESTION"
+                ))
+                return nil
+            },
+            replyLabAttemptRecorder: { record, _ in box.append(record) },
+            replyLabGate: { true },
+            cloudPauseGate: { true },
+            excludedAppsProvider: { [] },
+            secureEventInputChecker: { false },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+        let attemptID = UUID().uuidString
+        let response = await host.handleCloudPause(GhostBrainRequest(
+            context: "",
+            app: "com.apple.MobileSMS",
+            opportunityID: attemptID,
+            requestKind: .emptyCursor
+        ))
+        #expect(response.outcome != .suggestion)
+        for _ in 0..<50 where box.all.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        let record = try #require(box.all.first)
+        #expect(record.attemptID == attemptID)
+        #expect(record.stage == "provider-empty")
+        #expect(record.model == "antigravity-hydrogen")
+        #expect(record.prompt == "prompt text")
+        #expect(record.rawOutput == "NO_SUGGESTION")
+        #expect(record.scene?.windowTitle == "Sam")
+
+        // No scene: recorded text-free (stage only).
+        hasScene.current = false
+        _ = await host.handleCloudPause(GhostBrainRequest(
+            context: "",
+            app: "com.apple.MobileSMS",
+            opportunityID: UUID().uuidString,
+            requestKind: .emptyCursor
+        ))
+        for _ in 0..<100 where box.all.count < 2 { try await Task.sleep(nanoseconds: 20_000_000) }
+        let textFree = try #require(box.all.last)
+        #expect(textFree.stage == "scene-missing")
+        #expect(textFree.context == nil && textFree.scene == nil && textFree.prompt == nil)
+    }
+
+    @Test("Message events need an app and sent text; app, links, and latency are refused where they do not belong")
+    func messageEventValidity() {
+        let id = UUID().uuidString
+        let app = "com.apple.MobileSMS"
+        #expect(ReplyOutcomeEvent(replyID: id, kind: .message, sentText: "ok", app: app).isValid)
+        #expect(ReplyOutcomeEvent(
+            replyID: id, kind: .message, sentText: "ok", latencyMilliseconds: 50, app: app,
+            linkedReplyIDs: [UUID().uuidString]
+        ).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: id, kind: .message, sentText: "ok").isValid)
+        #expect(!ReplyOutcomeEvent(replyID: id, kind: .message, app: app).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: id, kind: .message, sentText: "  ", app: app).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: id, kind: .message, sentText: "ok", app: "not a bundle!").isValid)
+        #expect(!ReplyOutcomeEvent(
+            replyID: id, kind: .message, sentText: "ok", app: app, linkedReplyIDs: ["nope"]
+        ).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: id, kind: .dismissed, app: app).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: id, kind: .dismissed, linkedReplyIDs: []).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: id, kind: .shown, latencyMilliseconds: 10).isValid)
+        #expect(ReplyOutcomeEvent(replyID: id, kind: .dismissed, latencyMilliseconds: 10).isValid)
+        // Out-of-range latency is clamped by the initializer.
+        #expect(ReplyOutcomeEvent(replyID: id, kind: .typedPast, latencyMilliseconds: -5).latencyMilliseconds == 0)
+        let many = (0..<40).map { _ in UUID().uuidString }
+        #expect(ReplyOutcomeEvent(
+            replyID: id, kind: .message, sentText: "ok", app: app, linkedReplyIDs: many
+        ).linkedReplyIDs?.count == ReplyOutcomeEvent.maximumLinkedReplyIDs)
     }
 }

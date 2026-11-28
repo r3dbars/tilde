@@ -808,6 +808,12 @@ actor CloudPauseCoordinator {
         guard !Task.isCancelled else {
             return (nil, .incomplete)
         }
+        let turn = CloudPauseTurnTrace(
+            model: usedBackend.rawValue,
+            prompt: prompt,
+            rawOutput: result.text
+        )
+        CloudPauseAttemptSink.current?.record(turn)
         switch result.outcome {
         case .completed:
             break
@@ -831,7 +837,9 @@ actor CloudPauseCoordinator {
 
         return (CloudPauseProviderResponse(
             text: cleaned,
-            groundingSnippets: memories.map(\.text)
+            groundingSnippets: memories.map(\.text),
+            origin: .live,
+            turn: turn
         ), .incomplete)
     }
 

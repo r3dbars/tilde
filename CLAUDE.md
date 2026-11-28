@@ -51,10 +51,13 @@ permission are constrained only by `--sandbox`, empty `cwd`, and prompt
 instructions).
 
 The owner-approved Reply Lab answer key (`ReplyLabCaptureEnabled`, OFF by
-default, effective only while Cloud Pause Thinker is ON) keeps one local
-owner-only file (capped at 50 MB) of served cloud replies, their scrubbed
-scenes, and the writer's outcomes. It is never synced or sent, and Delete
-Learning Data and the Cloud Pause memory-index delete both wipe it.
+default, independent of Cloud Pause Thinker) keeps one local owner-only file
+(capped at 200 MB) of served cloud and local replies (with the scrubbed scene,
+context, model, timings, and for cloud the exact scrubbed prompt and raw
+output), cloud attempts that showed nothing, the writer's outcomes, and every
+message the writer sends with a plain Return (scrubbed, never from excluded
+apps, Secure Input, or sensitive scenes). It is never synced or sent, and
+Delete Learning Data and the Cloud Pause memory-index delete both wipe it.
 
 For Tilde Lab or autocomplete research work, also read
 [the staged research roadmap](docs/research-roadmap.md),

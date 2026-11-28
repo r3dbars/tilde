@@ -77,17 +77,24 @@ safer, or simpler.
     button, and read-only built-in agent capabilities that do not request
     permission are constrained only by `--sandbox`, the empty `cwd`, and prompt
     instructions.
-- Owner-approved Reply Lab answer key (2026-11-27 owner directive):
-  `ReplyLabCaptureEnabled`, strictly OFF by default and effective only while
-  Cloud Pause Thinker is ON. When on, Tilde appends one local owner-only
-  (`0600`) JSON Lines file (`ReplyLabStore`, capped at 50 MB) holding each
-  served cloud reply, the `SecretRules`-scrubbed scene and context it answered,
-  and the writer's outcome for it (shown, accepted word/all, dismissed, typed
-  past, and the scrubbed text actually sent when a plain Return clears the
-  field within 10 minutes). It exists only to compare faster generators on the
-  owner's real replies. It is never synced, sent anywhere, or written to
-  diagnostics, and Delete Learning Data and the Cloud Pause memory-index delete
-  both wipe it.
+- Owner-approved Reply Lab answer key (2026-11-27 owner directive, widened
+  to v2 on 2026-11-28): `ReplyLabCaptureEnabled`, strictly OFF by default and
+  independent of Cloud Pause Thinker. When on, Tilde appends one local
+  owner-only (`0600`) JSON Lines file (`ReplyLabStore`, capped at 200 MB)
+  holding: each served reply, cloud or local, with the `SecretRules`-scrubbed
+  scene and context it answered, the model or backend that produced it, its
+  timings, and for cloud replies the exact scrubbed prompt and raw output;
+  each Tier-2 cloud attempt that showed nothing, with its stage (text only
+  once it passed every privacy and scene gate); the writer's outcome for each
+  reply (shown, accepted word/all, dismissed, typed past, and the scrubbed
+  text sent within 10 minutes); and each message the writer sent with a
+  plain Return that cleared the field, with or without help, linked to the
+  replies accepted while writing it and the scrubbed scene it answered. It
+  exists so the owner's real moments can later replay, race, and train
+  candidate models. Excluded apps, Secure Input, and sensitive scenes are
+  never recorded. It is never synced, sent anywhere, or written to
+  diagnostics, and Delete Learning Data and the Cloud Pause memory-index
+  delete both wipe it.
 - The product is the input method. Render with IMKit marked text in the focused
   app; do not add an Accessibility/overlay insertion path. Reading screen
   text through the Accessibility API is permitted under the same Screen

@@ -108,10 +108,11 @@ struct TildeSettings {
         nonmutating set { app.set(newValue, forKey: AppKey.cloudPauseThinkerEnabled.rawValue) }
     }
 
-    /// Owner-approved Reply Lab answer key: when on (and Cloud Pause Thinker
-    /// is on), every served cloud reply, its scrubbed conversation, and what
-    /// the writer did with it are saved to one local owner-only file
-    /// (`ReplyLabStore`). Strictly OFF by default.
+    /// Owner-approved Reply Lab answer key: when on, every served reply
+    /// (cloud or local), every cloud attempt that showed nothing, what the
+    /// writer did with each, and every message the writer sent are saved,
+    /// scrubbed, to one local owner-only file (`ReplyLabStore`). Independent
+    /// of Cloud Pause Thinker. Strictly OFF by default.
     var replyLabCaptureEnabled: Bool {
         get { app.object(forKey: AppKey.replyLabCaptureEnabled.rawValue) as? Bool ?? false }
         nonmutating set { app.set(newValue, forKey: AppKey.replyLabCaptureEnabled.rawValue) }

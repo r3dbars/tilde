@@ -1,9 +1,10 @@
 import Foundation
 import TildeCore
 
-/// One served Tier-2 cloud reply, as recorded for the Reply Lab answer key.
-/// Every text field has already been scrubbed with `SecretRules`
-/// (`.forPersistence`) on the request path before it reaches this record.
+/// One served reply (Tier-2 cloud or Tier-1 local), as recorded for the Reply
+/// Lab answer key. Every text field has already been scrubbed with
+/// `SecretRules` (`.forPersistence`) on the request path before it reaches
+/// this record; `prompt` and `rawOutput` are re-scrubbed again on write.
 struct ReplyLabServedRecord: Sendable, Equatable {
     let replyID: String
     let app: String
@@ -13,6 +14,39 @@ struct ReplyLabServedRecord: Sendable, Equatable {
     let scene: ScreenScene.Scene?
     let context: String
     let reply: String
+    /// `cloud`, `local`, or `personal` (a Personal History word won).
+    var source: String = "cloud"
+    /// Cloud backend choice or local model identifier that produced it.
+    var model: String? = nil
+    /// Digest of the effective local configuration (Tier-1 only).
+    var configurationDigest: String? = nil
+    /// Exact prompt sent to the cloud model (Tier-2 only).
+    var prompt: String? = nil
+    /// The model's raw answer before Tilde's cleaning (Tier-2 only).
+    var rawOutput: String? = nil
+    var register: String? = nil
+    var requestMilliseconds: Int? = nil
+    var sceneWaitMilliseconds: Int? = nil
+    var firstStableWordMilliseconds: Int? = nil
+}
+
+/// One Tier-2 cloud attempt that showed nothing (declined, filtered, stale,
+/// unsupported fact, echo, ...). Text fields are present only when the
+/// attempt got past every privacy gate; already scrubbed like served records.
+struct ReplyLabAttemptRecord: Sendable, Equatable {
+    let attemptID: String
+    let app: String
+    let kind: GhostBrainRequestKind
+    let stage: String
+    let origin: String
+    let requestMilliseconds: Int
+    var sceneWaitMilliseconds: Int? = nil
+    var generatorMilliseconds: Int? = nil
+    var model: String? = nil
+    var context: String? = nil
+    var scene: ScreenScene.Scene? = nil
+    var prompt: String? = nil
+    var rawOutput: String? = nil
 }
 
 /// Owner-approved, local-only Reply Lab answer key (2026-11-27 owner
@@ -22,10 +56,15 @@ struct ReplyLabServedRecord: Sendable, Equatable {
 /// generators (smaller cloud models, on-device models) can be compared on the
 /// owner's real replies.
 ///
-/// - Strictly OFF unless `ReplyLabCaptureEnabled` is on AND Cloud Pause
-///   Thinker is on; when off, `record` writes nothing.
+/// - v2 (2026-11-28 owner directive) also records served Tier-1 local
+///   suggestions, Tier-2 attempts that showed nothing, and every message the
+///   writer sends (with or without help), so the owner's real moments can
+///   later replay, race, and train candidate models.
+/// - Strictly OFF unless `ReplyLabCaptureEnabled` is on; when off, nothing is
+///   written. Excluded apps, Secure Input, and sensitive scenes are never
+///   recorded.
 /// - One owner-only (`0600`) JSON Lines file under the app's Application
-///   Support directory (capped at 50 MB); never synced, never sent anywhere.
+///   Support directory (capped at 200 MB); never synced, never sent anywhere.
 /// - Wiped by Delete Learning Data (`TildeLocalOutcomeStores.deleteAll`) and
 ///   by the Cloud Pause memory-index delete.
 /// - Never written to diagnostics.
@@ -34,7 +73,7 @@ actor ReplyLabStore {
     /// Hard cap on the local answer-key file. Once appending the next line
     /// would exceed this limit, new lines are dropped while keeping existing
     /// data intact.
-    static let defaultMaximumFileBytes: Int64 = 50 * 1_024 * 1_024
+    static let defaultMaximumFileBytes: Int64 = 200 * 1_024 * 1_024
     /// Maximum number of served reply IDs kept in memory since the last delete
     /// to authorize subsequent outcome events; oldest entries are evicted.
     static let defaultMaximumTrackedReplyIDs = 2_000
@@ -45,8 +84,12 @@ actor ReplyLabStore {
     })
 
     nonisolated static func isCaptureAllowed(settings: TildeSettings) -> Bool {
-        settings.replyLabCaptureEnabled && settings.cloudPauseThinkerEnabled
+        settings.replyLabCaptureEnabled
     }
+
+    /// Longest prompt or raw model output kept per record.
+    static let maximumPromptCharacters = 64_000
+    static let maximumRawOutputCharacters = 8_000
 
     static func fileURL(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -68,6 +111,9 @@ actor ReplyLabStore {
         enum RecordKind {
             case served(replyID: String, maximumTrackedReplyIDs: Int)
             case outcome(replyID: String)
+            /// Attempts and messages: not joined to a served reply, so they
+            /// skip the served-ID allowlist but keep the delete generation.
+            case standalone
         }
 
         private struct BoundedReplyIDSet {
@@ -227,16 +273,17 @@ actor ReplyLabStore {
             "generatorMilliseconds": record.generatorMilliseconds,
             "context": record.context,
             "reply": record.reply,
+            "source": record.source,
         ]
-        if let scene = record.scene {
-            var sceneObject: [String: Any] = [
-                "mode": scene.mode.rawValue,
-                "turns": scene.conversationTurns.map { ["speaker": $0.speaker.rawValue, "text": $0.text] },
-                "references": scene.referenceSnippets,
-            ]
-            if let title = scene.windowTitle { sceneObject["title"] = title }
-            line["scene"] = sceneObject
-        }
+        if let scene = record.scene { line["scene"] = Self.sceneObject(scene) }
+        if let model = record.model { line["model"] = model }
+        if let digest = record.configurationDigest { line["configurationDigest"] = digest }
+        if let prompt = record.prompt { line["prompt"] = Self.scrubbed(prompt, limit: Self.maximumPromptCharacters) }
+        if let raw = record.rawOutput { line["rawOutput"] = Self.scrubbed(raw, limit: Self.maximumRawOutputCharacters) }
+        if let register = record.register { line["register"] = register }
+        if let value = record.requestMilliseconds { line["requestMilliseconds"] = value }
+        if let value = record.sceneWaitMilliseconds { line["sceneWaitMilliseconds"] = value }
+        if let value = record.firstStableWordMilliseconds { line["firstStableWordMilliseconds"] = value }
         append(
             line,
             kind: .served(replyID: record.replyID, maximumTrackedReplyIDs: maximumTrackedReplyIDs),
@@ -251,7 +298,9 @@ actor ReplyLabStore {
             "replyID": event.replyID,
             "outcome": event.kind.rawValue,
         ]
+        guard event.kind != .message else { return }
         if let accepted = event.acceptedCharacters { line["acceptedCharacters"] = accepted }
+        if let latency = event.latencyMilliseconds { line["latencyMilliseconds"] = latency }
         if let sent = event.sentText {
             // Re-scrub what the writer sent: the same rules the request path
             // applies, so a pasted secret never reaches the answer key.
@@ -262,6 +311,63 @@ actor ReplyLabStore {
             kind: .outcome(replyID: event.replyID),
             expectedGeneration: expectedGeneration
         )
+    }
+
+    /// One Tier-2 attempt that showed nothing.
+    func recordAttempt(_ record: ReplyLabAttemptRecord, expectedGeneration: UInt64? = nil) {
+        guard UUID(uuidString: record.attemptID) != nil else { return }
+        var line: [String: Any] = [
+            "type": "attempt",
+            "attemptID": record.attemptID,
+            "app": record.app,
+            "kind": record.kind.rawValue,
+            "stage": record.stage,
+            "origin": record.origin,
+            "requestMilliseconds": record.requestMilliseconds,
+        ]
+        if let value = record.sceneWaitMilliseconds { line["sceneWaitMilliseconds"] = value }
+        if let value = record.generatorMilliseconds { line["generatorMilliseconds"] = value }
+        if let model = record.model { line["model"] = model }
+        if let context = record.context { line["context"] = context }
+        if let scene = record.scene { line["scene"] = Self.sceneObject(scene) }
+        if let prompt = record.prompt { line["prompt"] = Self.scrubbed(prompt, limit: Self.maximumPromptCharacters) }
+        if let raw = record.rawOutput { line["rawOutput"] = Self.scrubbed(raw, limit: Self.maximumRawOutputCharacters) }
+        append(line, kind: .standalone, expectedGeneration: expectedGeneration)
+    }
+
+    /// One message the writer actually sent, with the scrubbed scene it
+    /// answered when Screen Memory had one for that app.
+    func recordMessage(
+        _ event: ReplyOutcomeEvent,
+        scene: ScreenScene.Scene?,
+        expectedGeneration: UInt64? = nil
+    ) {
+        guard event.isValid, event.kind == .message,
+              let app = event.app, let sent = event.sentText else { return }
+        var line: [String: Any] = [
+            "type": "message",
+            "messageID": event.replyID,
+            "app": app,
+            "sentText": SecretRules.scrub(sent, config: .forPersistence).clean,
+            "linkedReplyIDs": event.linkedReplyIDs ?? [],
+        ]
+        if let latency = event.latencyMilliseconds { line["composeMilliseconds"] = latency }
+        if let scene { line["scene"] = Self.sceneObject(scene) }
+        append(line, kind: .standalone, expectedGeneration: expectedGeneration)
+    }
+
+    private static func sceneObject(_ scene: ScreenScene.Scene) -> [String: Any] {
+        var object: [String: Any] = [
+            "mode": scene.mode.rawValue,
+            "turns": scene.conversationTurns.map { ["speaker": $0.speaker.rawValue, "text": $0.text] },
+            "references": scene.referenceSnippets,
+        ]
+        if let title = scene.windowTitle { object["title"] = title }
+        return object
+    }
+
+    private static func scrubbed(_ text: String, limit: Int) -> String {
+        SecretRules.scrub(String(text.suffix(limit)), config: .forPersistence).clean
     }
 
     /// Actor-serialized deletion for this store's file.

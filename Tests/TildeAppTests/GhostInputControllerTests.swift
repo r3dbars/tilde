@@ -564,9 +564,61 @@ struct GhostInputControllerReplyLabLifecycleTests {
             chatClient.setText("")
             controller.resolvePendingReplyLabSendForTesting(client: chatClient, final: false)
             #expect(!controller.hasPendingReplyLabSendForTesting)
-            #expect(events.last?.kind == .sent)
-            #expect(events.last?.replyID == replyID)
-            #expect(events.last?.sentText == "Sounds goo!")
+            #expect(events.last(where: { $0.kind != .message })?.kind == .sent)
+            #expect(events.last(where: { $0.kind != .message })?.replyID == replyID)
+            #expect(events.last(where: { $0.kind != .message })?.sentText == "Sounds goo!")
+        }
+    }
+
+    @Test("Every confirmed plain-Return send becomes one .message with its app, even with no suggestion shown")
+    func plainSendBecomesMessage() {
+        withReplyLabEnabled(true) {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+            let chatClient = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 0, length: 0),
+                text: ""
+            )
+            chatClient.setText("see you at 6")
+            controller.noteCommitKeyForTesting(chatClient, sends: true)
+            #expect(controller.hasPendingReplyLabSendForTesting)
+            #expect(controller.pendingReplyLabSendReplyIDForTesting == nil)
+            chatClient.setText("")
+            controller.resolvePendingReplyLabSendForTesting(client: chatClient, final: false)
+            #expect(events.count == 1)
+            let message = events.first
+            #expect(message?.kind == .message)
+            #expect(message?.app == "com.example.chat")
+            #expect(message?.sentText == "see you at 6")
+            #expect(message?.linkedReplyIDs == [])
+            #expect(message?.isValid == true)
+
+            // A newline that does not clear the field is not a send.
+            chatClient.setText("line one")
+            controller.noteCommitKeyForTesting(chatClient, sends: true)
+            chatClient.setText("line one\n")
+            controller.resolvePendingReplyLabSendForTesting(client: chatClient, final: true)
+            #expect(events.count == 1)
+        }
+    }
+
+    @Test("With Reply Lab off, a send records nothing")
+    func plainSendOffRecordsNothing() {
+        withReplyLabEnabled(false) {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+            let chatClient = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 0, length: 0),
+                text: ""
+            )
+            chatClient.setText("see you at 6")
+            controller.noteCommitKeyForTesting(chatClient, sends: true)
+            #expect(!controller.hasPendingReplyLabSendForTesting)
+            #expect(events.isEmpty)
         }
     }
 
@@ -615,13 +667,15 @@ struct GhostInputControllerReplyLabLifecycleTests {
             #expect(controller.activeCloudReplyIDForTesting == nil)
             chatClient.setText("different thread")
             controller.noteCommitKeyForTesting(chatClient, sends: true)
-            #expect(!controller.hasPendingReplyLabSendForTesting)
+            // v2: the send is still a `.message` candidate, just unattributed.
+            #expect(controller.hasPendingReplyLabSendForTesting)
+            #expect(controller.pendingReplyLabSendReplyIDForTesting == nil)
 
             // 2. Genuine bundle change at Return clears activeCloudReply and does not attribute.
             _ = presentReply()
             controller.noteCommitKeyForTesting(notesClient, sends: true)
             #expect(controller.activeCloudReplyIDForTesting == nil)
-            #expect(!controller.hasPendingReplyLabSendForTesting)
+            #expect(controller.pendingReplyLabSendReplyIDForTesting == nil)
 
             // 3. Pending send survives content reset and failed present, then sends on clear.
             let pendingID = presentReply()
@@ -642,9 +696,9 @@ struct GhostInputControllerReplyLabLifecycleTests {
             #expect(controller.hasPendingReplyLabSendForTesting)
             chatClient.setText("")
             controller.resolvePendingReplyLabSendForTesting(client: chatClient, final: false)
-            #expect(events.last?.kind == .sent)
-            #expect(events.last?.replyID == pendingID)
-            #expect(events.last?.sentText == "On my way")
+            #expect(events.last(where: { $0.kind != .message })?.kind == .sent)
+            #expect(events.last(where: { $0.kind != .message })?.replyID == pendingID)
+            #expect(events.last(where: { $0.kind != .message })?.sentText == "On my way")
 
             // 4. deactivateServer cancels pending send.
             _ = presentReply()

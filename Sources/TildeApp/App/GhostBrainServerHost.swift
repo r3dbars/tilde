@@ -22,14 +22,51 @@ public struct CloudPauseProviderResponse: Sendable, Equatable {
     public let text: String
     public let groundingSnippets: [String]
     public let origin: Origin
+    /// What was sent and what came back, for the owner-only Reply Lab answer
+    /// key. Memory-only; travels with a cached read-ahead reply.
+    let turn: CloudPauseTurnTrace?
     public init(text: String, groundingSnippets: [String] = [], origin: Origin = .live) {
+        self.init(text: text, groundingSnippets: groundingSnippets, origin: origin, turn: nil)
+    }
+
+    init(text: String, groundingSnippets: [String], origin: Origin, turn: CloudPauseTurnTrace?) {
         self.text = text
         self.groundingSnippets = groundingSnippets
         self.origin = origin
+        self.turn = turn
     }
 
     func withOrigin(_ origin: Origin) -> CloudPauseProviderResponse {
-        CloudPauseProviderResponse(text: text, groundingSnippets: groundingSnippets, origin: origin)
+        CloudPauseProviderResponse(text: text, groundingSnippets: groundingSnippets, origin: origin, turn: turn)
+    }
+}
+
+/// The exact (already scrubbed) prompt a cloud turn sent, the backend that
+/// answered, and its raw output before cleaning. Memory-only until Reply Lab
+/// writes it; never logged.
+struct CloudPauseTurnTrace: Sendable, Equatable {
+    let model: String
+    let prompt: String
+    let rawOutput: String?
+}
+
+/// Task-local side channel so a live cloud turn that produced no reply
+/// (declined or filtered) can still hand its prompt and raw output to Reply
+/// Lab without changing the provider's `nil`-means-nothing contract or the
+/// read-ahead cache. Read-ahead turns run outside the host's scope and never
+/// write into a live request's sink.
+final class CloudPauseAttemptSink: @unchecked Sendable {
+    @TaskLocal static var current: CloudPauseAttemptSink?
+
+    private let lock = NSLock()
+    private var storedTurn: CloudPauseTurnTrace?
+
+    var turn: CloudPauseTurnTrace? {
+        lock.withLock { storedTurn }
+    }
+
+    func record(_ turn: CloudPauseTurnTrace) {
+        lock.withLock { storedTurn = turn }
     }
 }
 
@@ -154,6 +191,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
     private let replyLabGenerationProvider: (@Sendable () -> UInt64)?
     private let replyLabServedRecorder: (@Sendable (ReplyLabServedRecord, UInt64?) async -> Void)?
     private let replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent, UInt64?) async -> Void)?
+    private let replyLabAttemptRecorder: (@Sendable (ReplyLabAttemptRecord, UInt64?) async -> Void)?
+    private let replyLabMessageRecorder: (@Sendable (ReplyOutcomeEvent, ScreenScene.Scene?, UInt64?) async -> Void)?
     private let replyLabGate: (@Sendable () -> Bool)?
     private let cloudPauseGate: (@Sendable () -> Bool)?
     /// Injectable excluded-app lookup for Tier-2 Cloud Pause gating. Defaults
@@ -195,6 +234,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
         replyLabGenerationProvider: (@Sendable () -> UInt64)? = nil,
         replyLabServedRecorder: (@Sendable (ReplyLabServedRecord, UInt64?) async -> Void)? = nil,
         replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent, UInt64?) async -> Void)? = nil,
+        replyLabAttemptRecorder: (@Sendable (ReplyLabAttemptRecord, UInt64?) async -> Void)? = nil,
+        replyLabMessageRecorder: (@Sendable (ReplyOutcomeEvent, ScreenScene.Scene?, UInt64?) async -> Void)? = nil,
         replyLabGate: (@Sendable () -> Bool)? = nil,
         cloudPauseGate: (@Sendable () -> Bool)? = nil,
         excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
@@ -240,6 +281,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.replyLabGenerationProvider = replyLabGenerationProvider
         self.replyLabServedRecorder = replyLabServedRecorder
         self.replyLabOutcomeRecorder = replyLabOutcomeRecorder
+        self.replyLabAttemptRecorder = replyLabAttemptRecorder
+        self.replyLabMessageRecorder = replyLabMessageRecorder
         self.replyLabGate = replyLabGate
         self.cloudPauseGate = cloudPauseGate
         self.excludedAppsProvider = excludedAppsProvider
@@ -252,7 +295,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
     }
 
     var isReplyLabEnabled: Bool {
-        isCloudPauseEnabled && (replyLabGate?() ?? false)
+        replyLabGate?() ?? false
     }
 
     func clearTokenBiasCache() {
@@ -396,10 +439,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 return
             }
             if case let .replyOutcome(event) = request {
-                if let recorder = self.replyLabOutcomeRecorder {
-                    let expectedGeneration = self.replyLabGenerationProvider?()
-                    await recorder(event, expectedGeneration)
-                }
+                await self.recordReplyOutcome(event)
                 _ = Self.write(
                     GhostBrainResponse.recorded.stamped(
                         cloudPauseEnabled: self.isCloudPauseEnabled,
@@ -747,6 +787,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             let response: GhostBrainResponse
             let servedMetadata: [String: String]?
             var source: PersonalSuggestionSource?
+            var replyLabLocal: (text: String, generatorMilliseconds: Int?, firstStableWordMilliseconds: Int?)?
             switch result {
             case let .success(decision):
                 let baseText = decision.suggestion.map {
@@ -788,6 +829,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
                     text: text,
                     source: source
                 )
+                if !text.isEmpty {
+                    replyLabLocal = (text, decision.generatorMilliseconds, decision.firstStableWordMilliseconds)
+                }
             case let .failure(error):
                 self.runtime.reportCompletionFailure()
                 let timedOut = (error as? URLError)?.code == .timedOut
@@ -802,6 +846,20 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 DiagnosticsLog.shared.record("suggestion-served", metadata: servedMetadata)
                 if let source {
                     PersonalSuggestionStats.record(source: source)
+                }
+                if let replyLabLocal {
+                    self.recordLocalServed(
+                        opportunityID: opportunityID,
+                        app: completionRequest.app,
+                        context: completionRequest.context,
+                        scene: scene,
+                        text: replyLabLocal.text,
+                        source: source,
+                        register: register,
+                        generatorMilliseconds: replyLabLocal.generatorMilliseconds,
+                        firstStableWordMilliseconds: replyLabLocal.firstStableWordMilliseconds,
+                        requestMilliseconds: Self.milliseconds(since: requestStartedAt)
+                    )
                 }
             }
             // Cancel and wait for the disconnect read source after writing the
@@ -846,6 +904,14 @@ final class GhostBrainServerHost: @unchecked Sendable {
         var origin = "none"
         var sceneWaitMilliseconds: Int?
         var app: String?
+        // Reply Lab only (memory-only until written). `textAllowed` flips on
+        // once the request passed every privacy, sensitivity, injection, and
+        // suppression gate; before that an attempt is recorded text-free.
+        var textAllowed = false
+        var context: String?
+        var scene: ScreenScene.Scene?
+        var turn: CloudPauseTurnTrace?
+        var generatorMilliseconds: Int?
     }
 
     private func recordCloudPauseFunnel(kind: GhostBrainRequestKind, trace: CloudPauseFunnelTrace) {
@@ -902,7 +968,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
         if let app = completionRequest.app, PersonalHistoryEvent.validBundleIdentifier(app) {
             trace.app = app
         }
-        defer { recordCloudPauseFunnel(kind: kind, trace: trace) }
+        defer {
+            recordCloudPauseFunnel(kind: kind, trace: trace)
+            recordCloudPauseAttempt(kind: kind, opportunityID: opportunityID, trace: trace)
+        }
         guard cloudPauseGate?() == true,
               let cloudPauseProvider else {
             recordCloudPauseSkipped(kind: kind, reason: .off, trace: trace)
@@ -1081,6 +1150,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 recordCloudPauseSkipped(kind: kind, reason: .sceneSuppressed, trace: trace)
                 return .silence(reason: SuggestionDecisionReason(scene: reason), opportunityID: opportunityID)
             }
+            trace.textAllowed = true
+            trace.context = scrubbedContext
+            trace.scene = scrubbedScene
             guard CloudPausePolicy.isActionableEmptyCursorScene(scrubbedScene) else {
                 recordCloudPauseSkipped(kind: kind, reason: .sceneNotActionable, trace: trace)
                 return .silence(reason: .noIncomingTurn, opportunityID: opportunityID)
@@ -1098,6 +1170,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 recordCloudPauseSkipped(kind: kind, reason: .sceneSuppressed, trace: trace)
                 return .silence(reason: SuggestionDecisionReason(scene: reason), opportunityID: opportunityID)
             }
+            trace.textAllowed = true
+            trace.context = scrubbedContext
+            trace.scene = scrubbedScene
         case .standard:
             return .silence(reason: .noSuggestion, opportunityID: opportunityID)
         }
@@ -1154,8 +1229,13 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
 
         let providerStartedAt = ProcessInfo.processInfo.systemUptime
-        let providerResponse = await cloudPauseProvider(cloudRequest)
+        let attemptSink = CloudPauseAttemptSink()
+        let providerResponse = await CloudPauseAttemptSink.$current.withValue(attemptSink) {
+            await cloudPauseProvider(cloudRequest)
+        }
         let generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
+        trace.turn = providerResponse?.turn ?? attemptSink.turn
+        trace.generatorMilliseconds = generatorMilliseconds
         let rawCandidate = providerResponse?.text
         trace.origin = providerResponse?.origin.rawValue ?? "none"
         let groundingSnippets = Self.sanitizeGroundingSnippets(providerResponse?.groundingSnippets ?? [])
@@ -1325,11 +1405,12 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
 
         trace.stage = "served"
-        if let replyLabServedRecorder,
+        if isReplyLabEnabled,
+           let replyLabServedRecorder,
            let replyID = opportunityID,
            UUID(uuidString: replyID) != nil {
             let expectedGeneration = replyLabGenerationProvider?()
-            let record = ReplyLabServedRecord(
+            var record = ReplyLabServedRecord(
                 replyID: replyID,
                 app: appBundle,
                 kind: kind,
@@ -1339,6 +1420,13 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 context: scrubbedContext,
                 reply: served
             )
+            record.source = "cloud"
+            record.model = providerResponse?.turn?.model
+            record.prompt = providerResponse?.turn?.prompt
+            record.rawOutput = providerResponse?.turn?.rawOutput
+            record.register = register.rawValue
+            record.requestMilliseconds = Self.milliseconds(since: trace.startedAt)
+            record.sceneWaitMilliseconds = trace.sceneWaitMilliseconds
             Task.detached(priority: .utility) {
                 await replyLabServedRecorder(record, expectedGeneration)
             }
@@ -1621,14 +1709,122 @@ final class GhostBrainServerHost: @unchecked Sendable {
         ) else {
             return .invalidRequest
         }
-        if let recorder = replyLabOutcomeRecorder {
-            let expectedGeneration = replyLabGenerationProvider?()
-            await recorder(event, expectedGeneration)
-        }
+        await recordReplyOutcome(event)
         return GhostBrainResponse.recorded.stamped(
             cloudPauseEnabled: isCloudPauseEnabled,
             replyLabEnabled: isReplyLabEnabled
         )
+    }
+
+    /// Routes one keyboard outcome to Reply Lab. `.message` events (a sent
+    /// message, with or without help) are recorded with the scrubbed scene
+    /// Screen Memory currently holds for that app, and never for an excluded
+    /// app, under Secure Input, or beside a sensitive scene.
+    func recordReplyOutcome(_ event: ReplyOutcomeEvent) async {
+        guard isReplyLabEnabled else { return }
+        let expectedGeneration = replyLabGenerationProvider?()
+        guard event.kind == .message else {
+            await replyLabOutcomeRecorder?(event, expectedGeneration)
+            return
+        }
+        guard let replyLabMessageRecorder,
+              let app = event.app,
+              !secureEventInputChecker() else { return }
+        let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
+        guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: configuredExcludedApps) else { return }
+        let scene = await sceneProvider?(app, "", nil, nil)
+        guard !SensitiveScenePolicy.isSensitive(scene: scene) else { return }
+        let scrubbedScene = CloudPausePolicy.scrubScene(scene, config: .forPersistence)
+        await replyLabMessageRecorder(event, scrubbedScene, expectedGeneration)
+    }
+
+    /// Records one Tier-1 suggestion that reached the keyboard. Same gates as
+    /// every other Reply Lab line; the context is scrubbed here.
+    private func recordLocalServed(
+        opportunityID: String?,
+        app: String?,
+        context: String,
+        scene: ScreenScene.Scene?,
+        text: String,
+        source: PersonalSuggestionSource?,
+        register: ContinuationRegister,
+        generatorMilliseconds: Int?,
+        firstStableWordMilliseconds: Int?,
+        requestMilliseconds: Int
+    ) {
+        guard isReplyLabEnabled,
+              let replyLabServedRecorder,
+              let replyID = opportunityID, UUID(uuidString: replyID) != nil,
+              let app, PersonalHistoryEvent.validBundleIdentifier(app),
+              !secureEventInputChecker(),
+              !SensitiveScenePolicy.isSensitive(scene: scene) else { return }
+        let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
+        guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: configuredExcludedApps) else { return }
+        let expectedGeneration = replyLabGenerationProvider?()
+        var record = ReplyLabServedRecord(
+            replyID: replyID,
+            app: app,
+            kind: .standard,
+            origin: .live,
+            generatorMilliseconds: generatorMilliseconds ?? 0,
+            scene: CloudPausePolicy.scrubScene(scene, config: .forPersistence),
+            context: SecretRules.scrub(context, config: .forPersistence).clean,
+            reply: SecretRules.scrub(text, config: .forPersistence).clean
+        )
+        record.source = source == nil ? "local" : "personal"
+        record.model = configuration.generator.modelIdentifier
+        record.configurationDigest = configuration.digestSHA256
+        record.register = register.rawValue
+        record.requestMilliseconds = requestMilliseconds
+        record.firstStableWordMilliseconds = firstStableWordMilliseconds
+        Task.detached(priority: .utility) {
+            await replyLabServedRecorder(record, expectedGeneration)
+        }
+    }
+
+    /// Stages whose attempts are never written: nothing was tried, the writer
+    /// moved on, or a privacy gate closed (never record those apps/moments).
+    private static let replyLabUnrecordedStages: Set<String> = [
+        "none", "served", "cancelled", "off", "paused", "secure-input",
+        "excluded-app", "empty-context", "target-missing",
+    ]
+
+    /// Records one Tier-2 attempt that showed nothing, with text only when it
+    /// got past every privacy and scene gate.
+    private func recordCloudPauseAttempt(
+        kind: GhostBrainRequestKind,
+        opportunityID: String?,
+        trace: CloudPauseFunnelTrace
+    ) {
+        guard isReplyLabEnabled,
+              let replyLabAttemptRecorder,
+              let app = trace.app,
+              !Self.replyLabUnrecordedStages.contains(trace.stage),
+              !secureEventInputChecker() else { return }
+        let configuredExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
+        guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: configuredExcludedApps) else { return }
+        let attemptID = opportunityID.flatMap { UUID(uuidString: $0) != nil ? $0 : nil } ?? UUID().uuidString
+        let expectedGeneration = replyLabGenerationProvider?()
+        var record = ReplyLabAttemptRecord(
+            attemptID: attemptID,
+            app: app,
+            kind: kind,
+            stage: trace.stage,
+            origin: trace.origin,
+            requestMilliseconds: Self.milliseconds(since: trace.startedAt)
+        )
+        record.sceneWaitMilliseconds = trace.sceneWaitMilliseconds
+        record.generatorMilliseconds = trace.generatorMilliseconds
+        if trace.textAllowed {
+            record.context = trace.context
+            record.scene = trace.scene
+            record.model = trace.turn?.model
+            record.prompt = trace.turn?.prompt
+            record.rawOutput = trace.turn?.rawOutput
+        }
+        Task.detached(priority: .utility) {
+            await replyLabAttemptRecorder(record, expectedGeneration)
+        }
     }
 
     /// Where a completion request is allowed to have left the caret.
