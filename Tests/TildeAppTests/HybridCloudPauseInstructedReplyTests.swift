@@ -36,14 +36,17 @@ private final class PromptSpyClient: CloudPauseCompletionServing, @unchecked Sen
     private let lock = NSLock()
     private var prompts: [String] = []
     private var timeouts: [UInt64] = []
+    private var scopeKeys: [String?] = []
     private let reply: String
     init(reply: String) { self.reply = reply }
     var recordedPrompts: [String] { lock.withLock { prompts } }
     var recordedTimeouts: [UInt64] { lock.withLock { timeouts } }
+    var recordedScopeKeys: [String?] { lock.withLock { scopeKeys } }
     func complete(prompt: String, timeoutNanoseconds: UInt64, scopeKey: String?) async -> CloudPauseResult {
         lock.withLock {
             prompts.append(prompt)
             timeouts.append(timeoutNanoseconds)
+            scopeKeys.append(scopeKey)
         }
         return CloudPauseResult(text: reply, outcome: .completed, firstTokenMilliseconds: 5, totalMilliseconds: 6, rotatedThread: false)
     }
@@ -446,6 +449,88 @@ struct HybridCloudPauseInstructedReplyTests {
         )
         #expect(await coordinator.complete(missingInstruction) == nil)
         #expect(spy.recordedPrompts.count == 2)
+        // Instructed replies never share a warm provider thread.
+        #expect(spy.recordedScopeKeys == [nil, nil])
+    }
+
+    @Test("Warm-thread scope keys isolate instructed replies, request kinds, and rich-context mode")
+    func warmThreadScopeKeyIsolatesKindAndRichContext() async throws {
+        let scene = conversation()
+        let pausePlain = try #require(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: app,
+            fieldSessionIdentifier: session,
+            scene: scene,
+            requestKind: .pauseEscalation,
+            richContext: false
+        ))
+        let pauseRich = try #require(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: app,
+            fieldSessionIdentifier: session,
+            scene: scene,
+            requestKind: .pauseEscalation,
+            richContext: true
+        ))
+        let emptyPlain = try #require(CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: app,
+            fieldSessionIdentifier: session,
+            scene: scene,
+            requestKind: .emptyCursor,
+            richContext: false
+        ))
+        let instructedPlain = CloudPauseCoordinator.makeScopeKey(
+            appBundleIdentifier: app,
+            fieldSessionIdentifier: session,
+            scene: scene,
+            requestKind: .instructedReply,
+            richContext: false
+        )
+        #expect(instructedPlain == nil)
+        #expect(pausePlain != pauseRich)
+        #expect(pausePlain != emptyPlain)
+
+        // End-to-end through CloudPauseCoordinator: pause turns get distinct
+        // non-nil scopes when richContext flips, and instructed turns get nil.
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let spy = PromptSpyClient(reply: "works for me.")
+        let coordinator = makeCoordinator(spy: spy, root: root)
+        defer { Task { await coordinator.stop() } }
+
+        _ = await coordinator.complete(CloudPauseRequest(
+            kind: .pauseEscalation,
+            scrubbedContext: "Thursday ",
+            register: .chat,
+            scrubbedScene: scene,
+            appBundleIdentifier: app,
+            fieldSessionIdentifier: session,
+            richContext: false
+        ))
+        _ = await coordinator.complete(CloudPauseRequest(
+            kind: .pauseEscalation,
+            scrubbedContext: "Thursday ",
+            register: .chat,
+            scrubbedScene: scene,
+            appBundleIdentifier: app,
+            fieldSessionIdentifier: session,
+            richContext: true
+        ))
+        _ = await coordinator.complete(CloudPauseRequest(
+            kind: .instructedReply,
+            scrubbedContext: "Thursday ",
+            register: .chat,
+            scrubbedScene: scene,
+            appBundleIdentifier: app,
+            fieldSessionIdentifier: session,
+            instruction: "say thursday works",
+            richContext: true
+        ))
+
+        let keys = spy.recordedScopeKeys
+        #expect(keys.count == 3)
+        #expect(keys[0] == pausePlain)
+        #expect(keys[1] == pauseRich)
+        #expect(keys[0] != keys[1])
+        #expect(keys[2] == nil)
     }
 
     @Test("A read-ahead reply built in one scrub mode is never served in the other, and flipping the setting wipes it")

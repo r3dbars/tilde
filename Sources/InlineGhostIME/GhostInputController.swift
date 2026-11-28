@@ -349,10 +349,29 @@ final class GhostInputController: IMKInputController {
         _ replyID: String
     ) async -> GhostBrainResponse
     var instructedReplyCompletionForTesting: InstructedReplyCompletionHandler?
+    /// Test seam: overrides `IsSecureEventInputEnabled()` in unit tests.
+    /// Always `nil` in production.
+    var secureEventInputOverrideForTesting: (() -> Bool)?
+    /// Test seam: observes text-free instructed-reply stage tokens (such as
+    /// `"writing"`, `"inserted"`, `"restored"`, `"lost"`, `"discarded"`,
+    /// `"replacement-ignored"`). Always `nil` in production.
+    var onInstructedReplyStageForTesting: ((String) -> Void)?
+    /// Test seam: personal history capture instance used by this controller.
+    /// Defaults to `.shared`.
+    var personalHistoryCapture: PersonalHistoryCapture = .shared
     /// How long an `@@` request may run before the command is restored.
     var instructedReplyTimeoutSeconds: TimeInterval = GhostInputController.defaultInstructedReplyTimeoutSeconds
+    /// How often the `@@` spinner advances its frame.
+    var instructedReplySpinnerIntervalNanoseconds: UInt64 = GhostInputController.defaultInstructedReplySpinnerIntervalNanoseconds
+    /// How long a calm-reveal (Chromium/Electron) host gets before Tilde
+    /// re-checks whether `setMarkedText` replaced the `@@` command.
+    var instructedReplyCalmVerifyDelayNanoseconds: UInt64 = GhostInputController.defaultInstructedReplyCalmVerifyDelayNanoseconds
     /// The one `@@` instructed reply this controller is writing, if any.
     private var instructedReplyJob: InstructedReplyJob?
+
+    private func isSecureEventInputEnabled() -> Bool {
+        secureEventInputOverrideForTesting?() ?? IsSecureEventInputEnabled()
+    }
 
     /// AppKit `NSTextView` hosts where `insertText` replaces the marked range,
     /// so type-through can re-mark the remainder without a blank frame
@@ -548,18 +567,24 @@ final class GhostInputController: IMKInputController {
         guard let event, event.type == .keyDown, let client = sender as? IMKTextInput else {
             return false
         }
-        // While an `@@` reply is being written: Escape gives the command back,
-        // Return keeps writing (a second Return must never send the command),
-        // and any other key gives the command back first, then runs normally.
+        // While an `@@` reply is being written: under Secure Input restore at
+        // the verified anchor without swallowing keys; otherwise Escape gives
+        // the command back, Return keeps writing (a second Return must never
+        // send the command), and any other key gives the command back first,
+        // then runs normally.
         if instructedReplyJob != nil {
-            switch event.keyCode {
-            case 53:
-                restoreInstructedReply(client, reason: .escape)
-                return true
-            case 36, 76:
-                return true
-            default:
-                restoreInstructedReply(client, reason: .typed)
+            if isSecureEventInputEnabled() {
+                restoreInstructedReply(client, reason: .secureInput)
+            } else {
+                switch event.keyCode {
+                case 53:
+                    restoreInstructedReply(client, reason: .escape)
+                    return true
+                case 36, 76:
+                    return true
+                default:
+                    restoreInstructedReply(client, reason: .typed)
+                }
             }
         }
         let handlerStartedAt = ProcessInfo.processInfo.systemUptime
@@ -574,13 +599,13 @@ final class GhostInputController: IMKInputController {
                 )
             }
         }
-        let secureInput = IsSecureEventInputEnabled()
+        let secureInput = isSecureEventInputEnabled()
         if secureInput {
             handleReplyLabSecureInputStop()
             screenMemoryTypingTask?.cancel()
             screenMemoryTypingTask = nil
             notifyScreenMemory(.textFieldBlurred)
-            PersonalHistoryCapture.shared.sensitiveInputBegan()
+            personalHistoryCapture.sensitiveInputBegan()
             GhostOutcomeLedger.markPrivacyExcluded()
             Self.cadence.breakRun()
             breakHistorySegment()
@@ -621,10 +646,18 @@ final class GhostInputController: IMKInputController {
                 .isEmpty
             // `@@ <instruction>` + plain Return asks Cloud Pause to write the
             // message instead of sending; anything else is today's Return.
-            if isPlainReturn, beginInstructedReplyIfRequested(client) {
-                return true
+            // Reuse any 3,000-char read done for `@@` detection so an ordinary
+            // Return never pays for the same IPC read twice.
+            var prefetchedCommitSnapshot: (bundle: String, text: String?)?
+            if isPlainReturn {
+                switch beginInstructedReplyIfRequested(client) {
+                case .started:
+                    return true
+                case .notRequested(let snapshot):
+                    prefetchedCommitSnapshot = snapshot
+                }
             }
-            noteCommitKey(client, sends: isPlainReturn)
+            noteCommitKey(client, sends: isPlainReturn, prefetchedSnapshot: prefetchedCommitSnapshot)
         }
 
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -965,7 +998,7 @@ final class GhostInputController: IMKInputController {
         cancelCloudPauseWork(cancelInFlight: true)
         notifyScreenMemory(.textFieldBlurred)
         GhostStats.flush(force: true)
-        PersonalHistoryCapture.shared.flush()
+        personalHistoryCapture.flush()
         GhostOutcomeLedger.closeSegment()
         endComposition(client, reason: .focusLost)
         removeClickMonitor()
@@ -1092,14 +1125,18 @@ final class GhostInputController: IMKInputController {
     /// shortly after (or at the next key): a cleared field closes the segment
     /// on the pre-send text instead of scoring the sent span as deleted, and
     /// confirms a Reply Lab `.sent` outcome only when the field actually clears.
-    private func noteCommitKey(_ client: IMKTextInput, sends: Bool = true) {
+    private func noteCommitKey(
+        _ client: IMKTextInput,
+        sends: Bool = true,
+        prefetchedSnapshot: (bundle: String, text: String?)? = nil
+    ) {
         var scheduledReplyLabGeneration: Int?
         if ServedConfiguration.replyLabEnabled {
             if sends {
-                if IsSecureEventInputEnabled() {
+                if isSecureEventInputEnabled() {
                     handleReplyLabSecureInputStop()
                 } else {
-                    let currentBundle = client.bundleIdentifier() ?? ""
+                    let currentBundle = prefetchedSnapshot?.bundle ?? (client.bundleIdentifier() ?? "")
                     noteObservedBundle(currentBundle)
                     var cloudReplyID: String?
                     if let reply = activeCloudReply {
@@ -1117,20 +1154,24 @@ final class GhostInputController: IMKInputController {
                     // Every plain-Return send is a `.message` candidate (Reply
                     // Lab v2), confirmed only once the field clears.
                     if !currentBundle.isEmpty,
-                       !Self.isOutcomeExcluded(bundleIdentifier: currentBundle),
-                       let snapshot = readableReplyLabContextBeforeCaret(client),
-                       !snapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        replyLabSendGeneration &+= 1
-                        let generation = replyLabSendGeneration
-                        pendingReplyLabSend = PendingReplyLabSend(
-                            generation: generation,
-                            replyID: cloudReplyID,
-                            bundleIdentifier: currentBundle,
-                            snapshot: snapshot,
-                            linkedReplyIDs: messageAcceptedReplyIDs,
-                            messageStartedAt: messageStartedAt
-                        )
-                        scheduledReplyLabGeneration = generation
+                       !Self.isOutcomeExcluded(bundleIdentifier: currentBundle) {
+                        let snapshot = prefetchedSnapshot != nil
+                            ? prefetchedSnapshot?.text
+                            : readableReplyLabContextBeforeCaret(client)
+                        if let snapshot,
+                           !snapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            replyLabSendGeneration &+= 1
+                            let generation = replyLabSendGeneration
+                            pendingReplyLabSend = PendingReplyLabSend(
+                                generation: generation,
+                                replyID: cloudReplyID,
+                                bundleIdentifier: currentBundle,
+                                snapshot: snapshot,
+                                linkedReplyIDs: messageAcceptedReplyIDs,
+                                messageStartedAt: messageStartedAt
+                            )
+                            scheduledReplyLabGeneration = generation
+                        }
                     }
                 }
             }
@@ -1141,9 +1182,12 @@ final class GhostInputController: IMKInputController {
         }
         refractory.reset()
         let ledgerGeneration = GhostOutcomeLedger.noteCommitKey(readWindow: { [self] in
-            Self.isOutcomeExcluded(bundleIdentifier: client.bundleIdentifier() ?? "")
-                ? nil
-                : contextBeforeCaret(client)
+            let bundle = prefetchedSnapshot?.bundle ?? (client.bundleIdentifier() ?? "")
+            guard !Self.isOutcomeExcluded(bundleIdentifier: bundle) else { return nil }
+            if let text = prefetchedSnapshot?.text {
+                return text
+            }
+            return contextBeforeCaret(client)
         })
         guard ledgerGeneration != nil || scheduledReplyLabGeneration != nil else { return }
         let delays = CommitClearRule.checkDelaysMilliseconds
@@ -1318,10 +1362,10 @@ final class GhostInputController: IMKInputController {
     /// IMKit exposes no field semantics. Fail closed when the host protects a
     /// field with macOS secure event input.
     private func stopForSecureInput(_ client: IMKTextInput) -> Bool {
-        guard IsSecureEventInputEnabled() else { return false }
+        guard isSecureEventInputEnabled() else { return false }
         handleReplyLabSecureInputStop()
         emptyCursorFocusUntouchedSince = nil
-        PersonalHistoryCapture.shared.sensitiveInputBegan()
+        personalHistoryCapture.sensitiveInputBegan()
         GhostOutcomeLedger.markPrivacyExcluded()
         breakHistorySegment()
         dismiss(client, reason: .focusLost)
@@ -1987,10 +2031,11 @@ final class GhostInputController: IMKInputController {
         }
         let liveContext = contextBeforeCaret(liveClient, selection: field.selection)
         let liveTicket = ticket(context: liveContext, field: field)
+        let now = Date()
         let fieldMatches = liveTicket.matchesFieldState(of: exhaustedTicket)
         let settlingCalmHost = !fieldMatches
             && usesCalmReveal(for: field.bundleIdentifier)
-            && Date() < revealNotBefore
+            && now < revealNotBefore
             && priorChain.containsFieldState(matching: liveTicket)
         guard fieldMatches || settlingCalmHost else {
             return
@@ -2000,9 +2045,16 @@ final class GhostInputController: IMKInputController {
         ) else {
             return
         }
+        let fallbackToSchedule = {
+            guard fieldMatches, self.scheduleRevision == expectedRevision else { return }
+            self.scheduleSuggestion(for: liveClient, afterUserTyped: grapheme)
+        }
         switch response.outcome {
         case .suggestion:
-            guard let suggestion = response.suggestion, !suggestion.isEmpty else { return }
+            guard let suggestion = response.suggestion, !suggestion.isEmpty else {
+                fallbackToSchedule()
+                return
+            }
             let text = suggestion.first?.isWhitespace == true ? suggestion : " " + suggestion
             presentCachedContinuation(
                 text,
@@ -2013,26 +2065,37 @@ final class GhostInputController: IMKInputController {
                 priorChain: priorChain,
                 afterUserTyped: grapheme,
                 revealNotBefore: revealNotBefore,
+                now: now,
+                forceBuffer: !fieldMatches,
                 fallbackToScheduleOnNonGrowingEdge: false
             )
         case .unavailable:
             Self.summonBrainIfNeeded()
+            fallbackToSchedule()
         case .error, .timeout, .invalidRequest:
             GhostStats.recordFailure(response.outcome)
+            fallbackToSchedule()
         case .silence:
-            guard fieldMatches else { return }
-            let receipt = GhostDecisionReceipt(response)
-            schedulePauseEscalationIfEligible(
-                expectedRevision: expectedRevision,
-                expectedBundle: exhaustedTicket.bundleIdentifier,
-                expectedContext: liveContext,
-                boundary: Self.opportunityBoundary(
-                    context: liveContext,
-                    allowsPunctuation: Self.requestsAfterPunctuation,
-                    allowsMidWordContinuation: false
-                ),
-                receiptReason: receipt.reason
+            guard fieldMatches, scheduleRevision == expectedRevision else { return }
+            let boundary = Self.opportunityBoundary(
+                context: liveContext,
+                allowsPunctuation: Self.requestsAfterPunctuation,
+                allowsMidWordContinuation: false
             )
+            let receipt = GhostDecisionReceipt(response)
+            if boundary != nil,
+               ServedConfiguration.cloudPauseEnabled,
+               CloudPausePolicy.shouldEscalateAfterTier1Silence(reason: receipt.reason) {
+                schedulePauseEscalationIfEligible(
+                    expectedRevision: expectedRevision,
+                    expectedBundle: exhaustedTicket.bundleIdentifier,
+                    expectedContext: liveContext,
+                    boundary: boundary,
+                    receiptReason: receipt.reason
+                )
+            } else {
+                scheduleSuggestion(for: liveClient, afterUserTyped: grapheme)
+            }
         case .recorded:
             break
         }
@@ -2050,6 +2113,8 @@ final class GhostInputController: IMKInputController {
         priorChain: TypeThroughFieldChain,
         afterUserTyped grapheme: String,
         revealNotBefore providedRevealNotBefore: Date? = nil,
+        now providedNow: Date? = nil,
+        forceBuffer: Bool = false,
         fallbackToScheduleOnNonGrowingEdge: Bool = true
     ) {
         guard !stopForSecureInput(client) else { return }
@@ -2066,6 +2131,7 @@ final class GhostInputController: IMKInputController {
             bundleIdentifier: expected.bundleIdentifier,
             chained: false
         )
+        let now = providedNow ?? Date()
         cancelPendingWork()
         let continuationTicket = InlineSuggestionTicket(
             clientIdentifier: expected.clientIdentifier,
@@ -2078,7 +2144,7 @@ final class GhostInputController: IMKInputController {
         ServedConfiguration.adopt(response)
         let provenance = GhostProvenance(receipt: response, hostBundleIdentifier: expected.bundleIdentifier)
         apply(state.reduce(.awaitSuggestion(continuationTicket)), to: client)
-        if Date() < revealNotBefore {
+        if forceBuffer || now < revealNotBefore {
             bufferReveal(
                 text,
                 ticket: continuationTicket,
@@ -2631,7 +2697,7 @@ final class GhostInputController: IMKInputController {
         observation: InsertionObservation?
     ) {
         let bundle = observation?.bundle ?? client.bundleIdentifier()
-        guard let permit = PersonalHistoryCapture.shared.permit(
+        guard let permit = personalHistoryCapture.permit(
             appBundleIdentifier: bundle,
             secureInput: secureInput
         ) else {
@@ -2643,7 +2709,7 @@ final class GhostInputController: IMKInputController {
             selection: client.selectedRange()
         )
         guard prepareHistoryInsertion(text, observation: observed) else { return }
-        PersonalHistoryCapture.shared.record(
+        personalHistoryCapture.record(
             text: text,
             source: source,
             sessionIdentifier: historySegmentIdentifier,
@@ -4036,15 +4102,31 @@ final class GhostInputController: IMKInputController {
         let commandRange: NSRange
         let style: [NSAttributedString.Key: Any]
         var spinnerFrame: String
+        var isVerifyingReplacement: Bool
+        var verificationTask: Task<Void, Never>?
         var requestTask: Task<Void, Never>?
         var spinnerTask: Task<Void, Never>?
         var timeoutTask: Task<Void, Never>?
 
         func cancelTasks() {
+            verificationTask?.cancel()
             requestTask?.cancel()
             spinnerTask?.cancel()
             timeoutTask?.cancel()
         }
+    }
+
+    private enum InstructedReplyStartOutcome {
+        case started
+        case notRequested(prefetchedSnapshot: (bundle: String, text: String?)?)
+    }
+
+    private enum InstructedReplyAnchor: Equatable {
+        /// The spinner is still marked at `commandRange.location`.
+        case marked
+        /// The host finalized one of the spinner frames into real text starting
+        /// at `commandRange.location`.
+        case committedSpinner(NSRange)
     }
 
     /// Why an instructed reply ended without inserting a message. Fixed
@@ -4061,7 +4143,11 @@ final class GhostInputController: IMKInputController {
     }
 
     static let instructedReplySpinnerFrames = ["\u{270D}\u{FE0E} writing.", "\u{270D}\u{FE0E} writing..", "\u{270D}\u{FE0E} writing..."]
-    static let instructedReplySpinnerIntervalNanoseconds: UInt64 = 400_000_000
+    private static let instructedReplySpinnerFramesLongestFirst = instructedReplySpinnerFrames.sorted {
+        $0.utf16.count > $1.utf16.count
+    }
+    static let defaultInstructedReplySpinnerIntervalNanoseconds: UInt64 = 400_000_000
+    static let defaultInstructedReplyCalmVerifyDelayNanoseconds: UInt64 = 80_000_000
     /// After this long the writer gets their command back untouched.
     static let defaultInstructedReplyTimeoutSeconds: TimeInterval = 20
 
@@ -4070,12 +4156,25 @@ final class GhostInputController: IMKInputController {
         category: "instructed-reply"
     )
 
+    private func recordInstructedReplyStage(_ stage: String, reason: InstructedReplyRestoreReason? = nil) {
+        if let reason {
+            Self.instructedReplyLogger.notice(
+                "instructed-reply stage=\(stage, privacy: .public) reason=\(reason.rawValue, privacy: .public)"
+            )
+        } else {
+            Self.instructedReplyLogger.notice("instructed-reply stage=\(stage, privacy: .public)")
+        }
+        onInstructedReplyStageForTesting?(stage)
+    }
+
     /// Finds an `@@` command ending at the caret: the LAST `@@` that sits at
-    /// the start of the field or right after whitespace, followed by a
-    /// non-blank instruction of at most
-    /// `GhostBrainRequest.maximumInstructionCharacters` with no newline
-    /// between it and the caret. `textBeforeCaret` must be the strict read of
-    /// the window ending at `caretLocation`. Pure; `nil` means plain Return.
+    /// the start of the field or right after whitespace, with no other `@@`
+    /// earlier on the same line, no rich-text attachment (`U+FFFC`) inside the
+    /// command span, no newline between it and the caret, and a non-blank
+    /// instruction starting with a letter and of at most
+    /// `GhostBrainRequest.maximumInstructionCharacters`. `textBeforeCaret`
+    /// must be the strict read of the window ending at `caretLocation`. Pure;
+    /// `nil` means plain Return.
     static func instructedReplyCommand(
         textBeforeCaret text: String,
         caretLocation: Int
@@ -4084,10 +4183,14 @@ final class GhostInputController: IMKInputController {
         let ns = text as NSString
         let windowStart = caretLocation - ns.length
         guard windowStart >= 0 else { return nil }
+        let lastNewline = ns.rangeOfCharacter(from: .newlines, options: .backwards)
+        let lineStart = lastNewline.location == NSNotFound ? 0 : NSMaxRange(lastNewline)
         var searchEnd = ns.length
         while searchEnd >= 2 {
             let found = ns.range(of: "@@", options: .backwards, range: NSRange(location: 0, length: searchEnd))
             guard found.location != NSNotFound else { return nil }
+            // Any newline between `@@` and the caret means no command on this line.
+            guard found.location >= lineStart else { return nil }
             let atBoundary: Bool
             if found.location == 0 {
                 // The window may start mid-document; only a real field start counts.
@@ -4098,11 +4201,22 @@ final class GhostInputController: IMKInputController {
                 } ?? false
             }
             if atBoundary {
+                // Git diff hunk headers (`@@ -1,2 +1,3 @@ def foo():`) and
+                // lines with an earlier `@@` must never trigger.
+                let earlierOnLine = NSRange(location: lineStart, length: found.location - lineStart)
+                if earlierOnLine.length > 0,
+                   ns.range(of: "@@", range: earlierOnLine).location != NSNotFound {
+                    return nil
+                }
                 let afterStart = found.location + found.length
                 let raw = ns.substring(from: afterStart)
                 guard raw.rangeOfCharacter(from: .newlines) == nil else { return nil }
+                // Rich-text attachments / mentions (`U+FFFC`) inside the
+                // command span would be lost on replacement.
+                guard !raw.unicodeScalars.contains("\u{FFFC}") else { return nil }
                 let instruction = raw.trimmingCharacters(in: .whitespaces)
-                guard !instruction.isEmpty,
+                guard let first = instruction.first,
+                      first.isLetter,
                       instruction.count <= GhostBrainRequest.maximumInstructionCharacters else { return nil }
                 return InstructedReplyCommand(
                     instruction: instruction,
@@ -4134,26 +4248,40 @@ final class GhostInputController: IMKInputController {
 
     /// Plain Return over a valid `@@` command with Cloud Pause on: swallow
     /// the Return, put a small marked-text spinner where the command was, and
-    /// ask the app to write the message. `false` leaves Return exactly as it
-    /// always was.
-    private func beginInstructedReplyIfRequested(_ client: IMKTextInput) -> Bool {
-        guard instructedReplyJob == nil, !IsSecureEventInputEnabled() else { return false }
+    /// ask the app to write the message. `.notRequested` leaves Return as it
+    /// always was and carries any already-read snapshot so `noteCommitKey`
+    /// need not repeat the IPC read.
+    private func beginInstructedReplyIfRequested(_ client: IMKTextInput) -> InstructedReplyStartOutcome {
+        guard instructedReplyJob == nil, !isSecureEventInputEnabled() else {
+            return .notRequested(prefetchedSnapshot: nil)
+        }
         let bundle = client.bundleIdentifier() ?? ""
         guard Self.isInstructedReplyEligible(
             cloudPauseEnabled: ServedConfiguration.cloudPauseEnabled,
             suggestionsActive: Self.suggestionsActiveInDefaults(),
-            isSecureInput: IsSecureEventInputEnabled(),
+            isSecureInput: isSecureEventInputEnabled(),
             bundleIdentifier: bundle
-        ) else { return false }
+        ) else {
+            return .notRequested(prefetchedSnapshot: nil)
+        }
         let selection = client.selectedRange()
-        guard let text = Self.readableReplyLabContext(
+        let text = Self.readableReplyLabContext(
             isSecureInput: false,
             selection: selection,
             readSubstring: { client.attributedSubstring(from: $0)?.string }
-        ), let command = Self.instructedReplyCommand(
-            textBeforeCaret: text,
-            caretLocation: selection.location
-        ) else { return false }
+        )
+        guard let text,
+              let command = Self.instructedReplyCommand(
+                  textBeforeCaret: text,
+                  caretLocation: selection.location
+              ) else {
+            return .notRequested(prefetchedSnapshot: (bundle: bundle, text: text))
+        }
+        // Confirm the host's document coordinates actually hold the command
+        // text before replacing anything (catches UTF-16 offset misreports).
+        guard client.attributedSubstring(from: command.commandRange)?.string == command.commandText else {
+            return .notRequested(prefetchedSnapshot: (bundle: bundle, text: text))
+        }
 
         // Any visible ghost goes first and is never committed.
         dismiss(client, reason: .replaced)
@@ -4163,38 +4291,100 @@ final class GhostInputController: IMKInputController {
         let firstFrame = Self.instructedReplySpinnerFrames[0]
         client.setMarkedText(
             NSAttributedString(string: firstFrame, attributes: style),
-            selectionRange: NSRange(location: 0, length: 0),
+            selectionRange: NSRange(location: firstFrame.utf16.count, length: 0),
             replacementRange: command.commandRange
         )
-        guard Self.hostReplacedCommand(client, command: command) else {
-            // The host ignored `replacementRange`: the command is still in
-            // the field, so clear the spinner and leave it exactly as typed.
-            client.setMarkedText(
-                "",
-                selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: Self.unset
+        if Self.hostReplacedCommand(client, command: command) {
+            dropHistorySegment()
+            resetFallback()
+            let jobID = UUID()
+            let replyID = UUID().uuidString
+            instructedReplyJob = InstructedReplyJob(
+                id: jobID,
+                replyID: replyID,
+                bundleIdentifier: bundle,
+                commandText: command.commandText,
+                commandRange: command.commandRange,
+                style: style,
+                spinnerFrame: firstFrame,
+                isVerifyingReplacement: false
             )
-            Self.instructedReplyLogger.notice("instructed-reply stage=replacement-ignored")
-            return true
+            startInstructedReplyTasks(jobID: jobID, replyID: replyID, bundle: bundle, command: command)
+            installClickMonitorIfNeeded(bundle: bundle)
+            recordInstructedReplyStage("writing")
+            return .started
         }
 
-        breakHistorySegment()
-        resetFallback()
-        let jobID = UUID()
-        let replyID = UUID().uuidString
-        var job = InstructedReplyJob(
-            id: jobID,
-            replyID: replyID,
-            bundleIdentifier: bundle,
-            commandText: command.commandText,
-            commandRange: command.commandRange,
-            style: style,
-            spinnerFrame: firstFrame
-        )
+        // Chromium/Electron hosts may apply `setMarkedText` asynchronously;
+        // re-check once after a short delay before deciding it was ignored.
+        if usesCalmReveal(for: bundle) {
+            dropHistorySegment()
+            resetFallback()
+            let jobID = UUID()
+            let replyID = UUID().uuidString
+            let verifyDelay = instructedReplyCalmVerifyDelayNanoseconds
+            var job = InstructedReplyJob(
+                id: jobID,
+                replyID: replyID,
+                bundleIdentifier: bundle,
+                commandText: command.commandText,
+                commandRange: command.commandRange,
+                style: style,
+                spinnerFrame: firstFrame,
+                isVerifyingReplacement: true
+            )
+            job.verificationTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: verifyDelay)
+                guard !Task.isCancelled,
+                      let self,
+                      var liveJob = self.instructedReplyJob,
+                      liveJob.id == jobID else { return }
+                guard let liveClient = self.activeClient() else {
+                    self.discardInstructedReply()
+                    return
+                }
+                guard !self.isSecureEventInputEnabled() else {
+                    self.restoreInstructedReply(liveClient, reason: .secureInput)
+                    return
+                }
+                guard (liveClient.bundleIdentifier() ?? "") == liveJob.bundleIdentifier else {
+                    self.discardInstructedReply()
+                    return
+                }
+                guard Self.hostReplacedCommand(liveClient, command: command) else {
+                    self.instructedReplyJob = nil
+                    liveJob.cancelTasks()
+                    if !self.state.isVisible { self.removeClickMonitor() }
+                    self.abortIgnoredInstructedReplyReplacement(liveClient, command: command)
+                    return
+                }
+                liveJob.isVerifyingReplacement = false
+                liveJob.verificationTask = nil
+                self.instructedReplyJob = liveJob
+                self.startInstructedReplyTasks(jobID: jobID, replyID: replyID, bundle: bundle, command: command)
+                self.recordInstructedReplyStage("writing")
+            }
+            instructedReplyJob = job
+            installClickMonitorIfNeeded(bundle: bundle)
+            return .started
+        }
+
+        abortIgnoredInstructedReplyReplacement(client, command: command)
+        return .started
+    }
+
+    private func startInstructedReplyTasks(
+        jobID: UUID,
+        replyID: String,
+        bundle: String,
+        command: InstructedReplyCommand
+    ) {
+        guard var job = instructedReplyJob, job.id == jobID else { return }
+        let spinnerInterval = instructedReplySpinnerIntervalNanoseconds
         job.spinnerTask = Task { @MainActor [weak self] in
             var index = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: Self.instructedReplySpinnerIntervalNanoseconds)
+                try? await Task.sleep(nanoseconds: spinnerInterval)
                 guard !Task.isCancelled, let self else { return }
                 index = (index + 1) % Self.instructedReplySpinnerFrames.count
                 self.advanceInstructedReplySpinner(jobID: jobID, frame: Self.instructedReplySpinnerFrames[index])
@@ -4228,9 +4418,25 @@ final class GhostInputController: IMKInputController {
             await self?.finishInstructedReply(jobID: jobID, response: response)
         }
         instructedReplyJob = job
-        installClickMonitorIfNeeded(bundle: bundle)
-        Self.instructedReplyLogger.notice("instructed-reply stage=writing")
-        return true
+    }
+
+    /// Cleans up after a host appears to ignore `replacementRange`: clear the
+    /// marked spinner only if the original command text is still present at
+    /// `commandRange` (if the command is gone, the spinner did replace it and
+    /// clearing would erase it).
+    private func abortIgnoredInstructedReplyReplacement(
+        _ client: IMKTextInput,
+        command: InstructedReplyCommand
+    ) {
+        if !isSecureEventInputEnabled(),
+           client.attributedSubstring(from: command.commandRange)?.string == command.commandText {
+            client.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: Self.unset
+            )
+        }
+        recordInstructedReplyStage("replacement-ignored")
     }
 
     /// True when the host put the spinner where the command was. A host that
@@ -4246,40 +4452,71 @@ final class GhostInputController: IMKInputController {
 
     private func advanceInstructedReplySpinner(jobID: UUID, frame: String) {
         guard var job = instructedReplyJob, job.id == jobID, let client = activeClient() else { return }
-        guard !IsSecureEventInputEnabled() else {
+        guard !isSecureEventInputEnabled() else {
             restoreInstructedReply(client, reason: .secureInput)
+            return
+        }
+        let marked = client.markedRange()
+        guard marked.location == job.commandRange.location, marked.length > 0 else {
+            // The spinner is no longer marked at the command location (the
+            // host finalized or moved it). Stop ticking and resolve safely
+            // instead of marking a second spinner.
+            restoreInstructedReply(client, reason: .commitComposition)
             return
         }
         job.spinnerFrame = frame
         instructedReplyJob = job
         client.setMarkedText(
             NSAttributedString(string: frame, attributes: job.style),
-            selectionRange: NSRange(location: 0, length: 0),
+            selectionRange: NSRange(location: frame.utf16.count, length: 0),
             replacementRange: Self.unset
         )
     }
 
-    /// Replaces the spinner with `text` as real inserted text. `insertText`
-    /// replaces marked text; if the host already finalized the spinner into
-    /// real text on its own, that committed spinner is replaced instead, so
-    /// the spinner can never stay behind as typed text.
-    private func replaceInstructedReplySpinner(with text: String, job: InstructedReplyJob, client: IMKTextInput) {
-        if client.markedRange().location == NSNotFound,
-           let committed = Self.committedSpinnerRange(job.spinnerFrame, client: client) {
-            client.insertText(text, replacementRange: committed)
-        } else {
-            client.insertText(text, replacementRange: Self.unset)
+    /// Looks for a verified spinner anchor at `job.commandRange.location`:
+    /// either the active marked range starts there, or (outside Secure Input)
+    /// any spinner frame was finalized into real text starting exactly there.
+    private static func verifiedInstructedReplyAnchor(
+        for job: InstructedReplyJob,
+        client: IMKTextInput,
+        allowDocumentRead: Bool
+    ) -> InstructedReplyAnchor? {
+        let marked = client.markedRange()
+        if marked.location == job.commandRange.location, marked.length > 0 {
+            return .marked
         }
+        if allowDocumentRead,
+           let committed = committedSpinnerRange(at: job.commandRange.location, client: client) {
+            return .committedSpinner(committed)
+        }
+        return nil
     }
 
-    private static func committedSpinnerRange(_ frame: String, client: IMKTextInput) -> NSRange? {
-        let selection = client.selectedRange()
-        let length = frame.utf16.count
-        guard selection.location != NSNotFound, selection.length == 0, selection.location >= length else {
-            return nil
+    /// Checks whether ANY spinner frame was committed as real text starting
+    /// exactly at `location` (longest frame first so `"writing..."` is matched
+    /// before `"writing."`).
+    private static func committedSpinnerRange(at location: Int, client: IMKTextInput) -> NSRange? {
+        guard location != NSNotFound, location >= 0 else { return nil }
+        for frame in instructedReplySpinnerFramesLongestFirst {
+            let range = NSRange(location: location, length: frame.utf16.count)
+            if client.attributedSubstring(from: range)?.string == frame {
+                return range
+            }
         }
-        let range = NSRange(location: selection.location - length, length: length)
-        return client.attributedSubstring(from: range)?.string == frame ? range : nil
+        return nil
+    }
+
+    private static func writeToVerifiedAnchor(
+        _ text: String,
+        anchor: InstructedReplyAnchor,
+        client: IMKTextInput
+    ) {
+        switch anchor {
+        case .marked:
+            client.insertText(text, replacementRange: unset)
+        case .committedSpinner(let range):
+            client.insertText(text, replacementRange: range)
+        }
     }
 
     @MainActor
@@ -4299,7 +4536,7 @@ final class GhostInputController: IMKInputController {
             discardInstructedReply()
             return
         }
-        guard !IsSecureEventInputEnabled() else {
+        guard !isSecureEventInputEnabled() else {
             restoreInstructedReply(client, reason: .secureInput)
             return
         }
@@ -4317,10 +4554,30 @@ final class GhostInputController: IMKInputController {
         instructedReplyJob = nil
         job.cancelTasks()
         if !state.isVisible { removeClickMonitor() }
-        replaceInstructedReplySpinner(with: text, job: job, client: client)
+        guard let anchor = Self.verifiedInstructedReplyAnchor(
+            for: job,
+            client: client,
+            allowDocumentRead: true
+        ) else {
+            // Without a verified spinner anchor, drop the reply; re-insert the
+            // command only when an empty caret sits exactly at `commandRange`.
+            let selection = client.selectedRange()
+            if selection.location == job.commandRange.location, selection.length == 0 {
+                client.insertText(
+                    job.commandText,
+                    replacementRange: NSRange(location: job.commandRange.location, length: 0)
+                )
+                recordInstructedReplyStage("restored", reason: .commitComposition)
+            } else {
+                recordInstructedReplyStage("lost")
+            }
+            reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
+            return
+        }
+        Self.writeToVerifiedAnchor(text, anchor: anchor, client: client)
         breakHistorySegment()
         resetFallback()
-        Self.instructedReplyLogger.notice("instructed-reply stage=inserted")
+        recordInstructedReplyStage("inserted")
 
         // Reply Lab: the inserted message was shown and accepted whole, and a
         // later Return that clears the field reports `.sent` for it.
@@ -4347,26 +4604,62 @@ final class GhostInputController: IMKInputController {
         noteReplyLabAccepted(job.replyID)
     }
 
-    /// Puts the writer's exact `@@…` command back where the spinner is. Under
-    /// Secure Input nothing is typed: the spinner is cleared instead.
+    /// Puts the writer's exact `@@…` command back at a verified anchor (or an
+    /// empty caret at `commandRange.location` outside Secure Input). Under
+    /// Secure Input reads nothing beyond `markedRange`; if no verified anchor
+    /// holds, drops without touching the field and logs stage `"lost"`.
     private func restoreInstructedReply(_ client: IMKTextInput?, reason: InstructedReplyRestoreReason) {
         guard let job = instructedReplyJob else { return }
         instructedReplyJob = nil
         job.cancelTasks()
         if !state.isVisible { removeClickMonitor() }
         if let client {
-            if IsSecureEventInputEnabled() {
-                client.setMarkedText(
-                    "",
-                    selectionRange: NSRange(location: 0, length: 0),
-                    replacementRange: Self.unset
-                )
+            if isSecureEventInputEnabled() {
+                if let anchor = Self.verifiedInstructedReplyAnchor(
+                    for: job,
+                    client: client,
+                    allowDocumentRead: false
+                ) {
+                    Self.writeToVerifiedAnchor(job.commandText, anchor: anchor, client: client)
+                    recordInstructedReplyStage("restored", reason: reason)
+                } else {
+                    recordInstructedReplyStage("lost", reason: reason)
+                }
+            } else if job.isVerifyingReplacement,
+                      client.attributedSubstring(from: job.commandRange)?.string == job.commandText {
+                // Async calm-host replacement had not taken effect yet: the
+                // command is still intact in place.
+                if client.markedRange().location != NSNotFound {
+                    client.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: Self.unset
+                    )
+                }
+                recordInstructedReplyStage("restored", reason: reason)
+            } else if let anchor = Self.verifiedInstructedReplyAnchor(
+                for: job,
+                client: client,
+                allowDocumentRead: true
+            ) {
+                Self.writeToVerifiedAnchor(job.commandText, anchor: anchor, client: client)
+                recordInstructedReplyStage("restored", reason: reason)
             } else {
-                replaceInstructedReplySpinner(with: job.commandText, job: job, client: client)
+                let selection = client.selectedRange()
+                if selection.location == job.commandRange.location, selection.length == 0 {
+                    client.insertText(
+                        job.commandText,
+                        replacementRange: NSRange(location: job.commandRange.location, length: 0)
+                    )
+                    recordInstructedReplyStage("restored", reason: reason)
+                } else {
+                    recordInstructedReplyStage("lost", reason: reason)
+                }
             }
+        } else {
+            recordInstructedReplyStage("lost", reason: reason)
         }
         reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
-        Self.instructedReplyLogger.notice("instructed-reply stage=restored reason=\(reason.rawValue, privacy: .public)")
     }
 
     /// Ends a job without touching any host (the field it belonged to is gone).
@@ -4375,11 +4668,12 @@ final class GhostInputController: IMKInputController {
         instructedReplyJob = nil
         job.cancelTasks()
         if !state.isVisible { removeClickMonitor() }
-        Self.instructedReplyLogger.notice("instructed-reply stage=discarded")
+        recordInstructedReplyStage("discarded")
     }
 
     var isInstructedReplyWritingForTesting: Bool { instructedReplyJob != nil }
     var instructedReplyIDForTesting: String? { instructedReplyJob?.replyID }
+    var scheduleRevisionForTesting: Int { scheduleRevision }
 
     var activeCloudReplyIDForTesting: String? { activeCloudReply?.replyID }
     var isGhostVisibleForTesting: Bool { state.isVisible }
@@ -4648,7 +4942,7 @@ final class GhostInputController: IMKInputController {
     ) {
         guard Self.shouldReportCloudReplyOutcome(
             replyLabEnabled: ServedConfiguration.replyLabEnabled,
-            isSecureInput: IsSecureEventInputEnabled()
+            isSecureInput: isSecureEventInputEnabled()
         ) else { return }
         let event = ReplyOutcomeEvent(
             replyID: replyID,
@@ -4673,6 +4967,15 @@ final class GhostInputController: IMKInputController {
     private func breakHistorySegment() {
         historySegmentIdentifier = UUID().uuidString
         historyOwner = nil
+    }
+
+    /// Ends the current Personal History segment AND drops any buffered
+    /// keystrokes in it (used when an `@@` command starts so the command never
+    /// becomes personalization data or a voice example).
+    private func dropHistorySegment() {
+        let segment = historySegmentIdentifier
+        breakHistorySegment()
+        personalHistoryCapture.discardSegment(sessionIdentifier: segment)
     }
 
     private func invalidateHistoryContinuity() {

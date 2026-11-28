@@ -49,8 +49,8 @@ public struct CloudPausePrompt: Equatable, Sendable {
 /// `.forPersistence` plus local-path stripping, so structured secrets, emails,
 /// phone numbers, and local paths never leave the device. Under the owner opt-in
 /// `CloudPauseSendsRichContext` (`richContext == true`) it is `.forPromptContext`:
-/// structured secrets (API keys, tokens, passwords, cards) are still removed, while
-/// emails, phone numbers, and local paths are kept.
+/// structured secrets (card numbers, IBANs, SSNs, API-key shapes, JWTs, and PEM
+/// keys) are still removed, while emails, phone numbers, and local paths are kept.
 public enum CloudPausePromptBuilder {
     public static let defaultTargetModel = "gpt-6.2-sol"
     public static let maxTypedPrefixCharacters = 1_200

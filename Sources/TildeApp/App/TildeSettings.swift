@@ -130,10 +130,11 @@ struct TildeSettings {
 
     /// Owner-approved opt-in: scrub every Cloud Pause prompt surface with
     /// `SecretRules.ScrubConfig.forPromptContext` instead of `.forPersistence`
-    /// and stop stripping local file paths. Structured secrets (API keys,
-    /// tokens, passwords, cards) are still removed; emails, phone numbers,
-    /// names, window titles, and local paths may be sent. Strictly OFF by
-    /// default; has no effect unless Cloud Pause Thinker is on.
+    /// and stop stripping local file paths. Structured secrets (card numbers,
+    /// IBANs, SSNs, API-key shapes, JWTs, and PEM keys) are still removed;
+    /// emails, phone numbers, names, window titles, and local paths may be
+    /// sent. Strictly OFF by default; has no effect unless Cloud Pause Thinker
+    /// is on.
     var cloudPauseSendsRichContext: Bool {
         get { app.object(forKey: AppKey.cloudPauseSendsRichContext.rawValue) as? Bool ?? false }
         nonmutating set { app.set(newValue, forKey: AppKey.cloudPauseSendsRichContext.rawValue) }

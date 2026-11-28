@@ -134,6 +134,42 @@ struct PersonalHistoryCaptureTests {
         #expect(events.map(\.sessionIdentifier).sorted() == ["kept-a", "kept-b"])
     }
 
+    @Test("discardSegment drops buffered and subsequent events for that segment while preserving others")
+    func discardSegmentDropsOnlyTargetSegment() async {
+        let fixture = Fixture()
+        fixture.enable()
+        let permit = fixture.capture.permit(
+            appBundleIdentifier: "com.example.Editor",
+            secureInput: false
+        )!
+        fixture.capture.record(
+            text: "kept text",
+            source: .typed,
+            sessionIdentifier: "seg-keep",
+            permit: permit
+        )
+        fixture.capture.record(
+            text: "@@ tell her yes",
+            source: .typed,
+            sessionIdentifier: "seg-command",
+            permit: permit
+        )
+        fixture.capture.discardSegment(sessionIdentifier: "seg-command")
+        // Late events on the same discarded segment are also ignored.
+        fixture.capture.record(
+            text: " trailing",
+            source: .typed,
+            sessionIdentifier: "seg-command",
+            permit: permit
+        )
+        await fixture.capture.flushAndWait()
+
+        let events = await fixture.sink.events
+        #expect(events.count == 1)
+        #expect(events.first?.sessionIdentifier == "seg-keep")
+        #expect(events.first?.text == "kept text")
+    }
+
     private actor Sink {
         private(set) var events: [PersonalHistoryEvent] = []
 

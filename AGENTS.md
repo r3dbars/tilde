@@ -48,10 +48,10 @@ safer, or simpler.
   2. locally scrubbed active screen scene/conversation context (only when
      Screen Memory is ON and neither sensitive nor excluded),
   3. top-K locally scrubbed relevant on-device Transcripted memory snippets, and
-  4. (strictly opt-in, OFF by default) a `SecretRules`- and
-     local-path-scrubbed sample of the writer's own past messages as style
-     examples when `CloudPauseSendsPersonalVoice` and Personal History are
-     both ON.
+  4. (strictly opt-in, OFF by default) a `SecretRules`-scrubbed sample of the
+     writer's own past messages as style examples when
+     `CloudPauseSendsPersonalVoice` and Personal History are both ON (local
+     paths are also stripped unless rich context is ON).
   **Personal History is never sent off-device** (even when Cloud Pause Thinker
   is enabled), except as scrubbed style examples under the separate
   owner-approved `CloudPauseSendsPersonalVoice` opt-in (OFF by default). Raw
@@ -70,10 +70,14 @@ safer, or simpler.
     block the request but is dropped from the prompt and never recorded;
     memories; voice examples only under `CloudPauseSendsPersonalVoice`). A
     marked-text spinner replaces the command, and the finished message is
-    inserted as real text through IMKit (`insertText`), never sent; Escape, a
-    failure, a timeout, any other key, a click, or a composition ending puts
-    the exact command back. It is a live turn only: never read ahead, never
-    cached.
+    inserted as real text through IMKit (`insertText`) only at a verified
+    anchor (the marked spinner or a committed spinner at the command's
+    location), never sent; Escape, a failure, a timeout, any other key, a
+    click, Secure Input, or a composition ending restores the exact command at
+    a verified anchor (or an empty caret at the command's location outside
+    Secure Input) and otherwise drops the write and logs a text-free `"lost"`
+    stage without touching the field. It is a live turn only: never read
+    ahead, never cached.
   - **Rich context (owner opt-in, 2026-11-28):** `CloudPauseSendsRichContext`,
     strictly OFF by default and effective only while Cloud Pause Thinker is
     ON. When ON, every cloud prompt surface (text before cursor, scene and
@@ -81,9 +85,9 @@ safer, or simpler.
     and drafts, on live, read-ahead, and instructed requests alike) is
     scrubbed with `SecretRules.ScrubConfig.forPromptContext` instead of
     `.forPersistence`, and local paths are no longer stripped: structured
-    secrets (API keys, tokens, passwords, card numbers, and the other
-    `SecretRules` shapes) are still removed, while emails, phone numbers,
-    names, window titles, and local paths may be sent. Changing it wipes the
+    secrets (card numbers, IBANs, SSNs, API-key shapes, JWTs, and PEM keys)
+    are still removed, while emails, phone numbers, names, window titles, and
+    local paths may be sent. Changing it wipes the
     memory-only read-ahead cache, and a reply prefetched under one setting is
     never served under the other. The on-device memory index itself stays
     `.forPersistence`-scrubbed. When OFF, scrubbing is exactly as before.

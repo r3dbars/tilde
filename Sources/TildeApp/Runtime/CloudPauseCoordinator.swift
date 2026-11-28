@@ -803,12 +803,14 @@ actor CloudPauseCoordinator {
             return (nil, .incomplete)
         }
 
-        let scopeKey: String? = useStandbyScope
+        let scopeKey: String? = (useStandbyScope || promptKind == .instructedReply)
             ? nil
             : Self.makeScopeKey(
                 appBundleIdentifier: request.appBundleIdentifier,
                 fieldSessionIdentifier: request.fieldSessionIdentifier,
-                scene: request.scrubbedScene
+                scene: request.scrubbedScene,
+                requestKind: promptKind,
+                richContext: request.richContext
             )
         guard let (usedBackend, client) = await resolveActiveClient() else {
             return (nil, .incomplete)
@@ -955,18 +957,24 @@ actor CloudPauseCoordinator {
     }
 
     /// Privacy-safe SHA-256 scope key built from `appBundleIdentifier`,
-    /// `fieldSessionIdentifier`, and scrubbed `scene.windowTitle` so warm Codex
-    /// threads stay strictly isolated per `(app, field session, window)` while
-    /// raw window titles and session IDs never appear in keys or diagnostics.
+    /// `fieldSessionIdentifier`, scrubbed `scene.windowTitle`, `requestKind`,
+    /// and `richContext` so warm provider threads stay strictly isolated per
+    /// `(app, field session, window, request kind, scrub mode)` while raw
+    /// window titles and session IDs never appear in keys or diagnostics.
     ///
-    /// Returns `nil` whenever any of the three components is missing or empty,
-    /// disabling warm reuse for that turn so the client promotes a clean
-    /// zero-data standby thread with zero risk of cross-conversation bleed.
+    /// Returns `nil` for `.instructedReply` (each explicit `@@` turn runs on a
+    /// clean thread and never shares a warm thread with pause turns) and
+    /// whenever any of the identity components is missing or empty, disabling
+    /// warm reuse for that turn so the client promotes a clean zero-data
+    /// standby thread with zero risk of cross-conversation bleed.
     static func makeScopeKey(
         appBundleIdentifier: String?,
         fieldSessionIdentifier: String?,
-        scene: ScreenScene.Scene?
+        scene: ScreenScene.Scene?,
+        requestKind: CloudPauseRequestKind = .pauseEscalation,
+        richContext: Bool = false
     ) -> String? {
+        guard requestKind != .instructedReply else { return nil }
         guard let app = appBundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
               !app.isEmpty,
               let session = fieldSessionIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -975,7 +983,7 @@ actor CloudPauseCoordinator {
               !title.isEmpty else {
             return nil
         }
-        let raw = "\(app)|\(session)|\(title)"
+        let raw = "\(app)|\(session)|\(title)|\(requestKind.rawValue)|rich=\(richContext ? 1 : 0)"
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

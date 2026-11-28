@@ -26,9 +26,10 @@ cursor in
 the focused field, (2) locally scrubbed active screen scene/conversation
 context (only when Screen Memory is ON and neither sensitive nor excluded),
 (3) top-K locally scrubbed relevant on-device Transcripted memory snippets, and
-(4) (strictly opt-in, OFF by default) a `SecretRules`- and local-path-scrubbed
-sample of the writer's own past messages as style examples when
-`CloudPauseSendsPersonalVoice` and Personal History are both ON.
+(4) (strictly opt-in, OFF by default) a `SecretRules`-scrubbed sample of the
+writer's own past messages as style examples when
+`CloudPauseSendsPersonalVoice` and Personal History are both ON (local paths
+are also stripped unless rich context is ON).
 **Personal History is never sent off-device** (even when Cloud Pause Thinker is
 enabled), except as scrubbed style examples under the separate owner-approved
 `CloudPauseSendsPersonalVoice` opt-in (OFF by default); raw unscrubbed text
@@ -41,12 +42,15 @@ plain Return is an explicit, user-invoked Cloud Pause request; the instruction
 is sent with the same scrubbing as text before cursor (plus the draft before
 `@@` and the usual gated sources; a sensitive scene is dropped, not sent), a
 marked spinner stands in for the command, and the finished message is inserted
-as real text via IMKit, never sent; any other ending restores the exact
-command; never read ahead or cached. **Rich context**
+as real text via IMKit only at a verified anchor, never sent; any other ending
+(including Secure Input) restores the exact command at a verified anchor (or
+an empty caret at the command's location outside Secure Input) and otherwise
+drops the write and logs `"lost"`; never read ahead or cached. **Rich context**
 (`CloudPauseSendsRichContext`, owner opt-in, OFF by default, effective only
 with Cloud Pause ON): every cloud prompt surface is scrubbed with
 `SecretRules.ScrubConfig.forPromptContext` and local paths are kept, so
-secrets are still removed while emails, phone numbers, names, window titles,
+structured secrets (card numbers, IBANs, SSNs, API-key shapes, JWTs, and PEM
+keys) are still removed while emails, phone numbers, names, window titles,
 and local paths may be sent; toggling it wipes the read-ahead cache; OFF is
 exactly today's scrubbing.
 **OpenAI Codex (`codex app-server`)** runs in a dedicated Tilde-owned `0700`

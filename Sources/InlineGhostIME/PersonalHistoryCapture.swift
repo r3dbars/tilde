@@ -26,6 +26,8 @@ final class PersonalHistoryCapture: @unchecked Sendable {
     private var sendWaiters: [CheckedContinuation<Void, Never>] = []
     private var discardedStreams: Set<StreamIdentity> = []
     private var discardedStreamOrder: [StreamIdentity] = []
+    private var discardedSessionIdentifiers: Set<String> = []
+    private var discardedSessionIdentifierOrder: [String] = []
 
     struct Permit: Sendable {
         let appBundleIdentifier: String
@@ -134,7 +136,8 @@ final class PersonalHistoryCapture: @unchecked Sendable {
     }
 
     private func recordEventOnQueue(_ event: PersonalHistoryEvent) {
-        guard !discardedStreams.contains(StreamIdentity(event)) else { return }
+        guard !discardedSessionIdentifiers.contains(event.sessionIdentifier),
+              !discardedStreams.contains(StreamIdentity(event)) else { return }
         if event.source == .typed,
            let lastIndex = pending.indices.last,
            !attemptedEventIDs.contains(pending[lastIndex].id),
@@ -176,6 +179,38 @@ final class PersonalHistoryCapture: @unchecked Sendable {
         }
     }
 
+    /// Drops any unattempted buffered events belonging to `sessionIdentifier`
+    /// and prevents late events for that segment from being enqueued (for
+    /// example, `@@ <instruction>` keystrokes that started an instructed reply
+    /// and must never become personalization data or voice examples).
+    func discardSegment(sessionIdentifier: String) {
+        guard !sessionIdentifier.isEmpty else { return }
+        queue.async { [self] in
+            let streams = Set(
+                pending
+                    .filter { $0.sessionIdentifier == sessionIdentifier }
+                    .map(StreamIdentity.init)
+            )
+            for stream in streams {
+                discard(stream)
+            }
+            if discardedSessionIdentifiers.insert(sessionIdentifier).inserted {
+                if discardedSessionIdentifierOrder.count == Self.maximumDiscardedStreams {
+                    discardedSessionIdentifiers.remove(discardedSessionIdentifierOrder.removeFirst())
+                }
+                discardedSessionIdentifierOrder.append(sessionIdentifier)
+            }
+            pending.removeAll {
+                $0.sessionIdentifier == sessionIdentifier && !attemptedEventIDs.contains($0.id)
+            }
+            retainAttemptedIDsStillPending()
+            if pending.isEmpty {
+                scheduledFlush?.cancel()
+                scheduledFlush = nil
+            }
+        }
+    }
+
     func sensitiveInputBegan() {
         queue.async { [self] in
             scheduledFlush?.cancel()
@@ -184,6 +219,8 @@ final class PersonalHistoryCapture: @unchecked Sendable {
             attemptedEventIDs.removeAll(keepingCapacity: true)
             discardedStreams.removeAll(keepingCapacity: true)
             discardedStreamOrder.removeAll(keepingCapacity: true)
+            discardedSessionIdentifiers.removeAll(keepingCapacity: true)
+            discardedSessionIdentifierOrder.removeAll(keepingCapacity: true)
         }
     }
 

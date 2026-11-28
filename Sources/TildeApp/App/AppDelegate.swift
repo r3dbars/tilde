@@ -1074,19 +1074,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Flips the owner's rich-context opt-in. The memory-only read-ahead cache
-    /// is wiped like a backend switch so no reply prefetched under the other
-    /// scrub mode is ever served (the coordinator also refuses a cross-mode
-    /// hit on its own, so a `defaults write` change is safe too).
-    func setCloudPauseSendsRichContext(_ enabled: Bool) {
-        let settings = TildeSettings()
-        guard settings.cloudPauseSendsRichContext != enabled else { return }
-        settings.cloudPauseSendsRichContext = enabled
-        guard launchMode == .production, hasInitializedCloudPauseCoordinator else { return }
-        let coordinator = self.cloudPauseCoordinator
-        Task { await coordinator.handleRichContextChanged() }
-    }
-
     func deleteCloudPauseMemoryIndex() async {
         _ = await ReplyLabStore.shared.deleteAll()
         if hasInitializedCloudPauseCoordinator {
