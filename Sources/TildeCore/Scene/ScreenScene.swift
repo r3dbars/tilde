@@ -242,30 +242,58 @@ public enum ScreenScene {
             )
             // Base-equivalent sensitivity fail-closed guarantee: whenever
             // split-view isolation dropped blocks or chrome filtering removed
-            // lines (e.g. a reaction notice quoting sensitive text), also
-            // build the unsplit pre-change scene unless `paneScene` is already
-            // sensitive. If the unsplit scene is sensitive, return it so
+            // lines (e.g. a reaction notice quoting sensitive text), compute
+            // the exact scene base (pre-split, pre-chrome-filter) would have
+            // returned — either its unsplit replying scene or its cross-window
+            // referencing/empty fallback — unless `paneScene` is already
+            // sensitive. If `baseScene` is sensitive, return `baseScene` so
             // sensitivity is never weaker than base and adds no new false
-            // positives beyond base.
+            // positives beyond base. Also return `baseScene` when `paneScene`
+            // is `nil` so filtering never opens a new referencing path that
+            // base would not have taken.
             if didSplit || didFilterChrome {
                 if let paneScene, SensitiveScenePolicy.isSensitive(scene: paneScene) {
                     return paneScene
                 }
-                if let unsplitScene = replyingScene(
+                let unsplitReplyingScene = replyingScene(
                     from: ownWindowBlocks,
                     requireMessageListGeometry: true,
                     normalizedField: normalizedField,
                     windowTitle: windowTitle
-                ),
-                   SensitiveScenePolicy.isSensitive(scene: unsplitScene) {
-                    return unsplitScene
+                )
+                let baseScene = unsplitReplyingScene ?? referencingOrEmptyScene(
+                    from: blocks,
+                    frontmostBundleID: frontmostBundleID,
+                    fieldText: fieldText,
+                    normalizedField: normalizedField
+                )
+                if SensitiveScenePolicy.isSensitive(scene: baseScene) {
+                    return baseScene
                 }
+                if let paneScene {
+                    return paneScene
+                }
+                return baseScene
             }
             if let paneScene {
                 return paneScene
             }
         }
 
+        return referencingOrEmptyScene(
+            from: blocks,
+            frontmostBundleID: frontmostBundleID,
+            fieldText: fieldText,
+            normalizedField: normalizedField
+        )
+    }
+
+    private static func referencingOrEmptyScene(
+        from blocks: [OCRBlock],
+        frontmostBundleID: String?,
+        fieldText: String,
+        normalizedField: String
+    ) -> Scene {
         let snippets = referenceSnippets(
             from: blocks,
             frontmostBundleID: frontmostBundleID,
@@ -275,7 +303,6 @@ public enum ScreenScene {
         if !snippets.isEmpty {
             return Scene(mode: .referencing, conversationTurns: [], referenceSnippets: snippets)
         }
-
         return .empty
     }
 
@@ -375,7 +402,11 @@ public enum ScreenScene {
     /// alongside `windowFrame`, so incoming bubbles that start a third of
     /// the way across the window still read as left.
     static func speaker(for block: OCRBlock) -> Speaker {
-        guard let frame = block.alignmentFrame, frame.width > 0 else { return .unknown }
+        speaker(for: block, alignmentFrame: block.alignmentFrame)
+    }
+
+    static func speaker(for block: OCRBlock, alignmentFrame: NormalizedRect?) -> Speaker {
+        guard let frame = alignmentFrame, frame.width > 0 else { return .unknown }
         let relativeCenter = (block.boundingBox.centerX - frame.x) / frame.width
         if relativeCenter >= rightBucketMin { return .selfSpeaker }
         if relativeCenter <= leftBucketMax { return .other }

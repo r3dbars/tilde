@@ -246,7 +246,13 @@ extension ScreenScene {
             guard listLooksLikeSidebar(list) else { continue }
 
             let paneWidth = 1 - gutter
-            let paneBubbles = pane.filter {
+            let contentPane = nonChromePaneBlocks(
+                from: pane,
+                windowFrame: frame,
+                gutter: gutter,
+                paneWidth: paneWidth
+            )
+            let paneBubbles = contentPane.filter {
                 let windowWidth = $0.width
                 let paneRelativeWidth = windowWidth / paneWidth
                 return paneRelativeWidth >= bubbleMinWidth && windowWidth <= bubbleMaxWidth
@@ -254,7 +260,7 @@ extension ScreenScene {
             guard !paneBubbles.isEmpty else { continue }
             let bodyList = list.filter(inSharedRowBodyBand)
             guard !bodyList.isEmpty else { continue }
-            let bodyPane = pane.filter(inSharedRowBodyBand)
+            let bodyPane = contentPane.filter(inSharedRowBodyBand)
             let bodyPaneBubbles = paneBubbles.filter(inSharedRowBodyBand)
             guard !bodyPaneBubbles.isEmpty else { continue }
             guard paneLooksLikeChat(bodyPaneBubbles, paneWidth: paneWidth) else { continue }
@@ -460,14 +466,29 @@ extension ScreenScene {
             return true
         }
         let firstWordEnd = trimmed.firstIndex(where: \.isWhitespace) ?? trimmed.endIndex
-        if firstWordEnd < trimmed.endIndex,
-           codeLeadingKeywords.contains(trimmed[..<firstWordEnd]) {
-            return true
-        }
-        // Single-pass UTF-8 check for common code operator/comment digraphs:
-        // ->, =>, ::, !=, ==, &&, ||, //, /*
+        let hasCodeLeadingKeyword = firstWordEnd < trimmed.endIndex
+            && codeLeadingKeywords.contains(trimmed[..<firstWordEnd])
+
+        // Single-pass UTF-8 check for common code operator/comment digraphs
+        // (->, =>, ::, !=, ==, &&, ||, // excluding URL "://", /*) and, when
+        // a line starts with a code keyword, confirming code punctuation
+        // ((, =, {, }, ;) so ordinary chat like "return it tmrw?" or
+        // "class got cancelled" is not treated as code.
+        var prev2: UInt8 = 0
         var prev: UInt8 = 0
         for byte in trimmed.utf8 {
+            if hasCodeLeadingKeyword {
+                switch byte {
+                case UInt8(ascii: "("),
+                     UInt8(ascii: "="),
+                     UInt8(ascii: "{"),
+                     UInt8(ascii: "}"),
+                     UInt8(ascii: ";"):
+                    return true
+                default:
+                    break
+                }
+            }
             switch (prev, byte) {
             case (UInt8(ascii: "-"), UInt8(ascii: ">")),
                  (UInt8(ascii: "="), UInt8(ascii: ">")),
@@ -476,12 +497,15 @@ extension ScreenScene {
                  (UInt8(ascii: "="), UInt8(ascii: "=")),
                  (UInt8(ascii: "&"), UInt8(ascii: "&")),
                  (UInt8(ascii: "|"), UInt8(ascii: "|")),
-                 (UInt8(ascii: "/"), UInt8(ascii: "/")),
                  (UInt8(ascii: "/"), UInt8(ascii: "*")):
                 return true
+            case (UInt8(ascii: "/"), UInt8(ascii: "/")) where prev2 != UInt8(ascii: ":"):
+                return true
             default:
-                prev = byte
+                break
             }
+            prev2 = prev
+            prev = byte
         }
         return false
     }
@@ -509,11 +533,29 @@ extension ScreenScene {
                 startIndex += 1
             }
             var listIndex = startIndex
+            var mergedOverlapEnd = -Double.infinity
+            var totalOverlap = 0.0
+            let paneOverlapThreshold = paneItem.height * 0.5
             while listIndex < sortedList.count && sortedList[listIndex].top < paneItem.bottom {
-                if sharesRow(paneItem, sortedList[listIndex]) {
+                let listItem = sortedList[listIndex]
+                if sharesRow(paneItem, listItem) {
                     sharedRows += 1
                     if sharedRows >= stopAt { return sharedRows }
                     break
+                }
+                let lo = max(paneItem.top, listItem.top)
+                let hi = min(paneItem.bottom, listItem.bottom)
+                if hi > lo {
+                    let clippedLo = max(lo, mergedOverlapEnd)
+                    if hi > clippedLo {
+                        totalOverlap += hi - clippedLo
+                        mergedOverlapEnd = hi
+                    }
+                    if paneOverlapThreshold > 0 && totalOverlap >= paneOverlapThreshold {
+                        sharedRows += 1
+                        if sharedRows >= stopAt { return sharedRows }
+                        break
+                    }
                 }
                 listIndex += 1
             }
@@ -554,9 +596,56 @@ extension ScreenScene {
     }
 
     private struct ChromeClassifiedBlock {
+        let index: Int
         let block: OCRBlock
         let speaker: Speaker
         let verdict: BlockChromeVerdict
+    }
+
+    /// Excludes conversation-chrome blocks from a candidate right pane using
+    /// the candidate pane's own alignment frame before shared-row and sparse
+    /// split checks. Fast-paths windows with no chrome-shaped lines without
+    /// allocating pane-framed copies.
+    private static func nonChromePaneBlocks(
+        from pane: [WindowRelativeBlock],
+        windowFrame: NormalizedRect,
+        gutter: Double,
+        paneWidth: Double
+    ) -> [WindowRelativeBlock] {
+        guard !pane.isEmpty else { return pane }
+        let candidatePaneFrame = NormalizedRect(
+            x: windowFrame.x + gutter * windowFrame.width,
+            y: windowFrame.y,
+            width: paneWidth * windowFrame.width,
+            height: windowFrame.height
+        )
+        var hasPotentialChrome = false
+        for item in pane {
+            let blockSpeaker = speaker(for: item.block, alignmentFrame: candidatePaneFrame)
+            let verdict = chromeVerdict(for: item.block, speaker: blockSpeaker)
+            if verdict == .unconditionalChrome || verdict == .bareReceipt || verdict == .centeredTimestamp {
+                hasPotentialChrome = true
+                break
+            }
+        }
+        guard hasPotentialChrome else { return pane }
+
+        let paneFramed = pane.map { item in
+            OCRBlock(
+                text: item.block.text,
+                boundingBox: item.block.boundingBox,
+                windowOwnerBundleID: item.block.windowOwnerBundleID,
+                windowIdentifier: item.block.windowIdentifier,
+                windowTitle: item.block.windowTitle,
+                windowFrame: windowFrame,
+                paneFrame: candidatePaneFrame,
+                confidence: item.block.confidence
+            )
+        }
+        let keptIndexSet = Set(nonChromeSortedIndices(in: paneFramed))
+        return pane.enumerated().compactMap { index, item in
+            keptIndexSet.contains(index) ? item : nil
+        }
     }
 
     /// Filters chat-window chrome out of a pane's blocks with full neighbor
@@ -579,15 +668,22 @@ extension ScreenScene {
     /// block's standalone chrome verdict is computed once and reused by both
     /// `medianMessageLineHeight` and the filtering pass.
     static func filteringConversationChrome(from blocks: [OCRBlock]) -> [OCRBlock] {
-        let sorted = blocks.sorted { lhs, rhs in
+        nonChromeSortedIndices(in: blocks).map { blocks[$0] }
+    }
+
+    private static func nonChromeSortedIndices(in blocks: [OCRBlock]) -> [Int] {
+        let sortedIndices = blocks.indices.sorted { lhsIndex, rhsIndex in
+            let lhs = blocks[lhsIndex]
+            let rhs = blocks[rhsIndex]
             if lhs.boundingBox.y != rhs.boundingBox.y { return lhs.boundingBox.y < rhs.boundingBox.y }
             if lhs.boundingBox.x != rhs.boundingBox.x { return lhs.boundingBox.x < rhs.boundingBox.x }
             return lhs.text < rhs.text
         }
-        let classified = sorted.map { block -> ChromeClassifiedBlock in
+        let classified = sortedIndices.map { index -> ChromeClassifiedBlock in
+            let block = blocks[index]
             let blockSpeaker = speaker(for: block)
             let verdict = chromeVerdict(for: block, speaker: blockSpeaker)
-            return ChromeClassifiedBlock(block: block, speaker: blockSpeaker, verdict: verdict)
+            return ChromeClassifiedBlock(index: index, block: block, speaker: blockSpeaker, verdict: verdict)
         }
         let medianHeight = medianMessageLineHeight(in: classified)
 
@@ -597,7 +693,7 @@ extension ScreenScene {
             let lastLineHeight: Double
         }
 
-        var kept: [OCRBlock] = []
+        var kept: [Int] = []
         kept.reserveCapacity(classified.count)
         var lastRun: MessageRun?
 
@@ -606,7 +702,7 @@ extension ScreenScene {
             let blockSpeaker = entry.speaker
             switch entry.verdict {
             case .empty:
-                kept.append(block)
+                kept.append(entry.index)
                 continue
             case .unconditionalChrome:
                 continue
@@ -638,7 +734,7 @@ extension ScreenScene {
                 continue
             }
 
-            kept.append(block)
+            kept.append(entry.index)
             if isContinuation, let run = lastRun {
                 let bottom = max(
                     run.block.boundingBox.y + run.block.boundingBox.height,
