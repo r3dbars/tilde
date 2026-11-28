@@ -1131,7 +1131,6 @@ actor ScreenCaptureService {
             let windows = frontToBackWindows.compactMap { window -> WindowAttribution.WindowInfo? in
                 let frame = Self.normalize(window.frame, in: display.frame)
                 guard WindowAttribution.isAttributable(
-                    bundleIdentifier: window.owningApplication?.bundleIdentifier,
                     layer: window.windowLayer,
                     frame: frame
                 ) else { return nil }

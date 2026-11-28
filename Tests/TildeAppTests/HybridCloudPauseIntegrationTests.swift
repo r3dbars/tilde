@@ -1366,6 +1366,7 @@ struct HybridCloudPauseIntegrationTests {
         let sceneA = ScreenScene.Scene(
             mode: .replying,
             conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Checking the staging config now"),
                 ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
             ],
             referenceSnippets: [],
@@ -1405,7 +1406,8 @@ struct HybridCloudPauseIntegrationTests {
         #expect(await spyClient.completeCount == 1)
 
         // A capture of the same thread with OCR drift (punctuation, case,
-        // extra older turn, no title) still hits the cached reply.
+        // extra older turn, no title) still hits the cached reply when the
+        // previous turn also matches.
         let driftedA = CloudPauseRequest(
             kind: .emptyCursor,
             scrubbedContext: "",
@@ -1413,7 +1415,8 @@ struct HybridCloudPauseIntegrationTests {
             scrubbedScene: ScreenScene.Scene(
                 mode: .replying,
                 conversationTurns: [
-                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Older turn from a taller capture"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Older turn from a taller capture"),
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "checking the staging config now."),
                     ScreenScene.ConversationTurn(speaker: .other, text: "where did staging redis move"),
                 ],
                 referenceSnippets: ["Unrelated reference from another window"],
@@ -1979,6 +1982,215 @@ struct HybridCloudPauseIntegrationTests {
         #expect(await spyClient.cancelledCount >= 1)
         #expect(await !coordinator.hasCachedReadAheadForTesting)
     }
+
+    @Test("20. Default read-ahead TTL is 180 seconds")
+    func defaultReadAheadTTLIs180Seconds() {
+        #expect(CloudPauseCoordinator.defaultReadAheadTTLNanoseconds == 180_000_000_000)
+    }
+
+    @Test("21. Host post-provider rejection evicts the cached read-ahead hit so the next request makes a fresh cloud call")
+    func rejectedCachedHitIsEvictedAndNextRequestMakesFreshCloudCall() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let spyClient = ReadAheadSpyClient(replyText: "Meet Jordan on port 9999")
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { true },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Checking the schedule now"),
+                ScreenScene.ConversationTurn(speaker: .other, text: "Can we meet Thursday afternoon?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Messages"
+        )
+        let runtime = LlamaServerProcessHost(port: 19_923, assetResolver: { nil })
+        let host = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: StubPersonalHistoryIngester(),
+            sceneProvider: { _, _, _, _ in scene },
+            suggestionsGate: { true },
+            screenMemoryToggleGate: { true },
+            cloudPauseProvider: { request in await coordinator.complete(request) },
+            cloudPauseRejectionHandler: { request in await coordinator.evictReadAhead(for: request) },
+            cloudPauseGate: { true },
+            excludedAppsProvider: { [] },
+            secureEventInputChecker: { false },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+
+        // Prefetch caches a reply that will fail host factual grounding (unsupported fact).
+        let prefetchReq = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: scene,
+            appBundleIdentifier: "com.apple.MobileSMS",
+            fieldSessionIdentifier: nil
+        )
+        await coordinator.prefetchEmptyCursorIfNeeded(prefetchReq)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await spyClient.completeCount == 1)
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+
+        // First click hits cache, host rejects for unsupportedFact, rejection handler evicts cache.
+        let first = await host.handleCloudPause(GhostBrainRequest(
+            context: "",
+            app: "com.apple.MobileSMS",
+            fieldSessionIdentifier: sessionID,
+            requestKind: .emptyCursor
+        ))
+        #expect(first.outcome == .silence)
+        #expect(first.reason == SuggestionDecisionReason.unsupportedFact.rawValue)
+        #expect(await spyClient.completeCount == 1)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        // Next click must NOT repeat the rejected reply; it makes a fresh cloud call.
+        await spyClient.setNextReply("Yes, Thursday afternoon works great for me.")
+        let second = await host.handleCloudPause(GhostBrainRequest(
+            context: "",
+            app: "com.apple.MobileSMS",
+            fieldSessionIdentifier: sessionID,
+            requestKind: .emptyCursor
+        ))
+        #expect(second.outcome == .suggestion)
+        #expect(second.suggestion == "Yes, Thursday afternoon works great for me.")
+        #expect(await spyClient.completeCount == 2)
+    }
+
+    @Test("22. Live empty-cursor reply is not cached if readAheadEpoch advances mid-turn")
+    func liveEmptyCursorReplyNotCachedWhenEpochChangesMidTurn() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let screenMemoryEnabled = AtomicBoolBox(true)
+        let entered = SwitchAsyncSignal()
+        let release = SwitchAsyncSignal()
+        let spyClient = ReadAheadSpyClient(replyText: "Yes, Thursday afternoon works.")
+        await spyClient.armNextComplete(entered: entered, release: release)
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { true },
+            screenMemoryEnabled: { screenMemoryEnabled.current },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let req = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Let me check"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Can we meet Thursday afternoon?"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Messages"
+            ),
+            appBundleIdentifier: "com.apple.MobileSMS",
+            fieldSessionIdentifier: sessionID
+        )
+
+        let liveTask = Task { await coordinator.complete(req) }
+        await entered.wait()
+
+        // Toggle Screen Memory OFF -> wipe cache (advancing readAheadEpoch) -> toggle back ON mid-turn.
+        screenMemoryEnabled.current = false
+        await coordinator.clearReadAheadCache()
+        screenMemoryEnabled.current = true
+
+        await release.signal()
+        _ = await liveTask.value
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+    }
+
+    @Test("23. Outcome .empty is treated as declined without ever cleaning or serving text")
+    func emptyOutcomeTreatedAsDeclinedWithoutServingText() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let logDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("tilde-empty-outcome-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: logDir) }
+        let logURL = logDir.appendingPathComponent("diagnostics.log")
+        let diagnostics = DiagnosticsLog(logURL: logURL, enabled: true)
+
+        let spyClient = ReadAheadSpyClient(
+            replyText: "Text attached to empty outcome must never be served.",
+            outcome: .empty
+        )
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { true },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: diagnostics
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let req = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Can we meet Thursday afternoon?"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Messages"
+            ),
+            appBundleIdentifier: "com.apple.MobileSMS",
+            fieldSessionIdentifier: sessionID
+        )
+
+        // Read-ahead drops .empty with reason=declined and never caches its text.
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        // Live complete also returns nil without serving the text attached to .empty.
+        let live = await coordinator.complete(req)
+        #expect(live == nil)
+        #expect(await !coordinator.hasCachedReadAheadForTesting)
+
+        diagnostics.flush()
+        let logged = try String(contentsOf: logURL, encoding: .utf8)
+        let dropped = try #require(logged.split(separator: "\n").first {
+            $0.contains("cloud-pause-readahead") && $0.contains("outcome=dropped")
+        })
+        #expect(dropped.contains("reason=declined"))
+    }
 }
 
 private final class AtomicUInt64Box: @unchecked Sendable {
@@ -1992,7 +2204,8 @@ private final class AtomicUInt64Box: @unchecked Sendable {
 }
 
 private actor ReadAheadSpyClient: CloudPauseCompletionServing {
-    let replyText: String
+    private var replyText: String
+    private var outcome: CloudPauseOutcome
     private(set) var completeCount = 0
     private let cancelledCounter = AtomicUInt64Box(0)
     private(set) var recordedScopeKeys: [String?] = []
@@ -2001,8 +2214,14 @@ private actor ReadAheadSpyClient: CloudPauseCompletionServing {
 
     var cancelledCount: UInt64 { cancelledCounter.current }
 
-    init(replyText: String) {
+    init(replyText: String, outcome: CloudPauseOutcome = .completed) {
         self.replyText = replyText
+        self.outcome = outcome
+    }
+
+    func setNextReply(_ text: String, outcome: CloudPauseOutcome = .completed) {
+        self.replyText = text
+        self.outcome = outcome
     }
 
     func armNextComplete(entered: SwitchAsyncSignal, release: SwitchAsyncSignal) {
@@ -2040,7 +2259,7 @@ private actor ReadAheadSpyClient: CloudPauseCompletionServing {
         }
         return CloudPauseResult(
             text: replyText,
-            outcome: .completed,
+            outcome: outcome,
             firstTokenMilliseconds: 5,
             totalMilliseconds: 10,
             rotatedThread: false

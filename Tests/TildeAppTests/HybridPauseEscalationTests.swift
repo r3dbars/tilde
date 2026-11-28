@@ -58,6 +58,7 @@ struct HybridPauseEscalationTests {
         excludedApps: Set<String> = [],
         cloudPauseGate: (@Sendable () -> Bool)? = { true },
         cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse?)? = nil,
+        cloudPauseRejectionHandler: (@Sendable (CloudPauseRequest) async -> Void)? = nil,
         secureEventInputChecker: (@Sendable () -> Bool)? = { false },
         diagnostics: DiagnosticsLog = .disabled,
         productProfile: TildeProductProfile = .production
@@ -72,6 +73,7 @@ struct HybridPauseEscalationTests {
             screenMemoryToggleGate: screenMemoryToggleGate,
             personalVoiceScaffoldProvider: personalVoiceScaffoldProvider,
             cloudPauseProvider: cloudPauseProvider,
+            cloudPauseRejectionHandler: cloudPauseRejectionHandler,
             cloudPauseGate: cloudPauseGate,
             excludedAppsProvider: { excludedApps },
             secureEventInputChecker: secureEventInputChecker,
@@ -1257,5 +1259,207 @@ struct HybridPauseEscalationTests {
         let waited = ProcessInfo.processInfo.systemUptime - started
         #expect(silent.outcome == .silence)
         #expect(waited < GhostBrainServerHost.emptyCursorFocusSettleSeconds + 0.5)
+    }
+
+    @Test("Gates flipped during the empty-cursor focus-settle wait fail closed before calling cloudPauseProvider")
+    func gatesFlippedDuringFocusSettleWaitBlockProvider() async throws {
+        enum GateToFlip: String, CaseIterable {
+            case secureInput = "secure-input"
+            case cloudPauseOff = "off"
+            case screenMemoryOff = "paused-toggle"
+            case suggestionsPaused = "paused-permission"
+            case excludedApp = "excluded-app"
+
+            var expectedSkipReason: String {
+                switch self {
+                case .secureInput: "secure-input"
+                case .cloudPauseOff: "off"
+                case .screenMemoryOff, .suggestionsPaused: "paused"
+                case .excludedApp: "excluded-app"
+                }
+            }
+        }
+
+        final class SceneWaitBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var calls = 0
+            func next(_ scene: ScreenScene.Scene, onArrive: () -> Void) -> ScreenScene.Scene? {
+                lock.lock()
+                calls += 1
+                let count = calls
+                lock.unlock()
+                guard count > 2 else { return nil }
+                onArrive()
+                return scene
+            }
+        }
+        final class ExcludedAppsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Set<String> = []
+            var current: Set<String> {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+
+        for gate in GateToFlip.allCases {
+            let logDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+                .appendingPathComponent("tilde-gate-wait-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: logDir) }
+            let logURL = logDir.appendingPathComponent("diagnostics.log")
+            let diagnostics = DiagnosticsLog(logURL: logURL, enabled: true)
+
+            let secureInput = ToggleBox(false)
+            let cloudPauseOn = ToggleBox(true)
+            let screenMemoryOn = ToggleBox(true)
+            let suggestionsAllowed = ToggleBox(true)
+            let excludedApps = ExcludedAppsBox()
+            let recorder = CallRecorder()
+            let sceneBox = SceneWaitBox()
+            let scene = replyingScene()
+
+            let runtime = LlamaServerProcessHost(port: 19_913, assetResolver: { nil })
+            let host = GhostBrainServerHost(
+                runtime: runtime,
+                personalHistory: StubPersonalHistoryIngester(),
+                sceneProvider: { _, _, _, _ in
+                    sceneBox.next(scene) {
+                        switch gate {
+                        case .secureInput: secureInput.current = true
+                        case .cloudPauseOff: cloudPauseOn.current = false
+                        case .screenMemoryOff: screenMemoryOn.current = false
+                        case .suggestionsPaused: suggestionsAllowed.current = false
+                        case .excludedApp: excludedApps.current = ["com.apple.MobileSMS"]
+                        }
+                    }
+                },
+                suggestionsGate: { suggestionsAllowed.current },
+                screenMemoryToggleGate: { screenMemoryOn.current },
+                cloudPauseProvider: { request in
+                    recorder.record(request)
+                    return CloudPauseProviderResponse(text: "Thursday afternoon works.")
+                },
+                cloudPauseGate: { cloudPauseOn.current },
+                excludedAppsProvider: { excludedApps.current },
+                secureEventInputChecker: { secureInput.current },
+                diagnostics: diagnostics,
+                productProfile: .production
+            )
+
+            let response = await host.handleCloudPause(GhostBrainRequest(
+                context: "",
+                app: "com.apple.MobileSMS",
+                fieldSessionIdentifier: validSessionID,
+                requestKind: .emptyCursor
+            ))
+            #expect(response.outcome == .silence, "Expected silence for gate \(gate.rawValue)")
+            #expect(response.reason == SuggestionDecisionReason.suggestionsPaused.rawValue)
+            #expect(recorder.requests.isEmpty, "Provider must never be called when \(gate.rawValue) flips during wait")
+
+            diagnostics.flush()
+            let logged = try String(contentsOf: logURL, encoding: .utf8)
+            #expect(logged.contains("reason=\(gate.expectedSkipReason)"))
+        }
+    }
+
+    @Test("Cancelling handleCloudPause during target or scene focus-settle wait records funnel stage as cancelled")
+    func cancelledFocusSettleWaitRecordsCancelledFunnelStage() async throws {
+        // 1. Cancelled during target wait loop -> stage=cancelled, never target-missing.
+        do {
+            let logDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+                .appendingPathComponent("tilde-cancel-target-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: logDir) }
+            let logURL = logDir.appendingPathComponent("diagnostics.log")
+            let diagnostics = DiagnosticsLog(logURL: logURL, enabled: true)
+
+            let host = makeHost(
+                scene: replyingScene(),
+                targetProvider: { _, _ in nil },
+                cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "Thursday works.") },
+                diagnostics: diagnostics
+            )
+            let task = Task {
+                await host.handleCloudPause(GhostBrainRequest(
+                    context: "",
+                    app: "com.apple.MobileSMS",
+                    fieldSessionIdentifier: validSessionID,
+                    requestKind: .emptyCursor
+                ))
+            }
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            task.cancel()
+            let response = await task.value
+            #expect(response.outcome == .silence)
+
+            diagnostics.flush()
+            let logged = try String(contentsOf: logURL, encoding: .utf8)
+            let funnel = try #require(logged.split(separator: "\n").first { $0.contains("cloud-pause-funnel") })
+            #expect(funnel.contains("stage=cancelled"))
+            #expect(!funnel.contains("stage=target-missing"))
+        }
+
+        // 2. Cancelled during scene wait loop -> stage=cancelled, never scene-missing.
+        do {
+            let logDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+                .appendingPathComponent("tilde-cancel-scene-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: logDir) }
+            let logURL = logDir.appendingPathComponent("diagnostics.log")
+            let diagnostics = DiagnosticsLog(logURL: logURL, enabled: true)
+
+            let host = makeHost(
+                scene: nil,
+                cloudPauseProvider: { _ in CloudPauseProviderResponse(text: "Thursday works.") },
+                diagnostics: diagnostics
+            )
+            let task = Task {
+                await host.handleCloudPause(GhostBrainRequest(
+                    context: "",
+                    app: "com.apple.MobileSMS",
+                    fieldSessionIdentifier: validSessionID,
+                    requestKind: .emptyCursor
+                ))
+            }
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            task.cancel()
+            let response = await task.value
+            #expect(response.outcome == .silence)
+
+            diagnostics.flush()
+            let logged = try String(contentsOf: logURL, encoding: .utf8)
+            let funnel = try #require(logged.split(separator: "\n").first { $0.contains("cloud-pause-funnel") })
+            #expect(funnel.contains("stage=cancelled"))
+            #expect(!funnel.contains("stage=scene-missing"))
+        }
+    }
+
+    @Test("Post-provider rejections invoke cloudPauseRejectionHandler so retained cache entries are evicted")
+    func postProviderRejectionsInvokeRejectionHandler() async {
+        let scene = replyingScene(otherText: "Are you still coming to the workshop on Thursday?")
+        let rejectedCandidates: [(label: String, text: String)] = [
+            ("redaction-leak", "Check [REDACTED:email] for details"),
+            ("cleaner", "<no_suggestion>"),
+            ("scene-echo", "still coming to the workshop on Thursday"),
+            ("unsupported-fact", "Meet Jordan at 9pm in Tokyo"),
+        ]
+        for item in rejectedCandidates {
+            let rejections = CallRecorder()
+            let host = makeHost(
+                scene: scene,
+                cloudPauseProvider: { _ in CloudPauseProviderResponse(text: item.text) },
+                cloudPauseRejectionHandler: { request in rejections.record(request) }
+            )
+            let response = await host.handleCloudPause(GhostBrainRequest(
+                context: "",
+                app: "com.apple.MobileSMS",
+                fieldSessionIdentifier: validSessionID,
+                requestKind: .emptyCursor
+            ))
+            #expect(response.outcome == .silence, "Expected silence for \(item.label)")
+            #expect(rejections.requests.count == 1, "Expected rejection handler call for \(item.label)")
+            #expect(rejections.requests.first?.kind == .emptyCursor)
+        }
     }
 }

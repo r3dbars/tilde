@@ -83,7 +83,7 @@ public enum DiagnosticsMetadataRedactor {
         // `cloud-pause-funnel`'s `origin` and `stage` vocabulary
         // (`GhostBrainServerHost.handleCloudPause`): where a Tier-2 reply came
         // from and the last gate it reached. Fixed tokens only, never text.
-        "live", "none", "served", "scene-waited",
+        "live", "none", "served",
         // `scene-classified`'s `newest` speaker token
         // (`ScreenScene.Speaker` raw values; "unknown"/"none" above).
         "self", "other",

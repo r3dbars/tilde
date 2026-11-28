@@ -181,6 +181,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cloudPauseProvider: launchMode == .production
             ? Self.cloudPauseProvider(for: self)
             : nil,
+        cloudPauseRejectionHandler: launchMode == .production
+            ? Self.cloudPauseRejectionHandler(for: self)
+            : nil,
         cloudPauseGate: launchMode == .production
             ? Self.cloudPauseGate
             : nil,
@@ -230,6 +233,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 appDelegate?.cloudPauseCoordinator
             }) else { return nil }
             return await coordinator.complete(request)
+        }
+    }
+
+    private nonisolated static func cloudPauseRejectionHandler(
+        for appDelegate: AppDelegate
+    ) -> @Sendable (CloudPauseRequest) async -> Void {
+        { [weak appDelegate] request in
+            guard let coordinator = await MainActor.run(body: { [weak appDelegate] () -> CloudPauseCoordinator? in
+                guard let appDelegate, appDelegate.hasInitializedCloudPauseCoordinator else {
+                    return nil
+                }
+                return appDelegate.cloudPauseCoordinator
+            }) else { return }
+            await coordinator.evictReadAhead(for: request)
         }
     }
 

@@ -256,30 +256,51 @@ public enum CloudPausePolicy {
     }
 
     /// Memory-only identity of "the unanswered incoming message this reply
-    /// answers", used to match an empty-cursor read-ahead to the click that
-    /// consumes it. Holds SHA-256 digests only, never raw text.
+    /// answers", used to match a cached empty-cursor reply (read-ahead or
+    /// live) to the click that reuses it. Holds SHA-256 digests only, never
+    /// raw text.
     ///
-    /// The 2026-11-27 dogfood showed exact whole-scene hashing never matched
-    /// live: window and display captures of the same thread disagree on
-    /// older turns, reference snippets, and OCR punctuation. A reply is
-    /// still the right reply as long as the newest incoming message in the
-    /// same app is unchanged, so only that turn (normalized to lowercase
-    /// letters and digits) keys the thread. The window title acts as a
-    /// tiebreaker that blocks a match only when both sides captured one and
-    /// they differ (two threads ending in the same short message).
+    /// Window and display captures of the same thread can disagree on ancient
+    /// scrolled turns, reference snippets, and OCR punctuation, so only the
+    /// newest incoming turn (normalized to lowercase letters and digits) keys
+    /// `threadDigest`. To prevent cross-conversation collisions between two
+    /// threads ending in the same short message, `previousTurnDigest` hashes
+    /// the previous non-empty turn (speaker plus normalized text) and
+    /// `titleDigest` hashes the normalized window title:
+    /// - `threadDigest` must always match.
+    /// - When both sides have a `previousTurnDigest`, they must match.
+    /// - When both sides have a `titleDigest`, they must match.
+    /// - When either `titleDigest` is missing, BOTH `previousTurnDigest`
+    ///   values must be present and equal (a missing title is never a wildcard
+    ///   on its own).
     public struct EmptyCursorThreadSignature: Equatable, Sendable {
         public let threadDigest: String
+        public let previousTurnDigest: String?
         public let titleDigest: String?
 
-        public init(threadDigest: String, titleDigest: String?) {
+        public init(
+            threadDigest: String,
+            previousTurnDigest: String? = nil,
+            titleDigest: String?
+        ) {
             self.threadDigest = threadDigest
+            self.previousTurnDigest = previousTurnDigest
             self.titleDigest = titleDigest
         }
 
         public func matches(_ other: EmptyCursorThreadSignature) -> Bool {
             guard threadDigest == other.threadDigest else { return false }
-            guard let titleDigest, let otherTitle = other.titleDigest else { return true }
-            return titleDigest == otherTitle
+            if let previousTurnDigest, let otherPrevious = other.previousTurnDigest,
+               previousTurnDigest != otherPrevious {
+                return false
+            }
+            if let titleDigest, let otherTitle = other.titleDigest {
+                return titleDigest == otherTitle
+            }
+            guard let previousTurnDigest, let otherPrevious = other.previousTurnDigest else {
+                return false
+            }
+            return previousTurnDigest == otherPrevious
         }
     }
 
@@ -303,8 +324,9 @@ public enum CloudPausePolicy {
     }
 
     /// Thread signature for an actionable `.replying` scene. Returns `nil`
-    /// when the app is empty, the scene is not `.replying`, or the newest
-    /// non-empty turn is not an incoming (`.other`) message.
+    /// when the app is empty, the scene is not `.replying`, the newest
+    /// non-empty-after-trimming turn is not an incoming (`.other`) message,
+    /// or that newest turn has no letters or digits (e.g. `"?"` or an emoji).
     public static func emptyCursorThreadSignature(
         appBundleIdentifier: String,
         scene: ScreenScene.Scene
@@ -313,21 +335,45 @@ public enum CloudPausePolicy {
         guard !normalizedApp.isEmpty, scene.mode == .replying else {
             return nil
         }
-        guard let newest = scene.conversationTurns.last(where: {
-            !normalizedSignatureText($0.text).isEmpty
-        }), newest.speaker == .other else {
+        guard let newestIndex = scene.conversationTurns.lastIndex(where: {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else {
+            return nil
+        }
+        let newest = scene.conversationTurns[newestIndex]
+        let normalizedNewest = normalizedSignatureText(newest.text)
+        guard newest.speaker == .other, !normalizedNewest.isEmpty else {
             return nil
         }
         let threadDigest = sha256Hex(fields: [
             "thread-v2",
             normalizedApp,
-            normalizedSignatureText(newest.text),
+            normalizedNewest,
         ])
+        let previousTurnDigest: String? = {
+            guard let previous = scene.conversationTurns[..<newestIndex].last(where: {
+                !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) else {
+                return nil
+            }
+            let normalizedPrevious = normalizedSignatureText(previous.text)
+            guard !normalizedPrevious.isEmpty else { return nil }
+            return sha256Hex(fields: [
+                "prev-v2",
+                normalizedApp,
+                previous.speaker.rawValue,
+                normalizedPrevious,
+            ])
+        }()
         let normalizedTitle = normalizedSignatureText(scene.windowTitle ?? "")
         let titleDigest = normalizedTitle.isEmpty
             ? nil
             : sha256Hex(fields: ["title-v2", normalizedApp, normalizedTitle])
-        return EmptyCursorThreadSignature(threadDigest: threadDigest, titleDigest: titleDigest)
+        return EmptyCursorThreadSignature(
+            threadDigest: threadDigest,
+            previousTurnDigest: previousTurnDigest,
+            titleDigest: titleDigest
+        )
     }
 
     /// Backward-compatible single-string form of

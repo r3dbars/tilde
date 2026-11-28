@@ -616,13 +616,35 @@ struct CloudPausePolicyTests {
             scene: windowCapture
         ))
         #expect(signature.threadDigest.count == 64)
+        #expect(signature.previousTurnDigest?.count == 64)
         #expect(!signature.threadDigest.contains("Redis"))
+        #expect(signature.previousTurnDigest?.contains("Turn") == false)
         #expect(signature.titleDigest?.contains("infra") == false)
         #expect(CloudPausePolicy.emptyCursorSceneKey(appBundleIdentifier: app, scene: windowCapture) == signature.threadDigest)
 
-        // A display capture of the same thread: different older turns,
-        // reference snippets from other windows, OCR punctuation/case drift,
-        // and no window title. Still the same unanswered message.
+        // Finding 7: if the newest non-empty-after-trimming turn has no letters
+        // or digits (e.g. "?" or an emoji), return nil instead of falling back
+        // to an older incoming message.
+        for symbolOnly in ["?", "!!!", "👍", "..."] {
+            let symbolScene = ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: symbolOnly),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack - #infra-deploy"
+            )
+            #expect(
+                CloudPausePolicy.emptyCursorThreadSignature(appBundleIdentifier: app, scene: symbolScene) == nil,
+                "Expected nil signature for symbol-only newest turn: \(symbolOnly)"
+            )
+        }
+
+        // A display capture of the same thread: different ancient older turns,
+        // reference snippets from other windows, OCR punctuation/case drift on
+        // the previous and newest turns, and no window title. Still matches
+        // because both newest and previous-turn digests agree.
         let displayCapture = ScreenScene.Scene(
             mode: .replying,
             conversationTurns: [
@@ -652,8 +674,24 @@ struct CloudPausePolicyTests {
         ))
         #expect(retitled.matches(signature))
 
+        // Same title when one capture has no previous turn still matches.
+        let titledSingleTurn = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack - #infra-deploy"
+            )
+        ))
+        #expect(titledSingleTurn.previousTurnDigest == nil)
+        #expect(titledSingleTurn.matches(signature))
+        #expect(signature.matches(titledSingleTurn))
+
         // A different app, a new incoming message, or a different thread
-        // title (two threads ending in the same words) never matches.
+        // never matches.
         let otherApp = try #require(CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: "com.apple.MobileSMS",
             scene: windowCapture
@@ -669,7 +707,7 @@ struct CloudPausePolicyTests {
                 windowTitle: "Slack - #infra-deploy"
             )
         ))
-        let otherThread = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+        let otherTitledThread = try #require(CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: app,
             scene: ScreenScene.Scene(
                 mode: .replying,
@@ -678,11 +716,59 @@ struct CloudPausePolicyTests {
                 windowTitle: "Slack - #general"
             )
         ))
+        // Different thread ending with the exact same newest message: different
+        // previous turn (even with a missing window title, or with the same
+        // window title) MUST NOT match.
+        let otherThreadDifferentPrevious = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Just finished lunch with Maya"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack - #general"
+            )
+        ))
+        let otherThreadDifferentSpeaker = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Turn 2"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack - #infra-deploy"
+            )
+        ))
+        // A missing window title is never a wildcard on its own: when either
+        // side lacks a title, BOTH previous-turn digests must be present and equal.
+        let titlelessSingleTurn = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+                ],
+                referenceSnippets: [],
+                windowTitle: nil
+            )
+        ))
+
         #expect(!otherApp.matches(signature))
         #expect(!newMessage.matches(signature))
-        #expect(!otherThread.matches(signature))
-        // A title-less capture of the other thread cannot be told apart by
-        // title, so the newest-message digest decides on its own.
-        #expect(otherThread.matches(displaySignature))
+        #expect(!otherTitledThread.matches(signature))
+        #expect(!otherThreadDifferentPrevious.matches(displaySignature))
+        #expect(!displaySignature.matches(otherThreadDifferentPrevious))
+        #expect(!otherThreadDifferentPrevious.matches(signature))
+        #expect(!otherThreadDifferentSpeaker.matches(signature))
+        #expect(!otherThreadDifferentSpeaker.matches(displaySignature))
+        #expect(!titlelessSingleTurn.matches(signature))
+        #expect(!signature.matches(titlelessSingleTurn))
+        #expect(!titlelessSingleTurn.matches(titledSingleTurn))
+        #expect(!titlelessSingleTurn.matches(titlelessSingleTurn))
+        #expect(!titledSingleTurn.matches(displaySignature))
     }
 }

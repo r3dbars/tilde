@@ -117,6 +117,7 @@ struct DiagnosticsMetadataRedactorTests {
         #expect(field("sceneWaitMilliseconds", "173") == "sceneWaitMilliseconds=173")
         #expect(field("app", "com.apple.MobileSMS") == "app=com.apple.MobileSMS")
         #expect(field("stage", "Thursday works") == "stage=String(14 chars)")
+        #expect(field("stage", "scene-waited") == "stage=String(12 chars)")
     }
 
     @Test("The screen-capture-completed/-failed kind field survives as its literal enum case")

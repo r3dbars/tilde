@@ -144,6 +144,27 @@ actor CloudPauseCoordinator {
         clearReadAheadState()
     }
 
+    /// Evicts any cached or in-flight read-ahead entry matching `request`'s
+    /// thread signature (for example when `GhostBrainServerHost` rejects a
+    /// served reply after the provider call) so the next request performs a
+    /// fresh cloud turn instead of repeating the rejected reply.
+    func evictReadAhead(for request: CloudPauseRequest) {
+        guard request.kind == .emptyCursor,
+              let app = request.appBundleIdentifier,
+              !app.isEmpty,
+              let scene = request.scrubbedScene,
+              let sceneKey = Self.makeReadAheadSceneKey(appBundleIdentifier: app, scene: scene) else {
+            return
+        }
+        if let cached = cachedReadAhead, cached.sceneKey.matches(sceneKey) {
+            cachedReadAhead = nil
+        }
+        if let inFlight = inFlightReadAhead, inFlight.sceneKey.matches(sceneKey) {
+            inFlight.task.cancel()
+            inFlightReadAhead = nil
+        }
+    }
+
     /// Test helper: waits for any active in-flight read-ahead task to settle.
     func waitForInFlightReadAhead() async {
         let task = inFlightReadAhead?.task
@@ -559,6 +580,7 @@ actor CloudPauseCoordinator {
         }
 
         let liveBackend = desiredBackend()
+        let liveEpoch = readAheadEpoch
         let liveResponse = await executeCloudTurn(
             request,
             promptKind: promptKind,
@@ -571,6 +593,7 @@ actor CloudPauseCoordinator {
         if promptKind == .emptyCursor,
            let liveResponse,
            let emptyCursorSceneKey,
+           readAheadEpoch == liveEpoch,
            isEnabled(),
            screenMemoryEnabled(),
            !Task.isCancelled,
@@ -758,7 +781,12 @@ actor CloudPauseCoordinator {
         guard !Task.isCancelled else {
             return (nil, .incomplete)
         }
-        guard result.outcome == .completed || result.outcome == .empty else {
+        switch result.outcome {
+        case .completed:
+            break
+        case .empty:
+            return (nil, .declined)
+        default:
             return (nil, .incomplete)
         }
         guard let raw = result.text, !raw.isEmpty else {

@@ -141,6 +141,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// `nil` so existing callers, tests, and default installs remain 100%
     /// local and zero-egress.
     private let cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse?)?
+    private let cloudPauseRejectionHandler: (@Sendable (CloudPauseRequest) async -> Void)?
     private let cloudPauseGate: (@Sendable () -> Bool)?
     /// Injectable excluded-app lookup for Tier-2 Cloud Pause gating. Defaults
     /// to live `TildeSettings().personalHistoryExcludedApps` when `nil`.
@@ -177,6 +178,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         personalVoiceScaffoldProvider: (@Sendable (ContinuationRegister, String?) -> String?)? = nil,
         personalPhraseMatchProvider: (@Sendable (String, ContinuationRegister, String?) -> PersonalPhraseMatch?)? = nil,
         cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse?)? = nil,
+        cloudPauseRejectionHandler: (@Sendable (CloudPauseRequest) async -> Void)? = nil,
         cloudPauseGate: (@Sendable () -> Bool)? = nil,
         excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
         secureEventInputChecker: (@Sendable () -> Bool)? = nil,
@@ -217,6 +219,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.personalVoiceScaffoldProvider = personalVoiceScaffoldProvider
         self.personalPhraseMatchProvider = personalPhraseMatchProvider
         self.cloudPauseProvider = cloudPauseProvider
+        self.cloudPauseRejectionHandler = cloudPauseRejectionHandler
         self.cloudPauseGate = cloudPauseGate
         self.excludedAppsProvider = excludedAppsProvider
         self.secureEventInputChecker = secureEventInputChecker ?? { IsSecureEventInputEnabled() }
@@ -901,11 +904,16 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   ProcessInfo.processInfo.systemUptime < focusSettleDeadline,
                   !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: Self.emptyCursorFocusPollNanoseconds)
+                guard !Task.isCancelled else { break }
                 resolvedTarget = targetProvider(
                     completionRequest.app,
                     completionRequest.fieldSessionIdentifier
                 )
             }
+        }
+        guard !Task.isCancelled else {
+            trace.stage = "cancelled"
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
         }
         let expectedTarget = resolvedTarget
         if targetProvider != nil, expectedTarget == nil {
@@ -954,6 +962,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   !Task.isCancelled,
                   targetIsCurrent() {
                 try? await Task.sleep(nanoseconds: Self.emptyCursorFocusPollNanoseconds)
+                guard !Task.isCancelled else { break }
                 scene = await sceneProvider(
                     completionRequest.app,
                     completionRequest.context,
@@ -962,6 +971,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 )
             }
             trace.sceneWaitMilliseconds = Self.milliseconds(since: waitStartedAt)
+        }
+        guard !Task.isCancelled else {
+            trace.stage = "cancelled"
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
         }
         guard targetIsCurrent() else {
             recordCloudPauseSkipped(kind: kind, reason: .targetChanged, trace: trace)
@@ -1059,6 +1072,38 @@ final class GhostBrainServerHost: @unchecked Sendable {
             fieldSessionIdentifier: completionRequest.fieldSessionIdentifier
         )
 
+        // Re-check every safety/privacy gate immediately before dispatching to
+        // `cloudPauseProvider`, since focus-settle waiting can span up to 1.2 s.
+        guard !Task.isCancelled else {
+            trace.stage = "cancelled"
+            return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+        guard cloudPauseGate?() == true else {
+            recordCloudPauseSkipped(kind: kind, reason: .off, trace: trace)
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        guard !secureEventInputChecker() else {
+            recordCloudPauseSkipped(kind: kind, reason: .secureInput, trace: trace)
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        guard screenMemoryToggleGate?() ?? true,
+              suggestionsGate?() ?? true else {
+            recordCloudPauseSkipped(kind: kind, reason: .paused, trace: trace)
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        let currentExcludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
+        guard !DefaultExcludedApps.isExcluded(appBundle, configuredExcludedApps: currentExcludedApps),
+              expectedTarget?.bundleIdentifier.map({
+                  !DefaultExcludedApps.isExcluded($0, configuredExcludedApps: currentExcludedApps)
+              }) ?? true else {
+            recordCloudPauseSkipped(kind: kind, reason: .excludedApp, trace: trace)
+            return .silence(reason: .suggestionsPaused, opportunityID: opportunityID)
+        }
+        guard targetIsCurrent() else {
+            recordCloudPauseSkipped(kind: kind, reason: .targetChanged, trace: trace)
+            return .silence(reason: .fieldTargetLost, opportunityID: opportunityID)
+        }
+
         let providerStartedAt = ProcessInfo.processInfo.systemUptime
         let providerResponse = await cloudPauseProvider(cloudRequest)
         let generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
@@ -1133,6 +1178,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         // the cloud model (angle brackets, bracketed/parenthesized redacted tags,
         // or `redacted:` prefixes).
         guard !CloudPausePolicy.containsRedactionLeak(rawCandidate) else {
+            await cloudPauseRejectionHandler?(cloudRequest)
             recordCloudPauseSkipped(kind: kind, reason: .redactionLeak, trace: trace)
             return .silence(
                 reason: .unsafeCharacter,
@@ -1164,6 +1210,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         case let .accepted(suggestion):
             cleanedSuggestion = suggestion
         case let .rejected(reason):
+            await cloudPauseRejectionHandler?(cloudRequest)
             recordCloudPauseSkipped(kind: kind, reason: .cleanedEmpty, trace: trace)
             return .silence(
                 reason: SuggestionDecisionReason(cleaner: reason),
@@ -1179,6 +1226,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             scene: scene,
             profile: productProfile
         ) {
+            await cloudPauseRejectionHandler?(cloudRequest)
             recordCloudPauseSkipped(kind: kind, reason: .sceneEcho, trace: trace)
             return .silence(
                 reason: .sceneEcho,
@@ -1203,6 +1251,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             additionalSources: groundingSnippets,
             mode: groundingMode
         ) {
+            await cloudPauseRejectionHandler?(cloudRequest)
             recordCloudPauseSkipped(kind: kind, reason: .unsupportedFact, trace: trace)
             return .silence(
                 reason: .unsupportedFact,
@@ -1215,6 +1264,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
 
         let served = Self.servedText(cleanedSuggestion.visibleText, midWord: false)
         guard !served.isEmpty else {
+            await cloudPauseRejectionHandler?(cloudRequest)
             recordCloudPauseSkipped(kind: kind, reason: .cleanedEmpty, trace: trace)
             return .silence(
                 reason: .emptyOutput,
