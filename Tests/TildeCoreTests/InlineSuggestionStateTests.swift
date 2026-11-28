@@ -607,12 +607,25 @@ struct InlineSuggestionStateTests {
         chain.append(.init(ticket: t1, context: "hell"))
         chain.append(.init(ticket: t2, context: "hello"))
         // A host still showing "hel" keeps the ghost and advances from the
-        // stored expected context, not the stale live one.
-        let settling = chain.resolve(live: liveT0, liveContext: "hel", visible: t2)
+        // stored expected context, not the stale live one, when settling is
+        // tolerated (Chromium/Electron hosts).
+        let settling = chain.resolve(live: liveT0, liveContext: "hel", visible: t2, toleratesSettling: true)
         #expect(settling.verdict == .stillSettling)
         #expect(settling.entry?.context == "hello")
-        #expect(chain.resolve(live: autocorrected, liveContext: "hellp", visible: t2).entry == nil)
-        #expect(chain.resolve(live: liveT2, liveContext: "hello", visible: t2).verdict == .settled)
+        #expect(chain.containsFieldState(matching: liveT0))
+        #expect(chain.containsFieldState(matching: liveT2))
+        #expect(!chain.containsFieldState(matching: autocorrected))
+        #expect(chain.resolve(live: autocorrected, liveContext: "hellp", visible: t2, toleratesSettling: true).entry == nil)
+        #expect(chain.resolve(live: liveT2, liveContext: "hello", visible: t2, toleratesSettling: true).verdict == .settled)
+
+        // Native hosts (`toleratesSettling: false`) require an exact match:
+        // reverting to an earlier chain state is drift, not settling.
+        let nativeEarlier = chain.resolve(live: liveT0, liveContext: "hel", visible: t2, toleratesSettling: false)
+        #expect(nativeEarlier.verdict == .drifted)
+        #expect(nativeEarlier.entry == nil)
+        let nativeExact = chain.resolve(live: liveT2, liveContext: "hello", visible: t2, toleratesSettling: false)
+        #expect(nativeExact.verdict == .settled)
+        #expect(nativeExact.entry?.context == "hello")
 
         // At most three expected states are kept.
         let t3 = t2.advancing(with: " ", boundedContext: "hello", utf16Limit: 3_000)

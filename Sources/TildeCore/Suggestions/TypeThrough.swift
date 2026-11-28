@@ -130,16 +130,24 @@ public struct TypeThroughFieldChain: Equatable, Sendable {
         }
     }
 
+    /// True when `live` matches any expected state still in the chain (used to
+    /// distinguish a lagging Chromium/Electron host from a real field switch).
+    public func containsFieldState(matching live: InlineSuggestionTicket) -> Bool {
+        entries.contains { $0.ticket.matchesFieldState(of: live) }
+    }
+
     /// Resolves the live field against the visible ghost. Returns the entry
     /// to advance from when the ghost is still valid, `nil` on a drift.
-    /// When the chain does not describe `visible` (it was reset elsewhere),
-    /// only an exact live match is accepted.
+    /// When `toleratesSettling` is `false` (native hosts) or the chain does
+    /// not describe `visible` (it was reset elsewhere), only an exact live
+    /// match is accepted.
     public func resolve(
         live: InlineSuggestionTicket,
         liveContext: String,
-        visible: InlineSuggestionTicket
+        visible: InlineSuggestionTicket,
+        toleratesSettling: Bool = true
     ) -> (verdict: SpeculativeChainKey.SettleVerdict, entry: Entry?) {
-        guard let expected, expected.ticket == visible else {
+        guard toleratesSettling, let expected, expected.ticket == visible else {
             return visible.matchesFieldState(of: live)
                 ? (.settled, Entry(ticket: visible, context: liveContext))
                 : (.drifted, nil)

@@ -39,6 +39,29 @@ enum GhostOutcomeLedger {
 
     /// The keyboard is about to ask the app. From here the opportunity ends
     /// exactly once: shown, or silent with a terminal reason.
+    static var liveOpportunityForTesting: LiveOnlineOpportunity? {
+        lock.lock()
+        defer { lock.unlock() }
+        return opportunity
+    }
+
+    static var pendingOpportunityIDForTesting: UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending?.id
+    }
+
+    static func resetForTesting() {
+        lock.lock()
+        opportunity = nil
+        pending = nil
+        watches = []
+        pendingCommitWindow = nil
+        excluded = false
+        meter.reset()
+        lock.unlock()
+    }
+
     static func noteOpportunityOpened(
         id: UUID,
         sessionIdentifier: String,

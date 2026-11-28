@@ -916,6 +916,7 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     private(set) var selectedRangeCalls = 0
     private(set) var bundleIdentifierCalls = 0
     private(set) var attributedSubstringCalls = 0
+    private(set) var attributesCalls = 0
     /// Every `setMarkedText` string and `insertText` string, in order.
     private(set) var setMarkedTextCalls: [String] = []
     private(set) var insertTextCalls: [String] = []
@@ -946,6 +947,7 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
         selectedRangeCalls = 0
         bundleIdentifierCalls = 0
         attributedSubstringCalls = 0
+        attributesCalls = 0
     }
 
     func insertText(_ string: Any!, replacementRange: NSRange) {
@@ -1007,7 +1009,10 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     }
     func length() -> Int { text?.utf16.count ?? 0 }
     func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
-    func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! { nil }
+    func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! {
+        attributesCalls += 1
+        return nil
+    }
     func validAttributesForMarkedText() -> [Any]! { [] }
     func overrideKeyboard(withKeyboardNamed keyboardUniqueName: String!) {}
     func selectMode(_ modeIdentifier: String!) {}
@@ -1200,7 +1205,7 @@ struct GhostInputControllerClickAndTypeThroughTests {
         #expect(client.text == "Let me ")
     }
 
-    @Test("Composition endings never insert the ghost, and a host that already committed it only clears state")
+    @Test("Composition endings and clicks always clear marked text except when markedRange is NSNotFound with an active selection")
     func commitCompositionNeverInserts() {
         let controller = GhostInputController()
         var closes: [GhostCloseReason] = []
@@ -1217,37 +1222,73 @@ struct GhostInputControllerClickAndTypeThroughTests {
         #expect(!controller.isGhostVisibleForTesting)
         #expect(client.text == "I think ")
 
-        // The host finalized the marked text itself before Tilde heard about it.
+        // Even when markedRange() reports NSNotFound (e.g. host misreports it),
+        // commitComposition still clears marked text as long as selection.length == 0.
         controller.presentGhostForTesting("so", client: client)
         client.simulateHostUnmark()
-        let markedCalls = client.setMarkedTextCalls.count
+        let markedCallsBeforeCommit = client.setMarkedTextCalls.count
         controller.commitComposition(client)
         #expect(!controller.isGhostVisibleForTesting)
-        #expect(client.setMarkedTextCalls.count == markedCalls)
+        #expect(client.setMarkedTextCalls.count == markedCallsBeforeCommit + 1)
+        #expect(client.setMarkedTextCalls.last == "")
         #expect(client.insertTextCalls.isEmpty)
         #expect(closes == [.commitComposition, .commitComposition])
 
-        // Deactivation detects the same stale state.
+        // When markedRange is NSNotFound AND selection.length > 0, commitComposition
+        // only resets internal state so clearing marked text cannot delete the selection.
+        client.setText("I think so")
+        controller.presentGhostForTesting(" now", client: client)
+        client.simulateHostUnmark()
+        client.selection = NSRange(location: 0, length: 4)
+        let markedCallsBeforeSelectionCommit = client.setMarkedTextCalls.count
+        controller.commitComposition(client)
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(client.setMarkedTextCalls.count == markedCallsBeforeSelectionCommit)
+        #expect(client.insertTextCalls.isEmpty)
+
+        // Same selection guard for handleMouseDown.
+        client.setText("I think so")
+        controller.presentGhostForTesting(" now", client: client)
+        client.simulateHostUnmark()
+        client.selection = NSRange(location: 2, length: 5)
+        let markedCallsBeforeSelectionClick = client.setMarkedTextCalls.count
+        controller.handleMouseDown(client: client)
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(client.setMarkedTextCalls.count == markedCallsBeforeSelectionClick)
+        #expect(client.insertTextCalls.isEmpty)
+
+        // Deactivation clears marked text when markedRange is NSNotFound and selection is empty.
+        client.setText("I think so")
         controller.presentGhostForTesting(" again", client: client)
         client.simulateHostUnmark()
+        let markedCallsBeforeDeactivate = client.setMarkedTextCalls.count
         controller.handleDeactivateServer(client: client)
         #expect(!controller.isGhostVisibleForTesting)
+        #expect(client.setMarkedTextCalls.count == markedCallsBeforeDeactivate + 1)
+        #expect(client.setMarkedTextCalls.last == "")
         #expect(client.insertTextCalls.isEmpty)
         #expect(closes.last == .focusLost)
     }
 
-    @Test("Typing through a native-host ghost inserts the writer's character and re-marks with no blank frame")
+    @Test("Allow-listed Apple NSTextView hosts type through with no blank frame and reuse cached style")
     func nativeTypeThroughHasNoBlankFrame() throws {
+        #expect(GhostInputController.inlineTypeThroughBundleIdentifiers == [
+            "com.apple.MobileSMS",
+            "com.apple.Notes",
+            "com.apple.TextEdit",
+            "com.apple.mail",
+        ])
         let controller = GhostInputController()
         var closes: [GhostCloseReason] = []
         controller.onGhostClosedForTesting = { closes.append($0) }
         let client = FakeIMKTextInputClient(
-            bundleIdentifier: "com.example.editor",
+            bundleIdentifier: "com.apple.Notes",
             selection: NSRange(location: 0, length: 0),
             text: "I "
         )
         controller.presentGhostForTesting("don\u{2019}t", client: client)
         #expect(client.hostCalls == ["mark:don\u{2019}t"])
+        #expect(client.attributesCalls == 1)
         for (character, code) in [("D", UInt16(2)), ("o", 31), ("n", 45), ("'", 39)] {
             #expect(controller.handle(try #require(key(character, keyCode: code)), client: client))
         }
@@ -1258,6 +1299,7 @@ struct GhostInputControllerClickAndTypeThroughTests {
             "insert:n", "mark:\u{2019}t",
             "insert:'", "mark:t",
         ])
+        #expect(client.attributesCalls == 1)
         #expect(controller.visibleGhostTextForTesting == "t")
         #expect(client.text == "I Don'")
 
@@ -1269,20 +1311,41 @@ struct GhostInputControllerClickAndTypeThroughTests {
         #expect(controller.refractoryRejectStreakForTesting == 0)
     }
 
-    @Test("A host still applying earlier inserts keeps the ghost instead of reading as a mismatch")
+    @Test("Non-allow-listed hosts keep the hide-first type-through sequence while preserving cached style")
+    func nonAllowListedNativeHostUsesHideFirstAndKeepsCachedStyle() throws {
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.example.editor",
+            selection: NSRange(location: 0, length: 0),
+            text: "I "
+        )
+        controller.presentGhostForTesting("don\u{2019}t", client: client)
+        #expect(client.attributesCalls == 1)
+        #expect(controller.handle(try #require(key("D", keyCode: 2)), client: client))
+        #expect(controller.handle(try #require(key("o", keyCode: 31)), client: client))
+        #expect(client.hostCalls == [
+            "mark:don\u{2019}t",
+            "mark:", "insert:D", "mark:on\u{2019}t",
+            "mark:", "insert:o", "mark:n\u{2019}t",
+        ])
+        // Style is still cached across hide-first type-through keys.
+        #expect(client.attributesCalls == 1)
+    }
+
+    @Test("A lagging calm host still applying earlier inserts keeps the ghost instead of reading as a mismatch")
     func laggingHostStillSettles() throws {
         let controller = GhostInputController()
         var closes: [GhostCloseReason] = []
         controller.onGhostClosedForTesting = { closes.append($0) }
         let client = FakeIMKTextInputClient(
-            bundleIdentifier: "com.example.editor",
+            bundleIdentifier: "com.google.Chrome",
             selection: NSRange(location: 0, length: 0),
             text: "he"
         )
         controller.presentGhostForTesting("llo there", client: client)
         client.appliesInsertsImmediately = false
         #expect(controller.handle(try #require(key("l", keyCode: 37)), client: client))
-        // The field still reads "he": the host has not applied the first key.
+        // The field still reads "he": the calm host has not applied the first key.
         #expect(controller.handle(try #require(key("l", keyCode: 37)), client: client))
         #expect(controller.isGhostVisibleForTesting)
         #expect(controller.visibleGhostTextForTesting == "o there")
@@ -1291,6 +1354,28 @@ struct GhostInputControllerClickAndTypeThroughTests {
         #expect(controller.handle(try #require(key("o", keyCode: 31)), client: client))
         #expect(controller.visibleGhostTextForTesting == " there")
         #expect(closes.isEmpty)
+    }
+
+    @Test("On a native host, reverting to an earlier chain state is field drift, not settling")
+    func nativeHostEarlierChainStateIsDrift() throws {
+        let controller = GhostInputController()
+        var closes: [GhostCloseReason] = []
+        controller.onGhostClosedForTesting = { closes.append($0) }
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.apple.Notes",
+            selection: NSRange(location: 0, length: 0),
+            text: "he"
+        )
+        controller.presentGhostForTesting("llo there", client: client)
+        #expect(controller.handle(try #require(key("l", keyCode: 37)), client: client))
+        #expect(client.text == "hel")
+        #expect(controller.visibleGhostTextForTesting == "lo there")
+
+        // A real edit back to the earlier chain state "he" on a native host must drift.
+        client.setText("he")
+        #expect(controller.handle(try #require(key("l", keyCode: 37)), client: client))
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(closes == [.fieldDrift])
     }
 
     @Test("A field drift hides the ghost without typed-past or refractory; a real mismatch reports both")
@@ -1328,7 +1413,7 @@ struct GhostInputControllerClickAndTypeThroughTests {
     func bufferedRevealIsPromoted() throws {
         let controller = GhostInputController()
         let client = FakeIMKTextInputClient(
-            bundleIdentifier: "com.example.editor",
+            bundleIdentifier: "com.apple.Notes",
             selection: NSRange(location: 0, length: 0),
             text: "Let me "
         )
@@ -1363,6 +1448,400 @@ struct GhostInputControllerClickAndTypeThroughTests {
         #expect(Array(client.hostCalls.suffix(3)) == ["mark:", "insert:n", "mark:oon"])
         controller.commitComposition(client)
         #expect(!controller.hasClickMonitorForTesting)
+    }
+
+    @Test("Monitored mouse-down with no client clears only when a ghost is visible or buffered and always resets the chain")
+    func monitoredMouseDownWithoutClientPreservesPendingWork() {
+        let controller = GhostInputController()
+        var closes: [GhostCloseReason] = []
+        controller.onGhostClosedForTesting = { closes.append($0) }
+        controller.clientOverrideForTesting = .client(nil)
+
+        // Pending speculative prefetch with nothing visible/buffered survives monitored click.
+        controller.seedCompletedSpeculativeChainForTesting(
+            context: "hello ",
+            bundleIdentifier: "com.google.Chrome",
+            response: GhostBrainResponse.suggestion("there", register: .chat, source: .baseModel)
+        )
+        controller.handleMonitoredMouseDown()
+        #expect(controller.hasActiveSpeculativeChainForTesting)
+        #expect(controller.typeThroughChainEntryCountForTesting == 0)
+        #expect(closes.isEmpty)
+
+        // When a ghost IS visible and client() is nil, monitored click clears state and pending work.
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.google.Chrome",
+            selection: NSRange(location: 0, length: 0),
+            text: "hello "
+        )
+        controller.presentGhostForTesting("there", client: client)
+        #expect(controller.typeThroughChainEntryCountForTesting == 1)
+        controller.handleMonitoredMouseDown()
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(!controller.hasActiveSpeculativeChainForTesting)
+        #expect(controller.typeThroughChainEntryCountForTesting == 0)
+        #expect(closes == [.click])
+    }
+
+    @Test("Lagging calm host skips false owner-change teardown and keeps Reply Lab acceptedWord working on Tab while settling")
+    func laggingCalmHostPreservesCloudReplyAndAcceptsTabWhileSettling() throws {
+        try withReplyLab {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.google.Chrome",
+                selection: NSRange(location: 0, length: 0),
+                text: "Sounds "
+            )
+            let replyID = presentCloudReply("good to me", controller: controller, client: client)
+            client.appliesInsertsImmediately = false
+
+            // First keystroke advances expected caret to 8 while host lags at 7.
+            let gKey = try #require(key("g", keyCode: 5))
+            #expect(controller.handle(gKey, client: client))
+            #expect(controller.activeCloudReplyIDForTesting == replyID)
+            #expect(controller.visibleGhostTextForTesting == "ood to me")
+
+            // Second keystroke sees caret 7 vs expected 8: must NOT clear activeCloudReply.
+            let oKey = try #require(key("o", keyCode: 31))
+            #expect(controller.handle(oKey, client: client))
+            #expect(controller.activeCloudReplyIDForTesting == replyID)
+            #expect(controller.visibleGhostTextForTesting == "od to me")
+
+            // Tab while host is still settling at caret 7 accepts the word and reports .acceptedWord.
+            let tabKey = try #require(key("\t", keyCode: 48))
+            #expect(controller.handle(tabKey, client: client))
+            #expect(controller.visibleGhostTextForTesting == "to me")
+            #expect(events.contains { $0.kind == .acceptedWord && $0.replyID == replyID })
+
+            client.settle()
+            #expect(client.text == "Sounds good ")
+        }
+    }
+
+    @Test("Exhaustion with cached continuation respects flow-reveal timing and typing before reveal never records typedPast")
+    func exhaustionWithCachedContinuationRespectsRevealTiming() async throws {
+        GhostInputController.resetCadenceForTesting()
+        ServedConfiguration.adopt(
+            GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: true)
+        )
+        defer {
+            ServedConfiguration.adopt(
+                GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: false)
+            )
+        }
+
+        // 1. `.oneSeparatorAway` path (`presentCachedContinuation`): buffered until revealNotBefore.
+        do {
+            let controller = GhostInputController()
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.apple.Notes",
+                selection: NSRange(location: 0, length: 0),
+                text: "hell"
+            )
+            controller.clientOverrideForTesting = .client(client)
+            controller.presentGhostForTesting("o", client: client)
+            controller.seedCompletedSpeculativeChainForTesting(
+                context: "hello ",
+                bundleIdentifier: "com.apple.Notes",
+                response: GhostBrainResponse.suggestion("there", register: .prose, source: .baseModel)
+            )
+
+            // Typing "o" exhausts "o" -> cached continuation " there" is buffered, NOT immediately visible.
+            #expect(controller.handle(try #require(key("o", keyCode: 31)), client: client))
+            #expect(!controller.isGhostVisibleForTesting)
+            #expect(controller.hasBufferedRevealForTesting)
+
+            // Wait past the 60 ms native mid-word reveal floor.
+            try await Task.sleep(nanoseconds: 140_000_000)
+            #expect(controller.isGhostVisibleForTesting)
+            #expect(controller.visibleGhostTextForTesting == " there")
+        }
+
+        // 2. Typing a diverging key before revealNotBefore records neither typedPast nor refractory.
+        do {
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.apple.Notes",
+                selection: NSRange(location: 0, length: 0),
+                text: "hell"
+            )
+            controller.clientOverrideForTesting = .client(client)
+            controller.presentGhostForTesting("o", client: client)
+            controller.seedCompletedSpeculativeChainForTesting(
+                context: "hello ",
+                bundleIdentifier: "com.apple.Notes",
+                response: GhostBrainResponse.suggestion("there", register: .prose, source: .baseModel)
+            )
+
+            #expect(controller.handle(try #require(key("o", keyCode: 31)), client: client))
+            #expect(!controller.isGhostVisibleForTesting)
+            #expect(controller.hasBufferedRevealForTesting)
+
+            // Type "x" before revealNotBefore elapses -> drops buffered reveal cleanly without typedPast.
+            #expect(controller.handle(try #require(key("x", keyCode: 7)), client: client))
+            #expect(!controller.isGhostVisibleForTesting)
+            #expect(!controller.hasBufferedRevealForTesting)
+            #expect(!events.contains { $0.kind == .typedPast })
+            #expect(controller.refractoryRejectStreakForTesting == 0)
+        }
+
+        // 3. `.hit` path (`presentSpeculativeOrOverlappedChain` from typing) also respects revealNotBefore.
+        do {
+            let controller = GhostInputController()
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.apple.Notes",
+                selection: NSRange(location: 0, length: 0),
+                text: ""
+            )
+            controller.clientOverrideForTesting = .client(client)
+            controller.seedFallbackOwnerOnFocus(client: client)
+            client.setText("hello")
+            controller.appendFallbackForTesting("hello", client: client)
+            controller.seedCompletedSpeculativeChainForTesting(
+                context: "hello ",
+                bundleIdentifier: "com.apple.Notes",
+                response: GhostBrainResponse.suggestion("there", register: .prose, source: .baseModel)
+            )
+
+            #expect(controller.handle(try #require(key(" ", keyCode: 49)), client: client))
+            // Yield so the MainActor task starts and hits present(..., revealNotBefore:).
+            await Task.yield()
+            await Task.yield()
+            #expect(!controller.isGhostVisibleForTesting)
+            #expect(controller.hasBufferedRevealForTesting)
+
+            try await Task.sleep(nanoseconds: 120_000_000)
+            #expect(controller.isGhostVisibleForTesting)
+            #expect(controller.visibleGhostTextForTesting == "there")
+        }
+    }
+
+    @Test("Typing never runs two concurrent local model requests across prefetch and scheduling")
+    func neverTwoConcurrentLocalRequests() async throws {
+        final class ConcurrencyTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var inFlight = 0
+            private(set) var maxConcurrent = 0
+            private(set) var totalStarted = 0
+
+            func enter() {
+                lock.lock()
+                inFlight += 1
+                totalStarted += 1
+                maxConcurrent = max(maxConcurrent, inFlight)
+                lock.unlock()
+            }
+
+            func leave() {
+                lock.lock()
+                inFlight -= 1
+                lock.unlock()
+            }
+        }
+
+        let tracker = ConcurrencyTracker()
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.apple.Notes",
+            selection: NSRange(location: 0, length: 0),
+            text: "he"
+        )
+        controller.clientOverrideForTesting = .client(client)
+
+        // Enable chaining and mid-word requests so both prefetch and `.oneSeparatorAway`
+        // would fire if unguarded.
+        ServedConfiguration.adopt(
+            GhostBrainResponse(
+                outcome: .recorded,
+                suggestion: nil,
+                interaction: .tuned9B,
+                cloudPauseEnabled: false,
+                replyLabEnabled: false
+            )
+        )
+        defer {
+            ServedConfiguration.adopt(
+                GhostBrainResponse(
+                    outcome: .recorded,
+                    suggestion: nil,
+                    interaction: TildeProductProfile.current.interactionPolicy,
+                    cloudPauseEnabled: false,
+                    replyLabEnabled: false
+                )
+            )
+        }
+
+        controller.localCompletionForTesting = { _, _, _, _, _, _ in
+            tracker.enter()
+            defer { tracker.leave() }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            return GhostBrainResponse.suggestion("there", register: .prose, source: .baseModel)
+        }
+
+        // Case A: While a model request is already in flight, typing through to <= 1 word
+        // skips prefetchContinuationIfRemainderShort.
+        controller.presentGhostForTesting("llo", client: client)
+        controller.seedInFlightModelRevisionForTesting()
+        #expect(controller.handle(try #require(key("l", keyCode: 37)), client: client))
+        await Task.yield()
+        #expect(!controller.hasActiveSpeculativeChainForTesting)
+        #expect(tracker.totalStarted == 0)
+
+        // Case B: Clear the synthetic in-flight revision, let short-remainder prefetch start,
+        // then exhaust the ghost at `.oneSeparatorAway` while the prefetch is still running.
+        // No second concurrent local request may start.
+        controller.commitComposition(client)
+        client.setText("hel")
+        controller.presentGhostForTesting("lo", client: client)
+        #expect(controller.handle(try #require(key("l", keyCode: 37)), client: client))
+        // Allow the speculative prefetch task to enter localCompletionForTesting.
+        try await Task.sleep(nanoseconds: 15_000_000)
+        #expect(controller.hasActiveSpeculativeChainForTesting)
+        #expect(tracker.totalStarted == 1)
+
+        // Exhaust "o" while the prefetch for "hello " is still in flight.
+        #expect(controller.handle(try #require(key("o", keyCode: 31)), client: client))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(tracker.maxConcurrent <= 1)
+    }
+
+    @Test("Kept-alive stream rebases later frames through present() and consumes the origin opportunity")
+    func keptAliveStreamRebasesLaterFramesThroughPresent() throws {
+        GhostOutcomeLedger.resetForTesting()
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.apple.Notes",
+            selection: NSRange(location: 0, length: 0),
+            text: "see "
+        )
+        controller.clientOverrideForTesting = .client(client)
+
+        let originTicket = controller.presentGhostForTesting("you", client: client, source: .dictionary)
+        let originOpportunityID = try #require(
+            controller.openOpportunityForTesting(client: client, ticket: originTicket)
+        )
+        controller.seedInFlightModelRevisionForTesting()
+        #expect(controller.hasOpenOpportunityForTesting)
+
+        // Typing "Y" (tolerant match) keeps the producing stream and origin opportunity alive.
+        #expect(controller.handle(try #require(key("Y", keyCode: 16)), client: client))
+        #expect(controller.visibleGhostTextForTesting == "ou")
+        #expect(controller.isModelTaskInFlightForTesting)
+        #expect(controller.hasOpenOpportunityForTesting)
+
+        // A later frame from the kept-alive stream rebases onto the remainder and consumes the opportunity.
+        let modelResponse = GhostBrainResponse.suggestion("you soon", register: .prose, source: .baseModel)
+            .stamped(opportunityID: originOpportunityID.uuidString, reason: .shown, generated: true)
+        controller.presentFrameForTesting(
+            "you soon",
+            ticket: originTicket,
+            response: modelResponse,
+            bundleIdentifier: "com.apple.Notes"
+        )
+        #expect(controller.visibleGhostTextForTesting == "ou soon")
+        #expect(client.markedText == "ou soon")
+        #expect(!controller.hasOpenOpportunityForTesting)
+        #expect(GhostOutcomeLedger.liveOpportunityForTesting?.id == originOpportunityID)
+
+        // Shrinking or diverging frames from the same stream are ignored.
+        controller.presentFrameForTesting(
+            "yes indeed",
+            ticket: originTicket,
+            response: GhostBrainResponse.suggestion("yes indeed", register: .prose, source: .baseModel),
+            bundleIdentifier: "com.apple.Notes"
+        )
+        #expect(controller.visibleGhostTextForTesting == "ou soon")
+    }
+
+    @Test("Stale bufferedReveal and revealTask do not survive a type-through key")
+    func staleBufferedRevealDoesNotSurviveTypeThrough() async throws {
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.apple.Notes",
+            selection: NSRange(location: 0, length: 0),
+            text: "say "
+        )
+        controller.clientOverrideForTesting = .client(client)
+        controller.presentGhostForTesting("hello", client: client)
+        controller.bufferRevealForTesting("hello world", client: client, delaySeconds: 0.05)
+        #expect(controller.hasBufferedRevealForTesting)
+        #expect(controller.hasRevealTaskForTesting)
+
+        // Typing through "h" must cancel the stale revealTask and clear bufferedReveal.
+        #expect(controller.handle(try #require(key("h", keyCode: 4)), client: client))
+        #expect(!controller.hasBufferedRevealForTesting)
+        #expect(!controller.hasRevealTaskForTesting)
+        #expect(controller.visibleGhostTextForTesting == "ello")
+
+        try await Task.sleep(nanoseconds: 80_000_000)
+        #expect(controller.visibleGhostTextForTesting == "ello")
+    }
+
+    @Test("Exhaustion records noteTyped and closes the old ledger opportunity before scheduling the next ghost")
+    func exhaustionNotesTypedBeforeNextGhost() throws {
+        GhostOutcomeLedger.resetForTesting()
+        let controller = GhostInputController()
+        let client = FakeIMKTextInputClient(
+            bundleIdentifier: "com.apple.Notes",
+            selection: NSRange(location: 0, length: 0),
+            text: "hell"
+        )
+        controller.clientOverrideForTesting = .client(client)
+        controller.presentGhostForTesting("o", client: client)
+        #expect(GhostOutcomeLedger.liveOpportunityForTesting?.typedAfterShow == false)
+
+        #expect(controller.handle(try #require(key("o", keyCode: 31)), client: client))
+        #expect(!controller.isGhostVisibleForTesting)
+        #expect(GhostOutcomeLedger.liveOpportunityForTesting == nil)
+    }
+
+    @Test("Growing a visible ghost via a newer request keeps Reply Lab and ledger attribution on the original presentation")
+    func presentPendingGrowthKeepsAttributionOnOriginalPresentation() throws {
+        try withReplyLab {
+            GhostOutcomeLedger.resetForTesting()
+            let controller = GhostInputController()
+            var events: [ReplyOutcomeEvent] = []
+            controller.onReplyLabOutcomeForTesting = { events.append($0) }
+            let client = FakeIMKTextInputClient(
+                bundleIdentifier: "com.example.chat",
+                selection: NSRange(location: 0, length: 0),
+                text: "Sounds "
+            )
+            controller.clientOverrideForTesting = .client(client)
+
+            let replyID = presentCloudReply("good", controller: controller, client: client)
+            #expect(controller.isCloudReplyVisibleForTesting)
+            #expect(GhostOutcomeLedger.liveOpportunityForTesting?.candidateSource == TextFreeCandidateSource.cloudPause.rawValue)
+            let originalLedgerID = GhostOutcomeLedger.liveOpportunityForTesting?.id
+
+            // Request B arrives on the same field state and grows "good" -> "good to me".
+            let localResponse = GhostBrainResponse.suggestion("good to me", register: .chat, source: .baseModel)
+                .stamped(opportunityID: UUID().uuidString, reason: .shown, generated: true)
+            _ = controller.awaitAndPresentForTesting(
+                "good to me",
+                client: client,
+                response: localResponse,
+                openOpportunity: true
+            )
+
+            #expect(controller.visibleGhostTextForTesting == "good to me")
+            #expect(controller.isCloudReplyVisibleForTesting)
+            #expect(controller.activeCloudReplyIDForTesting == replyID)
+            #expect(!controller.hasOpenOpportunityForTesting)
+            #expect(GhostOutcomeLedger.liveOpportunityForTesting?.id == originalLedgerID)
+            #expect(GhostOutcomeLedger.liveOpportunityForTesting?.candidateSource == TextFreeCandidateSource.cloudPause.rawValue)
+            // No second `.shown` event was fired by growth.
+            #expect(events.filter { $0.kind == .shown }.count == 1)
+
+            // Accepting still attributes to the original Cloud Reply A.
+            let tabKey = try #require(key("\t", keyCode: 48))
+            #expect(controller.handle(tabKey, client: client))
+            #expect(events.contains { $0.kind == .acceptedWord && $0.replyID == replyID })
+        }
     }
 }
 
