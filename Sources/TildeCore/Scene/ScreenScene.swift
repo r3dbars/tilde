@@ -193,7 +193,8 @@ public enum ScreenScene {
         blocks: [OCRBlock],
         frontmostBundleID: String?,
         targetWindowIdentifier: UInt32? = nil,
-        fieldText: String
+        fieldText: String,
+        targetRegion: NormalizedRect? = nil
     ) -> Scene {
         // Geometry-first, host-agnostic (fix for the "demo page rendered in
         // Chrome never gets a Conversation block" bug): a vertical stack of
@@ -227,58 +228,40 @@ public enum ScreenScene {
             // reaction notices are chrome, not turns. See
             // `ScreenSceneLayout.swift`.
             let windowTitle = dominantWindowTitle(of: ownWindowBlocks)
-            let paneBlocks = transcriptPaneBlocks(of: ownWindowBlocks)
-            let paneScene = replyingScene(
-                from: paneBlocks,
+            let paneSplit = transcriptPaneSplit(
+                of: ownWindowBlocks,
+                normalizedField: normalizedField,
+                targetRegion: targetRegion
+            )
+            if let paneScene = replyingScene(
+                from: paneSplit.kept,
                 filterChrome: true,
                 normalizedField: normalizedField,
                 windowTitle: windowTitle
-            )
-
-            // Defense in depth: if any pre-split own-window block matches
-            // `SensitiveScenePolicy`, fail closed so split-view or chrome
-            // filtering can never hide a sensitive context from callers.
-            let sensitiveBlock = ownWindowBlocks
-                .filter { SensitiveScenePolicy.matchedCategory(in: $0.text) != nil }
-                .sorted {
-                    if $0.boundingBox.y != $1.boundingBox.y { return $0.boundingBox.y < $1.boundingBox.y }
-                    if $0.boundingBox.x != $1.boundingBox.x { return $0.boundingBox.x < $1.boundingBox.x }
-                    return $0.text < $1.text
-                }
-                .first
-            if let sensitiveBlock {
-                if let paneScene, SensitiveScenePolicy.isSensitive(scene: paneScene) {
-                    return paneScene
-                }
-                if let unsplitScene = replyingScene(
-                    from: ownWindowBlocks,
-                    filterChrome: false,
-                    normalizedField: normalizedField,
-                    windowTitle: windowTitle
-                ), SensitiveScenePolicy.isSensitive(scene: unsplitScene) {
-                    return unsplitScene
-                }
-                let preservedText = preservedSensitiveText(
-                    from: sensitiveBlock.text,
-                    cap: paneScene != nil ? maxTurnsCharacterBudget : maxReferenceCharacters
-                )
-                if paneScene != nil {
+            ) {
+                // Defense in depth: only when split-view isolation actually
+                // dropped blocks, scan those dropped blocks (with wrapped
+                // lines merged and field duplicates / below-compose-floor
+                // lines skipped) so dropping a column cannot hide sensitive
+                // visible text in the window.
+                if !paneSplit.dropped.isEmpty,
+                   !SensitiveScenePolicy.isSensitive(scene: paneScene),
+                   let sensitiveDropped = firstSensitiveDroppedBlock(
+                       in: paneSplit.dropped,
+                       composeFloor: composeFieldTop(in: paneSplit.kept, normalizedField: normalizedField),
+                       normalizedField: normalizedField
+                   ) {
+                    let preservedText = preservedSensitiveText(
+                        from: sensitiveDropped.text,
+                        cap: maxTurnsCharacterBudget
+                    )
                     return Scene(
                         mode: .replying,
-                        conversationTurns: [ConversationTurn(speaker: speaker(for: sensitiveBlock), text: preservedText)],
+                        conversationTurns: [ConversationTurn(speaker: speaker(for: sensitiveDropped), text: preservedText)],
                         referenceSnippets: [],
                         windowTitle: windowTitle
                     )
                 }
-                return Scene(
-                    mode: .referencing,
-                    conversationTurns: [],
-                    referenceSnippets: [preservedText],
-                    windowTitle: windowTitle
-                )
-            }
-
-            if let paneScene {
                 return paneScene
             }
         }
@@ -316,16 +299,118 @@ public enum ScreenScene {
         )
     }
 
-    private static func preservedSensitiveText(from text: String, cap: Int) -> String {
-        let prefix = String(text.prefix(cap))
-        if SensitiveScenePolicy.matchedCategory(in: prefix) != nil {
-            return prefix
+    private static func firstSensitiveDroppedBlock(
+        in droppedBlocks: [OCRBlock],
+        composeFloor: Double?,
+        normalizedField: String
+    ) -> OCRBlock? {
+        let eligible = droppedBlocks
+            .filter { !isDuplicate($0.text, ofNormalizedField: normalizedField) }
+            .filter { block in composeFloor.map { block.boundingBox.y < $0 } ?? true }
+            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .sorted { lhs, rhs in
+                if lhs.boundingBox.y != rhs.boundingBox.y { return lhs.boundingBox.y < rhs.boundingBox.y }
+                if lhs.boundingBox.x != rhs.boundingBox.x { return lhs.boundingBox.x < rhs.boundingBox.x }
+                return lhs.text < rhs.text
+            }
+        guard !eligible.isEmpty else { return nil }
+        let merged = mergeWrappedDroppedLines(eligible)
+        return merged.first { SensitiveScenePolicy.matchedCategory(in: $0.text) != nil }
+    }
+
+    /// Merges vertically adjacent wrapped lines in a dropped sidebar column
+    /// without letting side-by-side metadata on the same row (e.g. a
+    /// timestamp or unread badge at the right edge of the list column)
+    /// split a wrapped preview phrase across two separate entries.
+    private static func mergeWrappedDroppedLines(_ sortedBlocks: [OCRBlock]) -> [OCRBlock] {
+        var merged: [OCRBlock] = []
+        var lastLineHeights: [Double] = []
+        for block in sortedBlocks {
+            var targetIndex: Int?
+            for index in stride(from: merged.count - 1, through: 0, by: -1) {
+                let candidate = merged[index]
+                let candidateBottom = candidate.boundingBox.y + candidate.boundingBox.height
+                let referenceHeight = max(lastLineHeights[index], block.boundingBox.height)
+                let gap = block.boundingBox.y - candidateBottom
+                guard referenceHeight > 0 else { continue }
+                if gap > referenceHeight * wrappedLineMaxGapRatio {
+                    // Entries are ordered by top edge; keep scanning briefly
+                    // only while a taller earlier block could still reach down.
+                    if block.boundingBox.y - candidate.boundingBox.y > referenceHeight * 6 {
+                        break
+                    }
+                    continue
+                }
+                if block.boundingBox.y > candidate.boundingBox.y,
+                   sharesLeftMargin(candidate, block),
+                   isWrappedContinuation(block, below: candidate, previousLineHeight: lastLineHeights[index]) {
+                    targetIndex = index
+                    break
+                }
+            }
+            if targetIndex == nil,
+               let last = merged.last,
+               block.boundingBox.y > last.boundingBox.y,
+               isWrappedContinuation(block, below: last, previousLineHeight: lastLineHeights.last ?? 0) {
+                targetIndex = merged.count - 1
+            }
+
+            if let idx = targetIndex {
+                let prev = merged[idx]
+                let bottom = max(
+                    prev.boundingBox.y + prev.boundingBox.height,
+                    block.boundingBox.y + block.boundingBox.height
+                )
+                merged[idx] = OCRBlock(
+                    text: prev.text + " " + block.text,
+                    boundingBox: NormalizedRect(
+                        x: min(prev.boundingBox.x, block.boundingBox.x),
+                        y: prev.boundingBox.y,
+                        width: max(prev.boundingBox.width, block.boundingBox.width),
+                        height: bottom - prev.boundingBox.y
+                    ),
+                    windowOwnerBundleID: prev.windowOwnerBundleID,
+                    windowIdentifier: prev.windowIdentifier,
+                    windowTitle: prev.windowTitle,
+                    windowFrame: prev.windowFrame,
+                    paneFrame: prev.paneFrame,
+                    confidence: mergedConfidence(prev.confidence, block.confidence)
+                )
+                lastLineHeights[idx] = block.boundingBox.height
+            } else {
+                merged.append(block)
+                lastLineHeights.append(block.boundingBox.height)
+            }
         }
-        let suffix = String(text.suffix(cap))
-        if SensitiveScenePolicy.matchedCategory(in: suffix) != nil {
-            return suffix
+        return merged
+    }
+
+    static func preservedSensitiveText(from text: String, cap: Int) -> String {
+        guard cap > 0 else { return "" }
+        guard text.count > cap else { return text }
+        guard let match = SensitiveScenePolicy.firstMatch(in: text) else {
+            return String(text.prefix(cap))
         }
-        return text
+        let matchLength = text.distance(from: match.range.lowerBound, to: match.range.upperBound)
+        guard matchLength < cap else {
+            return String(text[match.range])
+        }
+        let remaining = cap - matchLength
+        let halfBefore = remaining / 2
+        let halfAfter = remaining - halfBefore
+        let availableBefore = text.distance(from: text.startIndex, to: match.range.lowerBound)
+        let availableAfter = text.distance(from: match.range.upperBound, to: text.endIndex)
+        var before = min(availableBefore, halfBefore)
+        var after = min(availableAfter, halfAfter)
+        if before < halfBefore {
+            after = min(availableAfter, after + (halfBefore - before))
+        }
+        if after < halfAfter {
+            before = min(availableBefore, before + (halfAfter - after))
+        }
+        let start = text.index(match.range.lowerBound, offsetBy: -before)
+        let end = text.index(match.range.upperBound, offsetBy: after)
+        return String(text[start..<end])
     }
 
     // MARK: - Replying: message-list geometry + speaker attribution
@@ -647,8 +732,11 @@ public enum ScreenScene {
     /// scrolled out of view). A wrapped compose field yields several
     /// fragments; any fragment of two or more words found in the field
     /// text counts, so the floor sits at the first such line.
-    private static func composeFieldTop(in blocks: [OCRBlock], normalizedField field: String) -> Double? {
-        guard field.count >= dedupeMinimumLength else { return nil }
+    /// Blocks matching the user's typed field text when the lowest match sits
+    /// in the lower half of the window (so an upper-half quote or preview
+    /// cannot impersonate the compose field).
+    static func composeFieldMatches(in blocks: [OCRBlock], normalizedField field: String) -> [OCRBlock] {
+        guard field.count >= dedupeMinimumLength else { return [] }
         let matches = blocks.filter { block in
             let candidate = normalizedForDedupe(block.text)
             guard candidate.count >= dedupeMinimumLength,
@@ -659,8 +747,12 @@ public enum ScreenScene {
         // higher up is a quoted or echoed message, not the field; dedupe
         // still drops it, but it must not cut the thread beneath it.
         guard let lowest = matches.max(by: { $0.boundingBox.y < $1.boundingBox.y }),
-              windowRelativeY(of: lowest) >= 0.5 else { return nil }
-        return matches.map(\.boundingBox.y).min()
+              windowRelativeY(of: lowest) >= 0.5 else { return [] }
+        return matches
+    }
+
+    private static func composeFieldTop(in blocks: [OCRBlock], normalizedField field: String) -> Double? {
+        composeFieldMatches(in: blocks, normalizedField: field).map(\.boundingBox.y).min()
     }
 
     static func windowRelativeY(of block: OCRBlock) -> Double {

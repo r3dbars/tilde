@@ -136,24 +136,34 @@ public enum SensitiveScenePolicy {
     }
 
     static func matchedCategory(in text: String) -> Category? {
+        firstMatch(in: text)?.category
+    }
+
+    static func firstMatch(in text: String) -> (category: Category, range: Range<String.Index>)? {
         let range = NSRange(text.startIndex..., in: text)
         for category in Category.allCases {
-            guard let patterns = compiledPhrases[category] else { continue }
-            if patterns.contains(where: { $0.firstMatch(in: text, range: range) != nil }) {
-                return category
-            }
+            guard let pattern = compiledCategoryPatterns[category],
+                  let match = pattern.firstMatch(in: text, range: range),
+                  let swiftRange = Range(match.range, in: text) else { continue }
+            return (category, swiftRange)
         }
         return nil
     }
 
-    /// One pattern per phrase, compiled once at type load.
+    /// Number of compiled regexes (one combined alternation per category),
+    /// exposed for regression tests that guard against per-phrase regex fanout.
+    static var compiledPatternCount: Int {
+        compiledCategoryPatterns.count
+    }
+
+    /// One combined alternation pattern per category, compiled once at type
+    /// load.
     ///
-    /// `isSensitive` runs the whole table against every conversation turn and
-    /// every reference snippet on the completion path, and each check used to
-    /// escape its phrase and build a fresh `NSRegularExpression`. A
-    /// non-sensitive scene — the common case,
-    /// and the one that never early-exits — therefore paid for hundreds of
-    /// regex compiles per keystroke. Compiling once removes that cost outright.
+    /// `isSensitive` runs against conversation turns, reference snippets, and
+    /// dropped split-view columns; compiling once and combining each
+    /// category's phrases into a single alternation avoids both per-call
+    /// compilation and per-phrase ICU fanout while preserving exact
+    /// case-insensitive boundary semantics.
     ///
     /// A cheap substring pre-filter was tried here first and deliberately
     /// reverted: Swift's `range(of:options:.caseInsensitive)` folds case by a
@@ -161,16 +171,20 @@ public enum SensitiveScenePolicy {
     /// equivalence), so it could reject a phrase the pattern would have
     /// matched. That is a silent miss in the one policy whose entire job is to
     /// keep Tilde out of grief and crisis conversations — the wrong place to
-    /// trade a guarantee for speed when compiling once costs nothing.
-    private static let compiledPhrases: [Category: [NSRegularExpression]] = {
-        var table: [Category: [NSRegularExpression]] = [:]
+    /// trade a guarantee for speed when one regex per category is already fast.
+    private static let compiledCategoryPatterns: [Category: NSRegularExpression] = {
+        var table: [Category: NSRegularExpression] = [:]
         for (category, phrases) in phrasesByCategory {
-            table[category] = phrases.compactMap { phrase in
-                let escaped = NSRegularExpression.escapedPattern(for: phrase)
-                return try? NSRegularExpression(
-                    pattern: "(?<![A-Za-z0-9])\(escaped)(?![A-Za-z0-9])",
-                    options: [.caseInsensitive]
-                )
+            let alternatives = phrases
+                .sorted { $0.count > $1.count || ($0.count == $1.count && $0 < $1) }
+                .map { NSRegularExpression.escapedPattern(for: $0) }
+                .joined(separator: "|")
+            guard !alternatives.isEmpty else { continue }
+            if let regex = try? NSRegularExpression(
+                pattern: "(?<![A-Za-z0-9])(?:\(alternatives))(?![A-Za-z0-9])",
+                options: [.caseInsensitive]
+            ) {
+                table[category] = regex
             }
         }
         return table

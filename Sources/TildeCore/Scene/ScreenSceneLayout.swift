@@ -45,16 +45,23 @@ extension ScreenScene {
     /// right) never masquerade as two columns.
     private static let sharedRowMinY = 0.10
     private static let sharedRowMaxY = 0.90
-    /// How many list blocks in the window body must share a row with a pane
-    /// block: at least `sharedRowsMin` AND at least 30% of all list-column
-    /// blocks. This separates genuine two-column layouts from single-column
-    /// chats, whose left and right bubbles take turns vertically.
+    /// How many pane blocks in the window body (y 0.10...0.90) must share a
+    /// row with some body-band list block: at least `sharedRowsMin` AND at
+    /// least 50% of body-band pane blocks. Measuring on the pane side keeps
+    /// full-height sidebars (40-52+ blocks) with a sparse 3-10 bubble
+    /// transcript splitting reliably, while single-column chats still fail
+    /// because their alternating bubbles do not share rows.
     private static let sharedRowsMin = 3
-    private static let sharedRowsMinPercent = 30
+    private static let sharedRowsMinPercent = 50
     /// The pane must hold real message-shaped content, measured against the
     /// pane's own width (min) and window width (max), or there is nothing
     /// worth keeping on that side.
     private static let paneMinBubbles = 2
+
+    struct TranscriptPaneSplit {
+        let kept: [OCRBlock]
+        let dropped: [OCRBlock]
+    }
 
     private struct WindowRelativeBlock {
         let block: OCRBlock
@@ -70,19 +77,44 @@ extension ScreenScene {
     /// transcript pane while `bubbleMaxWidth` stays measured against the
     /// whole window. Blocks without a window frame, and windows with no
     /// detectable split, pass through unchanged. Input order is preserved.
-    static func transcriptPaneBlocks(of blocks: [OCRBlock]) -> [OCRBlock] {
+    static func transcriptPaneBlocks(
+        of blocks: [OCRBlock],
+        normalizedField: String = "",
+        targetRegion: NormalizedRect? = nil
+    ) -> [OCRBlock] {
+        transcriptPaneSplit(
+            of: blocks,
+            normalizedField: normalizedField,
+            targetRegion: targetRegion
+        ).kept
+    }
+
+    /// Same split-view isolation as `transcriptPaneBlocks(of:)`, returning
+    /// both the kept pane blocks and any dropped list-column blocks so
+    /// callers can run fail-closed sensitivity checks strictly when blocks
+    /// were actually dropped.
+    static func transcriptPaneSplit(
+        of blocks: [OCRBlock],
+        normalizedField: String = "",
+        targetRegion: NormalizedRect? = nil
+    ) -> TranscriptPaneSplit {
         var frames: [NormalizedRect] = []
         for block in blocks {
             guard let frame = block.windowFrame, frame.width > 0, frame.height > 0,
                   !frames.contains(frame) else { continue }
             frames.append(frame)
         }
-        guard !frames.isEmpty else { return blocks }
+        guard !frames.isEmpty else { return TranscriptPaneSplit(kept: blocks, dropped: []) }
 
         var panes: [(window: NormalizedRect, gutter: Double, pane: NormalizedRect)] = []
         for frame in frames {
             let windowBlocks = blocks.filter { $0.windowFrame == frame }
-            guard let gutter = listGutter(in: windowBlocks, frame: frame) else { continue }
+            guard let gutter = listGutter(
+                in: windowBlocks,
+                frame: frame,
+                normalizedField: normalizedField,
+                targetRegion: targetRegion
+            ) else { continue }
             let pane = NormalizedRect(
                 x: frame.x + gutter * frame.width,
                 y: frame.y,
@@ -91,14 +123,23 @@ extension ScreenScene {
             )
             panes.append((frame, gutter, pane))
         }
-        guard !panes.isEmpty else { return blocks }
+        guard !panes.isEmpty else { return TranscriptPaneSplit(kept: blocks, dropped: []) }
 
-        return blocks.compactMap { block in
+        var kept: [OCRBlock] = []
+        var dropped: [OCRBlock] = []
+        kept.reserveCapacity(blocks.count)
+        for block in blocks {
             guard let frame = block.windowFrame,
-                  let split = panes.first(where: { $0.window == frame }) else { return block }
+                  let split = panes.first(where: { $0.window == frame }) else {
+                kept.append(block)
+                continue
+            }
             let left = (block.boundingBox.x - frame.x) / frame.width
-            guard left >= split.gutter else { return nil }
-            return OCRBlock(
+            guard left >= split.gutter else {
+                dropped.append(block)
+                continue
+            }
+            kept.append(OCRBlock(
                 text: block.text,
                 boundingBox: block.boundingBox,
                 windowOwnerBundleID: block.windowOwnerBundleID,
@@ -107,8 +148,9 @@ extension ScreenScene {
                 windowFrame: frame,
                 paneFrame: split.pane,
                 confidence: block.confidence
-            )
+            ))
         }
+        return TranscriptPaneSplit(kept: kept, dropped: dropped)
     }
 
     /// The window-relative x of the list/pane gutter, or `nil` when the
@@ -116,9 +158,14 @@ extension ScreenScene {
     /// inside a transcript pane, the space between short incoming bubbles
     /// and outgoing ones can look like a second gutter, and choosing it
     /// would throw the incoming side away.
-    private static func listGutter(in blocks: [OCRBlock], frame: NormalizedRect) -> Double? {
+    private static func listGutter(
+        in blocks: [OCRBlock],
+        frame: NormalizedRect,
+        normalizedField: String,
+        targetRegion: NormalizedRect?
+    ) -> Double? {
         let relative = blocks.compactMap { block -> WindowRelativeBlock? in
-            guard !block.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            guard block.text.contains(where: { !$0.isWhitespace }) else { return nil }
             let left = (block.boundingBox.x - frame.x) / frame.width
             let right = left + block.boundingBox.width / frame.width
             // Full-bleed banners and title strips cross every column.
@@ -142,10 +189,32 @@ extension ScreenScene {
             }
             coveredUpTo = max(coveredUpTo ?? item.right, item.right)
         }
+        guard !gaps.isEmpty else { return nil }
+
+        // Lazily compute the compose-field anchor only when at least one
+        // candidate gutter sits in the valid horizontal band, avoiding a
+        // full-window text normalization scan on unsplit windows.
+        var computedComposeAnchor = false
+        var composeAnchorLeft: Double?
+        let targetRegionCenter: Double? = targetRegion.flatMap { region in
+            let center = (region.centerX - frame.x) / frame.width
+            let centerY = (region.y + region.height / 2 - frame.y) / frame.height
+            guard center >= 0, center <= 1, centerY >= 0, centerY <= 1 else { return nil }
+            return center
+        }
 
         for gap in gaps {
             let gutter = (gap.lo + gap.hi) / 2
             guard gutter >= gutterMinPosition, gutter <= gutterMaxPosition else { continue }
+            if !computedComposeAnchor {
+                computedComposeAnchor = true
+                if let composeAnchor = composeFieldMatches(in: blocks, normalizedField: normalizedField)
+                    .max(by: { $0.boundingBox.y < $1.boundingBox.y }) {
+                    composeAnchorLeft = (composeAnchor.boundingBox.x - frame.x) / frame.width
+                }
+            }
+            if let composeAnchorLeft, composeAnchorLeft < gutter { continue }
+            if let targetRegionCenter, targetRegionCenter < gutter { continue }
             let list = relative.filter { $0.right <= gap.lo }
             let pane = relative.filter { $0.left >= gap.hi }
             guard list.count >= listMinBlocks else { continue }
@@ -159,25 +228,57 @@ extension ScreenScene {
                 return paneRelativeWidth >= bubbleMinWidth && windowWidth <= bubbleMaxWidth
             }
             guard paneBubbles.count >= paneMinBubbles else { continue }
+            let bodyList = list.filter(inSharedRowBodyBand)
+            guard !bodyList.isEmpty else { continue }
+            let bodyPane = pane.filter(inSharedRowBodyBand)
             let requiredSharedRows = max(
                 sharedRowsMin,
-                (list.count * sharedRowsMinPercent + 99) / 100
+                (bodyPane.count * sharedRowsMinPercent + 99) / 100
             )
-            let bodyList = list.filter(inSharedRowBodyBand)
-            guard bodyList.count >= requiredSharedRows else { continue }
-            let bodyPane = pane.filter(inSharedRowBodyBand)
-            guard !bodyPane.isEmpty else { continue }
-            var sharedRows = 0
-            for item in bodyList {
-                if bodyPane.contains(where: { sharesRow(item, $0) }) {
-                    sharedRows += 1
-                    if sharedRows >= requiredSharedRows { break }
-                }
+            guard bodyPane.count >= requiredSharedRows else { continue }
+            if hasSharedRows(
+                bodyPane: bodyPane,
+                bodyList: bodyList,
+                required: requiredSharedRows
+            ) {
+                return gutter
             }
-            guard sharedRows >= requiredSharedRows else { continue }
-            return gutter
         }
         return nil
+    }
+
+    private static func hasSharedRows(
+        bodyPane: [WindowRelativeBlock],
+        bodyList: [WindowRelativeBlock],
+        required: Int
+    ) -> Bool {
+        let sortedPane = bodyPane.sorted { $0.top < $1.top }
+        let sortedList = bodyList.sorted { $0.top < $1.top }
+        var runningMaxBottom: [Double] = []
+        runningMaxBottom.reserveCapacity(sortedList.count)
+        var maxBottom = -Double.infinity
+        for item in sortedList {
+            if item.bottom > maxBottom { maxBottom = item.bottom }
+            runningMaxBottom.append(maxBottom)
+        }
+
+        var sharedRows = 0
+        var startIndex = 0
+        for paneItem in sortedPane {
+            while startIndex < sortedList.count && runningMaxBottom[startIndex] <= paneItem.top {
+                startIndex += 1
+            }
+            var listIndex = startIndex
+            while listIndex < sortedList.count && sortedList[listIndex].top < paneItem.bottom {
+                if sharesRow(paneItem, sortedList[listIndex]) {
+                    sharedRows += 1
+                    if sharedRows >= required { return true }
+                    break
+                }
+                listIndex += 1
+            }
+        }
+        return false
     }
 
     private static func inSharedRowBodyBand(_ block: WindowRelativeBlock) -> Bool {
@@ -204,6 +305,20 @@ extension ScreenScene {
     private static let receiptMaxHeightRatio = 0.85
     private static let receiptMaxGapRatio = 1.5
 
+    private enum BlockChromeVerdict {
+        case empty
+        case unconditionalChrome
+        case bareReceipt
+        case centeredTimestamp
+        case message
+    }
+
+    private struct ChromeClassifiedBlock {
+        let block: OCRBlock
+        let speaker: Speaker
+        let verdict: BlockChromeVerdict
+    }
+
     /// Filters chat-window chrome out of a pane's blocks with full neighbor
     /// and line-height context:
     /// - Service labels: compound badges ("Text Message • RCS") anywhere;
@@ -220,14 +335,21 @@ extension ScreenScene {
     ///   continuation of a multi-line message).
     ///
     /// Order-independent: geometry is evaluated in top-to-bottom order and
-    /// surviving blocks are returned in deterministic reading order.
+    /// surviving blocks are returned in deterministic reading order. Each
+    /// block's standalone chrome verdict is computed once and reused by both
+    /// `medianMessageLineHeight` and the filtering pass.
     static func filteringConversationChrome(from blocks: [OCRBlock]) -> [OCRBlock] {
         let sorted = blocks.sorted { lhs, rhs in
             if lhs.boundingBox.y != rhs.boundingBox.y { return lhs.boundingBox.y < rhs.boundingBox.y }
             if lhs.boundingBox.x != rhs.boundingBox.x { return lhs.boundingBox.x < rhs.boundingBox.x }
             return lhs.text < rhs.text
         }
-        let medianHeight = medianMessageLineHeight(in: sorted)
+        let classified = sorted.map { block -> ChromeClassifiedBlock in
+            let blockSpeaker = speaker(for: block)
+            let verdict = chromeVerdict(for: block, speaker: blockSpeaker)
+            return ChromeClassifiedBlock(block: block, speaker: blockSpeaker, verdict: verdict)
+        }
+        let medianHeight = medianMessageLineHeight(in: classified)
 
         struct MessageRun {
             let block: OCRBlock
@@ -236,22 +358,19 @@ extension ScreenScene {
         }
 
         var kept: [OCRBlock] = []
+        kept.reserveCapacity(classified.count)
         var lastRun: MessageRun?
 
-        for block in sorted {
-            let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else {
+        for entry in classified {
+            let block = entry.block
+            let blockSpeaker = entry.speaker
+            switch entry.verdict {
+            case .empty:
                 kept.append(block)
                 continue
-            }
-            let blockSpeaker = speaker(for: block)
-            if isServiceLabelChrome(text, block: block, speaker: blockSpeaker) { continue }
-            if isReactionNotice(text) { continue }
-
-            let words = chromeWords(of: text)
-            if isTimestampedOrSystemReceipt(words, speaker: blockSpeaker) { continue }
-
-            if isBareReceiptWord(words) {
+            case .unconditionalChrome:
+                continue
+            case .bareReceipt:
                 if blockSpeaker != .other,
                    let medianHeight,
                    block.boundingBox.height < medianHeight * receiptMaxHeightRatio,
@@ -260,6 +379,8 @@ extension ScreenScene {
                    isDirectlyBelow(block, previous: run.block, medianHeight: medianHeight) {
                     continue
                 }
+            case .centeredTimestamp, .message:
+                break
             }
 
             let isContinuation: Bool
@@ -273,7 +394,7 @@ extension ScreenScene {
                 isContinuation = false
             }
 
-            if isTimestamp(words), blockSpeaker == .unknown, !isContinuation {
+            if entry.verdict == .centeredTimestamp, !isContinuation {
                 continue
             }
 
@@ -329,48 +450,89 @@ extension ScreenScene {
     /// pane context (`filteringConversationChrome(from:)`) so real short
     /// self replies are never dropped here.
     static func isConversationChrome(_ block: OCRBlock) -> Bool {
-        let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return false }
-        let blockSpeaker = speaker(for: block)
-        if isServiceLabelChrome(text, block: block, speaker: blockSpeaker) { return true }
-        if isReactionNotice(text) { return true }
-
-        let words = chromeWords(of: text)
-        if isTimestampedOrSystemReceipt(words, speaker: blockSpeaker) { return true }
-        if isTimestamp(words) { return blockSpeaker == .unknown }
-        return false
+        let verdict = chromeVerdict(for: block, speaker: speaker(for: block))
+        return verdict == .unconditionalChrome || verdict == .centeredTimestamp
     }
 
-    private static func chromeWords(of text: String) -> [String] {
-        text
-            .lowercased()
-            .split(whereSeparator: { $0.isWhitespace || $0 == "," })
-            .map(String.init)
+    private static let chromeLeadingLetterWords: Set<String> = {
+        var words: Set<String> = [
+            "imessage", "text", "message", "rcs", "sms", "mms",
+            "delivered", "read", "seen", "sent", "not", "edited", "sending",
+            "at", "am", "pm",
+        ]
+        for day in dayWords {
+            words.insert(String(day))
+        }
+        return words
+    }()
+
+    private static func trimmedSubstring(_ text: String) -> Substring {
+        var start = text.startIndex
+        while start < text.endIndex && text[start].isWhitespace {
+            start = text.index(after: start)
+        }
+        var end = text.endIndex
+        while end > start {
+            let prev = text.index(before: end)
+            if text[prev].isWhitespace {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return text[start..<end]
     }
 
-    private static func medianMessageLineHeight(in blocks: [OCRBlock]) -> Double? {
-        let candidateHeights = blocks.compactMap { block -> Double? in
-            guard block.boundingBox.height > 0, isBubbleCandidate(block) else { return nil }
-            let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
-            let blockSpeaker = speaker(for: block)
-            if isServiceLabelChrome(text, block: block, speaker: blockSpeaker) { return nil }
-            if isReactionNotice(text) { return nil }
-            let words = chromeWords(of: text)
-            if isTimestampedOrSystemReceipt(words, speaker: blockSpeaker) { return nil }
-            if isBareReceiptWord(words) { return nil }
-            if isTimestamp(words), blockSpeaker == .unknown { return nil }
-            return block.boundingBox.height
+    private static func chromeVerdict(for block: OCRBlock, speaker blockSpeaker: Speaker) -> BlockChromeVerdict {
+        let trimmed = trimmedSubstring(block.text)
+        guard !trimmed.isEmpty else { return .empty }
+        if isReactionNotice(trimmed) { return .unconditionalChrome }
+
+        // Exact O(1) first-word bailout: if the first whitespace/comma-
+        // delimited token is purely alphabetic and not in the union of words
+        // that can begin a service label, receipt, or timestamp, no chrome
+        // rule can match, so skip lowercasing and splitting the rest of the
+        // line.
+        let firstWordEnd = trimmed.firstIndex(where: { $0.isWhitespace || $0 == "," }) ?? trimmed.endIndex
+        let firstWord = trimmed[..<firstWordEnd]
+        if firstWord.allSatisfy(\.isLetter) && !chromeLeadingLetterWords.contains(firstWord.lowercased()) {
+            return .message
+        }
+
+        let lowered = trimmed.lowercased()
+        if isServiceLabelChrome(lowered: lowered, block: block, speaker: blockSpeaker) {
+            return .unconditionalChrome
+        }
+
+        let words = lowered.split(whereSeparator: { $0.isWhitespace || $0 == "," })
+        if isTimestampedOrSystemReceipt(words, speaker: blockSpeaker) {
+            return .unconditionalChrome
+        }
+        if isBareReceiptWord(words) {
+            return .bareReceipt
+        }
+        if blockSpeaker == .unknown, isTimestamp(words) {
+            return .centeredTimestamp
+        }
+        return .message
+    }
+
+    private static func medianMessageLineHeight(in classified: [ChromeClassifiedBlock]) -> Double? {
+        let candidateHeights = classified.compactMap { entry -> Double? in
+            guard entry.verdict == .message,
+                  entry.block.boundingBox.height > 0,
+                  isBubbleCandidate(entry.block) else { return nil }
+            return entry.block.boundingBox.height
         }
         let heights: [Double]
         if !candidateHeights.isEmpty {
             heights = candidateHeights.sorted()
         } else {
-            heights = blocks.compactMap { block -> Double? in
-                guard block.boundingBox.height > 0 else { return nil }
-                let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty, !isBareReceiptWord(chromeWords(of: text)) else { return nil }
-                return block.boundingBox.height
+            heights = classified.compactMap { entry -> Double? in
+                guard entry.block.boundingBox.height > 0,
+                      entry.verdict != .empty,
+                      entry.verdict != .bareReceipt else { return nil }
+                return entry.block.boundingBox.height
             }.sorted()
         }
         guard !heights.isEmpty else { return nil }
@@ -397,16 +559,13 @@ extension ScreenScene {
         return min(blockRight, prevRight) > max(blockLeft, prevLeft)
     }
 
-    private static let transportServiceWords: Set<String> = ["imessage", "rcs", "sms", "mms"]
-    private static let serviceWords: Set<String> = ["imessage", "text", "message", "rcs", "sms", "mms"]
+    private static let transportServiceWords: Set<Substring> = ["imessage", "rcs", "sms", "mms"]
+    private static let serviceWords: Set<Substring> = ["imessage", "text", "message", "rcs", "sms", "mms"]
 
-    private static func isServiceLabelChrome(_ text: String, block: OCRBlock, speaker: Speaker) -> Bool {
-        let tokens = text
-            .lowercased()
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            .map(String.init)
+    private static func isServiceLabelChrome(lowered: String, block: OCRBlock, speaker: Speaker) -> Bool {
+        let tokens = lowered.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
         guard !tokens.isEmpty, tokens.allSatisfy(serviceWords.contains) else { return false }
-        let isBare = tokens == ["text", "message"]
+        let isBare = (tokens.count == 2 && tokens[0] == "text" && tokens[1] == "message")
             || (tokens.count == 1 && transportServiceWords.contains(tokens[0]))
         if isBare {
             return speaker == .unknown || windowRelativeY(of: block) >= serviceLabelBottomBandMinY
@@ -415,19 +574,19 @@ extension ScreenScene {
     }
 
     /// Multi-word system status notices that are unambiguous receipt chrome.
-    private static let systemReceiptPhrases: [[String]] = [
+    private static let systemReceiptPhrases: [[Substring]] = [
         ["sent", "as", "text", "message"],
         ["delivered", "quietly"],
     ]
 
     /// Receipt prefixes that count as chrome when followed by a timestamp
     /// (e.g. "Delivered 9:41 AM", "Read 9:41 AM", "Seen Yesterday").
-    private static let timestampedReceiptHeads: Set<String> = ["delivered", "read", "seen"]
+    private static let timestampedReceiptHeads: Set<Substring> = ["delivered", "read", "seen"]
 
     /// Bare receipt words/phrases that could also be a real short self reply
     /// ("Sent", "Read", "Seen", "Delivered", "Edited") and therefore require
     /// smaller receipt line height + sitting directly below a self bubble.
-    private static let bareReceiptPhrases: [[String]] = [
+    private static let bareReceiptPhrases: [[Substring]] = [
         ["not", "delivered"],
         ["delivered"],
         ["read"],
@@ -439,26 +598,26 @@ extension ScreenScene {
         ["sending..."],
     ]
 
-    private static func isTimestampedOrSystemReceipt(_ words: [String], speaker: Speaker) -> Bool {
+    private static func isTimestampedOrSystemReceipt(_ words: [Substring], speaker: Speaker) -> Bool {
         if let first = words.first,
            timestampedReceiptHeads.contains(first),
            words.count >= 2,
-           isTimestamp(Array(words.dropFirst())) {
+           isTimestamp(words.dropFirst()) {
             return true
         }
-        for phrase in systemReceiptPhrases where words.count >= phrase.count && Array(words.prefix(phrase.count)) == phrase {
-            let rest = Array(words.dropFirst(phrase.count))
+        for phrase in systemReceiptPhrases where words.count >= phrase.count && words.prefix(phrase.count).elementsEqual(phrase) {
+            let rest = words.dropFirst(phrase.count)
             if rest.isEmpty { return speaker != .other }
             if isTimestamp(rest) { return true }
         }
         return false
     }
 
-    private static func isBareReceiptWord(_ words: [String]) -> Bool {
-        bareReceiptPhrases.contains(words)
+    private static func isBareReceiptWord(_ words: [Substring]) -> Bool {
+        bareReceiptPhrases.contains(where: { $0.elementsEqual(words) })
     }
 
-    private static let dayWords: Set<String> = [
+    private static let dayWords: Set<Substring> = [
         "today", "yesterday",
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
         "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
@@ -467,15 +626,15 @@ extension ScreenScene {
         "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
     ]
 
-    private static let timeFillerWords: Set<String> = ["at", "am", "pm", "a.m.", "p.m."]
+    private static let timeFillerWords: Set<Substring> = ["at", "am", "pm", "a.m.", "p.m."]
 
     /// A line made only of day, date and clock words, with at least one of
     /// them (not just "at" or a bare number).
-    private static func isTimestamp(_ words: [String]) -> Bool {
+    private static func isTimestamp<C: Collection>(_ words: C) -> Bool where C.Element == Substring {
         guard !words.isEmpty else { return false }
         var anchored = false
         for raw in words {
-            let word = raw.hasSuffix(".") && !raw.hasSuffix("m.") ? String(raw.dropLast()) : raw
+            let word = raw.hasSuffix(".") && !raw.hasSuffix("m.") ? raw.dropLast() : raw
             if dayWords.contains(word) || isClock(word) || isNumericDate(word) {
                 anchored = true
             } else if timeFillerWords.contains(word) || isBareNumber(word) {
@@ -488,8 +647,8 @@ extension ScreenScene {
     }
 
     /// "9:41", "9:41am", "5pm".
-    private static func isClock(_ word: String) -> Bool {
-        var body = Substring(word)
+    private static func isClock(_ word: Substring) -> Bool {
+        var body = word
         for suffix in ["am", "pm"] where body.hasSuffix(suffix) {
             body = body.dropLast(suffix.count)
             break
@@ -503,32 +662,38 @@ extension ScreenScene {
     }
 
     /// "11/24/26", "2026-11-24".
-    private static func isNumericDate(_ word: String) -> Bool {
+    private static func isNumericDate(_ word: Substring) -> Bool {
         let parts = word.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "/" || $0 == "-" || $0 == "." })
         return (2...3).contains(parts.count) && parts.allSatisfy { isDigits($0, maxLength: 4) }
     }
 
-    private static func isBareNumber(_ word: String) -> Bool {
-        isDigits(Substring(word), maxLength: 4)
+    private static func isBareNumber(_ word: Substring) -> Bool {
+        isDigits(word, maxLength: 4)
     }
 
     private static func isDigits(_ text: Substring, maxLength: Int) -> Bool {
         !text.isEmpty && text.count <= maxLength && text.allSatisfy(\.isASCII) && text.allSatisfy(\.isNumber)
     }
 
-    /// Whole-line anchored reaction notices: "Liked “see you at 6”",
-    /// "Laughed at “…”", and "<name> reacted ♥ to “…”". Requiring both a
-    /// whole-line anchor and a closing quote at the end keeps ordinary
-    /// sentences ("lol she reacted 😂 to my text", "Loved “Dune” honestly",
-    /// "reacted with shock tbh") untouched.
-    private static let reactionPatterns: [NSRegularExpression] = [
-        #"^(liked|loved|disliked|laughed at|emphasized|emphasised|questioned)\s+["“‘'].*["”’']$"#,
-        #"^\S+(\s\S+)?\s+reacted\s+\S{1,8}\s+to\s+["“‘'].*["”’']$"#,
-        #"^reacted\s+with\s+[^\p{L}\s]{1,8}\s+to\s+["“‘'].*["”’']$"#,
-    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    /// Closing quotation characters that every anchored reaction notice must
+    /// end with; used as an exact O(1) pre-check before calling ICU regex.
+    private static let closingQuoteCharacters: Set<Character> = ["\"", "”", "’", "'"]
 
-    private static func isReactionNotice(_ text: String) -> Bool {
-        let range = NSRange(text.startIndex..., in: text)
-        return reactionPatterns.contains { $0.firstMatch(in: text, range: range) != nil }
+    /// Combined whole-line anchored reaction notice pattern: "Liked “see you
+    /// at 6”", "Laughed at “…”", "<name> reacted ♥ to “…”", and "reacted with
+    /// 😂 to “…”". Requiring both a whole-line anchor and a closing quote at
+    /// the end keeps ordinary sentences ("lol she reacted 😂 to my text",
+    /// "Loved “Dune” honestly", "reacted with shock tbh") untouched.
+    private static let reactionPattern: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(?:(?:liked|loved|disliked|laughed at|emphasized|emphasised|questioned)\s+|\S+(?:\s\S+)?\s+reacted\s+\S{1,8}\s+to\s+|reacted\s+with\s+[^\p{L}\s]{1,8}\s+to\s+)["“‘'].*["”’']$"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func isReactionNotice(_ text: Substring) -> Bool {
+        guard let last = text.last, closingQuoteCharacters.contains(last),
+              let reactionPattern else { return false }
+        let string = String(text)
+        let range = NSRange(string.startIndex..., in: string)
+        return reactionPattern.firstMatch(in: string, range: range) != nil
     }
 }
