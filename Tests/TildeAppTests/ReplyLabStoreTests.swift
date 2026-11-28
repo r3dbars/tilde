@@ -1500,7 +1500,7 @@ struct ReplyLabStoreTests {
             mode: .replying,
             conversationTurns: [incoming, ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "YES,   see you at 5!")],
             referenceSnippets: [],
-            windowTitle: "Taylor"
+            windowTitle: "Quinn"
         )
         await host.recordReplyOutcome(ReplyOutcomeEvent(
             replyID: UUID().uuidString, kind: .message, sentText: "yes, see you at 5!", app: "com.apple.MobileSMS"
