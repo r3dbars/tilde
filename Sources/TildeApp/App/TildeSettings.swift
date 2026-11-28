@@ -38,6 +38,7 @@ struct TildeSettings {
         case cloudPauseThinkerEnabled = "CloudPauseThinkerEnabled"
         case cloudPauseBackend = "CloudPauseBackend"
         case replyLabCaptureEnabled = "ReplyLabCaptureEnabled"
+        case cloudPauseSendsPersonalVoice = "CloudPauseSendsPersonalVoice"
     }
 
     static let currentSetupVersion = 2
@@ -114,6 +115,15 @@ struct TildeSettings {
     var replyLabCaptureEnabled: Bool {
         get { app.object(forKey: AppKey.replyLabCaptureEnabled.rawValue) as? Bool ?? false }
         nonmutating set { app.set(newValue, forKey: AppKey.replyLabCaptureEnabled.rawValue) }
+    }
+
+    /// Owner-approved opt-in: include the writer's own past messages
+    /// (Personal History voice examples, scrubbed) in Cloud Pause prompts.
+    /// Strictly OFF by default; has no effect unless Cloud Pause Thinker and
+    /// Personal History are both on.
+    var cloudPauseSendsPersonalVoice: Bool {
+        get { app.object(forKey: AppKey.cloudPauseSendsPersonalVoice.rawValue) as? Bool ?? false }
+        nonmutating set { app.set(newValue, forKey: AppKey.cloudPauseSendsPersonalVoice.rawValue) }
     }
 
     /// Selected Tier-2 Cloud Pause Thinker backend when opt-in Cloud Pause

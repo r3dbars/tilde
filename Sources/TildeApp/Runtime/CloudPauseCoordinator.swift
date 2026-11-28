@@ -21,8 +21,9 @@ import TildeCore
 /// - At most one cloud backend client is ever active at a time: switching
 ///   backends stops the previous client cleanly before creating or prewarming
 ///   the newly selected client.
-/// - Personal History is NEVER sent off-device: `personalVoiceScaffold` is
-///   unconditionally `nil`.
+/// - Personal History stays on-device by default: `personalVoiceScaffold` is
+///   `nil` unless the owner-approved `CloudPauseSendsPersonalVoice` opt-in
+///   supplies `voiceScaffoldProvider` (the prompt builder still scrubs it).
 actor CloudPauseCoordinator {
     static let defaultTurnTimeoutNanoseconds: UInt64 = 6_000_000_000
     /// A read-ahead reply stays valid while the same incoming message is the
@@ -37,6 +38,9 @@ actor CloudPauseCoordinator {
     private let backendProvider: (@Sendable () -> CloudPauseBackendChoice)?
     private let memoryStore: LocalTranscriptedMemoryStore
     private let clientFactory: @Sendable (CloudPauseBackendChoice) -> any CloudPauseCompletionServing
+    /// Owner-approved opt-in: the writer's own past messages as style
+    /// examples for the cloud prompt. `nil` (the default) sends none.
+    private let voiceScaffoldProvider: (@Sendable (ContinuationRegister, String?) -> String?)?
     private let turnTimeoutNanoseconds: UInt64
     private let readAheadTTLNanoseconds: UInt64
     private let nowNanoseconds: @Sendable () -> UInt64
@@ -73,6 +77,7 @@ actor CloudPauseCoordinator {
         backendProvider: (@Sendable () -> CloudPauseBackendChoice)? = nil,
         memoryStore: LocalTranscriptedMemoryStore,
         clientFactory: @escaping @Sendable (CloudPauseBackendChoice) -> any CloudPauseCompletionServing,
+        voiceScaffoldProvider: (@Sendable (ContinuationRegister, String?) -> String?)? = nil,
         turnTimeoutNanoseconds: UInt64 = CloudPauseCoordinator.defaultTurnTimeoutNanoseconds,
         readAheadTTLNanoseconds: UInt64 = CloudPauseCoordinator.defaultReadAheadTTLNanoseconds,
         nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
@@ -83,6 +88,7 @@ actor CloudPauseCoordinator {
         self.backendProvider = backendProvider
         self.memoryStore = memoryStore
         self.clientFactory = clientFactory
+        self.voiceScaffoldProvider = voiceScaffoldProvider
         self.turnTimeoutNanoseconds = max(1_000_000, turnTimeoutNanoseconds)
         self.readAheadTTLNanoseconds = max(1_000_000, readAheadTTLNanoseconds)
         self.nowNanoseconds = nowNanoseconds
@@ -107,6 +113,7 @@ actor CloudPauseCoordinator {
         self.backendProvider = { .codexSol }
         self.memoryStore = memoryStore
         self.clientFactory = { _ in codexClient }
+        self.voiceScaffoldProvider = nil
         self.turnTimeoutNanoseconds = max(1_000_000, turnTimeoutNanoseconds)
         self.readAheadTTLNanoseconds = max(1_000_000, readAheadTTLNanoseconds)
         self.nowNanoseconds = nowNanoseconds
@@ -700,15 +707,16 @@ actor CloudPauseCoordinator {
             await store.refreshIfNeeded()
         }
 
-        // CRITICAL: `personalVoiceScaffold` MUST always be `nil` — Personal
-        // History is strictly on-device and is never sent off-device.
+        // Personal History stays on-device unless the owner-approved
+        // `CloudPauseSendsPersonalVoice` opt-in supplied a provider; the
+        // builder scrubs whatever it returns (`SecretRules` + local paths).
         let builtPrompt = CloudPausePromptBuilder.build(
             requestKind: promptKind,
             textBeforeCursor: request.scrubbedContext,
             register: request.register,
             scene: request.scrubbedScene,
             retrievedMemories: memories,
-            personalVoiceScaffold: nil
+            personalVoiceScaffold: voiceScaffoldProvider?(request.register, request.appBundleIdentifier)
         )
         let prompt = builtPrompt.combinedPrompt
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

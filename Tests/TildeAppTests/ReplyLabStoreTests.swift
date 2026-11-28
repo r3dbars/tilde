@@ -201,4 +201,65 @@ struct ReplyLabStoreTests {
         try await Task.sleep(nanoseconds: 100_000_000)
         #expect(box.all.count == 1)
     }
+
+    @Test("Personal voice examples reach the cloud prompt only through the opt-in provider, scrubbed")
+    func voiceExamplesOnlyViaOptIn() async throws {
+        final class PromptSpy: CloudPauseCompletionServing, @unchecked Sendable {
+            private let lock = NSLock()
+            private var prompts: [String] = []
+            var recorded: [String] { lock.withLock { prompts } }
+            func complete(prompt: String, timeoutNanoseconds: UInt64, scopeKey: String?) async -> CloudPauseResult {
+                lock.withLock { prompts.append(prompt) }
+                return CloudPauseResult(text: "sounds good, see you at 10", outcome: .completed, firstTokenMilliseconds: 5, totalMilliseconds: 6, rotatedThread: false)
+            }
+            func prewarm() async {}
+            func stop() async {}
+            func availabilityStatus() async -> CloudPauseClientStatus { .ready }
+        }
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let request = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [ScreenScene.ConversationTurn(speaker: .other, text: "10 still good?")],
+                referenceSnippets: [],
+                windowTitle: "Messages"
+            ),
+            appBundleIdentifier: "com.apple.MobileSMS",
+            fieldSessionIdentifier: UUID().uuidString
+        )
+        func run(voice: (@Sendable (ContinuationRegister, String?) -> String?)?) async -> String? {
+            let spy = PromptSpy()
+            let store = LocalTranscriptedMemoryStore(
+                capturesDirectory: root.appendingPathComponent("captures-\(UUID().uuidString)", isDirectory: true),
+                indexDirectory: root.appendingPathComponent("index-\(UUID().uuidString)", isDirectory: true),
+                embeddingClient: nil
+            )
+            let coordinator = CloudPauseCoordinator(
+                isEnabled: { true },
+                backendProvider: { .antigravityHydrogen },
+                memoryStore: store,
+                clientFactory: { _ in spy },
+                voiceScaffoldProvider: voice,
+                diagnostics: .disabled
+            )
+            _ = await coordinator.complete(request)
+            await coordinator.stop()
+            return spy.recorded.first
+        }
+        let without = try #require(await run(voice: nil))
+        #expect(!without.contains("VoiceExamples (style only"))
+
+        let with = try #require(await run(voice: { register, app in
+            #expect(register == .chat)
+            #expect(app == "com.apple.MobileSMS")
+            return "yeah totally, see you then\nping me at morgan.ash@example.com"
+        }))
+        #expect(with.contains("VoiceExamples (style only"))
+        #expect(with.contains("yeah totally, see you then"))
+        #expect(!with.contains("morgan.ash@example.com"))
+    }
 }

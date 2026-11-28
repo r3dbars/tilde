@@ -13,8 +13,13 @@ safer, or simpler.
   device, is controlled by the user, and is never transmitted for inference,
   analytics, or training — except under the strictly opt-in owner-approved
   Cloud Pause Thinker exception below when explicitly enabled by the user
-  (`CloudPauseThinkerEnabled == true`). **Personal History is NEVER sent
-  off-device**, even when Cloud Pause Thinker is enabled. While Cloud Pause
+  (`CloudPauseThinkerEnabled == true`). **Personal History is never sent
+  off-device**, even when Cloud Pause Thinker is enabled, unless the owner
+  also turns on the separate owner-approved opt-in
+  `CloudPauseSendsPersonalVoice` (strictly OFF by default; 2026-11-27 owner
+  directive), which may add a `SecretRules`- and local-path-scrubbed sample
+  of the writer's own past messages to Cloud Pause prompts as style examples
+  (a fourth source). While Cloud Pause
   Thinker is OFF (the default, and the mode exercised by the loopback-only
   release egress proof), zero cloud subprocesses launch and zero user-derived
   network egress occurs; setup-time network requests are limited to the
@@ -41,8 +46,9 @@ safer, or simpler.
   2. locally scrubbed active screen scene/conversation context (only when
      Screen Memory is ON and neither sensitive nor excluded), and
   3. top-K locally scrubbed relevant on-device Transcripted memory snippets.
-  **Personal History is NEVER sent off-device** (even when Cloud Pause Thinker
-  is enabled). Raw unscrubbed text, secrets, and local paths are never sent;
+  **Personal History is never sent off-device** (even when Cloud Pause Thinker
+  is enabled), except as scrubbed style examples under the separate
+  owner-approved `CloudPauseSendsPersonalVoice` opt-in (OFF by default). Raw unscrubbed text, secrets, and local paths are never sent;
   local `SecretRules` scrubbing, macOS Secure Event Input, and excluded-app
   gates always fail closed, and at most one active cloud CLI child process may
   run at a time (teardown is serialized before starting a replacement backend).

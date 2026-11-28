@@ -144,9 +144,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ),
             clientFactory: { choice in
                 Self.makeCloudPauseClient(for: choice)
-            }
+            },
+            voiceScaffoldProvider: Self.cloudPauseVoiceScaffoldProvider(for: personalHistoryController)
         )
     }()
+
+    /// Owner-approved opt-in only: the writer's own past messages as style
+    /// examples for Cloud Pause prompts. Returns nothing unless
+    /// `CloudPauseSendsPersonalVoice` and Personal History are both on.
+    private nonisolated static func cloudPauseVoiceScaffoldProvider(
+        for controller: PersonalHistoryController
+    ) -> @Sendable (ContinuationRegister, String?) -> String? {
+        let scaffold = personalVoiceScaffoldProvider(for: controller)
+        return { register, appBundleIdentifier in
+            let settings = TildeSettings()
+            guard settings.cloudPauseSendsPersonalVoice,
+                  settings.cloudPauseThinkerEnabled,
+                  settings.personalHistoryEnabled else { return nil }
+            return scaffold(register, appBundleIdentifier)
+        }
+    }
 
     /// Owner-approved, local-only Reply Lab answer key. Writes nothing unless
     /// both `ReplyLabCaptureEnabled` and Cloud Pause Thinker are on.

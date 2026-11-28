@@ -24,8 +24,9 @@ cursor in
 the focused field, (2) locally scrubbed active screen scene/conversation
 context (only when Screen Memory is ON and neither sensitive nor excluded), and
 (3) top-K locally scrubbed relevant on-device Transcripted memory snippets.
-**Personal History is NEVER sent off-device** (even when Cloud Pause Thinker is
-enabled); raw unscrubbed text, secrets, and local paths are never sent; macOS
+**Personal History is never sent off-device** (even when Cloud Pause Thinker is
+enabled), except as scrubbed style examples under the separate owner-approved
+`CloudPauseSendsPersonalVoice` opt-in (OFF by default); raw unscrubbed text, secrets, and local paths are never sent; macOS
 Secure Event Input and excluded apps always fail closed; and at most one cloud
 CLI child runs at a time (teardown is serialized before starting a replacement).
 **OpenAI Codex (`codex app-server`)** runs in a dedicated Tilde-owned `0700`
