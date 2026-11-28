@@ -493,6 +493,14 @@ struct GhostInputControllerTests {
     }
 }
 
+/// Serializes all suites that mutate process-wide IME singletons
+/// (`ServedConfiguration`, `GhostOutcomeLedger`, `GhostInputController.cadence`,
+/// `GhostStats`, and `PersonalHistoryCapture.shared`) so tests never race
+/// across `await` suspension points under full-suite concurrency.
+@Suite("Ghost input controller shared state", .serialized)
+enum GhostInputControllerSharedStateSuites {}
+
+extension GhostInputControllerSharedStateSuites {
 @Suite("Ghost input controller Reply Lab lifecycle", .serialized)
 @MainActor
 struct GhostInputControllerReplyLabLifecycleTests {
@@ -957,6 +965,7 @@ struct GhostInputControllerReplyLabLifecycleTests {
         }
     }
 }
+}
 
 private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     let clientBundleIdentifier: String
@@ -1340,9 +1349,9 @@ private final class ManualSleepClock: @unchecked Sendable {
                     }
                     entries.append(Entry(id: id, nanoseconds: nanoseconds, continuation: continuation))
                     recordedSleeps.append(nanoseconds)
-                    let snapshot = recordedSleeps
-                    let ready = sleepWaiters.filter { $0.predicate(snapshot) }.map(\.continuation)
-                    sleepWaiters.removeAll { $0.predicate(snapshot) }
+                    let pendingDurations = entries.map(\.nanoseconds)
+                    let ready = sleepWaiters.filter { $0.predicate(pendingDurations) }.map(\.continuation)
+                    sleepWaiters.removeAll { $0.predicate(pendingDurations) }
                     return ready
                 }
                 waitersToResume.forEach { $0.resume() }
@@ -1357,20 +1366,20 @@ private final class ManualSleepClock: @unchecked Sendable {
     }
 
     func waitForSleeps(count: Int, timeoutSeconds: Double = 5) async {
-        await waitForRecordedSleeps(
-            label: "\(count) sleep(s)",
+        await waitForPendingSleeps(
+            label: "\(count) pending sleep(s)",
             timeoutSeconds: timeoutSeconds
         ) { $0.count >= count }
     }
 
     func waitForSleep(nanoseconds target: UInt64, timeoutSeconds: Double = 5) async {
-        await waitForRecordedSleeps(
-            label: "sleep(\(target) ns)",
+        await waitForPendingSleeps(
+            label: "pending sleep(\(target) ns)",
             timeoutSeconds: timeoutSeconds
         ) { $0.contains(target) }
     }
 
-    private func waitForRecordedSleeps(
+    private func waitForPendingSleeps(
         label: String,
         timeoutSeconds: Double,
         predicate: @escaping @Sendable ([UInt64]) -> Bool
@@ -1380,7 +1389,7 @@ private final class ManualSleepClock: @unchecked Sendable {
             await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
                     let already: Bool = self.lock.withLock {
-                        if Task.isCancelled || predicate(self.recordedSleeps) { return true }
+                        if Task.isCancelled || predicate(self.entries.map(\.nanoseconds)) { return true }
                         self.sleepWaiters.append((id, predicate, continuation))
                         return false
                     }
@@ -1508,6 +1517,7 @@ private final class ManualFlushScheduler: @unchecked Sendable {
 
 /// Clicks never commit an unaccepted ghost, and type-through keeps a ghost
 /// sticky while the writer's letters follow it.
+extension GhostInputControllerSharedStateSuites {
 @Suite("Ghost input controller clicks and type-through", .serialized)
 @MainActor
 struct GhostInputControllerClickAndTypeThroughTests {
@@ -2006,9 +2016,12 @@ struct GhostInputControllerClickAndTypeThroughTests {
     @Test("Exhaustion with cached continuation respects flow-reveal timing and typing before reveal never records typedPast")
     func exhaustionWithCachedContinuationRespectsRevealTiming() async throws {
         GhostInputController.resetCadenceForTesting()
-        ServedConfiguration.adopt(
-            GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: true)
-        )
+        func adoptLocalReplyLab() {
+            ServedConfiguration.adopt(
+                GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: true)
+            )
+        }
+        adoptLocalReplyLab()
         defer {
             ServedConfiguration.adopt(
                 GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: false)
@@ -2042,9 +2055,11 @@ struct GhostInputControllerClickAndTypeThroughTests {
 
             // Wait for the reveal timer to arm, then fire it deterministically.
             await clock.waitForSleeps(count: 1)
+            adoptLocalReplyLab()
             #expect(!controller.isGhostVisibleForTesting)
             #expect(clock.fireNext() != nil)
             await revealDone.wait()
+            adoptLocalReplyLab()
             #expect(controller.isGhostVisibleForTesting)
             #expect(controller.visibleGhostTextForTesting == " there")
         }
@@ -2105,11 +2120,13 @@ struct GhostInputControllerClickAndTypeThroughTests {
 
             #expect(controller.handle(try #require(key(" ", keyCode: 49)), client: client))
             await clock.waitForSleeps(count: 1)
+            adoptLocalReplyLab()
             #expect(!controller.isGhostVisibleForTesting)
             #expect(controller.hasBufferedRevealForTesting)
 
             #expect(clock.fireNext() != nil)
             await revealDone.wait()
+            adoptLocalReplyLab()
             #expect(controller.isGhostVisibleForTesting)
             #expect(controller.visibleGhostTextForTesting == "there")
         }
@@ -2149,15 +2166,18 @@ struct GhostInputControllerClickAndTypeThroughTests {
 
         // Enable chaining and mid-word requests so both prefetch and `.oneSeparatorAway`
         // would fire if unguarded.
-        ServedConfiguration.adopt(
-            GhostBrainResponse(
-                outcome: .recorded,
-                suggestion: nil,
-                interaction: .tuned9B,
-                cloudPauseEnabled: false,
-                replyLabEnabled: false
+        func adoptTuned9B() {
+            ServedConfiguration.adopt(
+                GhostBrainResponse(
+                    outcome: .recorded,
+                    suggestion: nil,
+                    interaction: .tuned9B,
+                    cloudPauseEnabled: false,
+                    replyLabEnabled: false
+                )
             )
-        )
+        }
+        adoptTuned9B()
         defer {
             ServedConfiguration.adopt(
                 GhostBrainResponse(
@@ -2185,6 +2205,7 @@ struct GhostInputControllerClickAndTypeThroughTests {
         controller.seedInFlightModelRevisionForTesting()
         #expect(controller.handle(try #require(key("l", keyCode: 37)), client: client))
         await Task.yield()
+        adoptTuned9B()
         #expect(!controller.hasActiveSpeculativeChainForTesting)
         #expect(tracker.totalStarted == 0)
 
@@ -2196,6 +2217,7 @@ struct GhostInputControllerClickAndTypeThroughTests {
         controller.presentGhostForTesting("lo", client: client)
         #expect(controller.handle(try #require(key("l", keyCode: 37)), client: client))
         _ = await gate.waitForStart()
+        adoptTuned9B()
         #expect(controller.hasActiveSpeculativeChainForTesting)
         #expect(tracker.totalStarted == 1)
 
@@ -2410,9 +2432,12 @@ struct GhostInputControllerClickAndTypeThroughTests {
     func exhaustionWhilePrefetchInFlightRevealsContinuationAfterPause() async throws {
         GhostInputController.resetCadenceForTesting()
         GhostOutcomeLedger.resetForTesting()
-        ServedConfiguration.adopt(
-            GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: true)
-        )
+        func adoptLocalReplyLab() {
+            ServedConfiguration.adopt(
+                GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: true)
+            )
+        }
+        adoptLocalReplyLab()
         defer {
             ServedConfiguration.adopt(
                 GhostBrainResponse.recorded.stamped(cloudPauseEnabled: false, replyLabEnabled: false)
@@ -2444,6 +2469,7 @@ struct GhostInputControllerClickAndTypeThroughTests {
         #expect(controller.handle(try #require(key("i", keyCode: 34)), client: client))
         #expect(controller.handle(try #require(key("n", keyCode: 45)), client: client))
         let prefetchedContext = await gate.waitForStart()
+        adoptLocalReplyLab()
         #expect(prefetchedContext == "Meet in ten ")
         #expect(gate.callCount == 1)
         #expect(controller.hasActiveSpeculativeChainForTesting)
@@ -2461,6 +2487,7 @@ struct GhostInputControllerClickAndTypeThroughTests {
         gate.complete(with: GhostBrainResponse.suggestion("minutes", register: .prose, source: .baseModel))
         await chainDone.wait()
         await clock.waitForSleeps(count: 1)
+        adoptLocalReplyLab()
         #expect(!controller.isGhostVisibleForTesting)
         #expect(controller.hasBufferedRevealForTesting)
         #expect(gate.callCount == 1)
@@ -2468,6 +2495,7 @@ struct GhostInputControllerClickAndTypeThroughTests {
         // Fire the reveal timer deterministically and verify the continuation becomes visible.
         #expect(clock.fireNext() != nil)
         await revealDone.wait()
+        adoptLocalReplyLab()
         #expect(gate.callCount == 1)
         #expect(controller.isGhostVisibleForTesting)
         #expect(controller.visibleGhostTextForTesting == " minutes")
@@ -2706,6 +2734,7 @@ struct GhostInputControllerClickAndTypeThroughTests {
             #expect(client.text == "Meet in ten")
         }
     }
+}
 }
 
 /// Where a request may start, and what the flight recorder files it under.
@@ -2986,6 +3015,7 @@ private final class StageWaiter: @unchecked Sendable {
 /// `@@ <instruction>` + plain Return: the keyboard keeps the command untouched
 /// while marking a spinner after it, replaces command+spinner once ready, and
 /// removes only the spinner on every other ending.
+extension GhostInputControllerSharedStateSuites {
 @Suite("Ghost input controller instructed replies", .serialized)
 @MainActor
 struct GhostInputControllerInstructedReplyTests {
@@ -3237,7 +3267,7 @@ struct GhostInputControllerInstructedReplyTests {
             #expect(h.client.markedText == firstFrame)
             #expect(!h.controller.hasPendingReplyLabSendForTesting)
 
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             gate.release(with: defaultSuccessResponse(replyID: replyID))
             #expect(await waitUntilDone(h) == "inserted")
 
@@ -3552,10 +3582,10 @@ struct GhostInputControllerInstructedReplyTests {
             h.controller.instructedReplyTimeoutSeconds = 20
             #expect(h.controller.handle(returnKey, client: h.client))
             _ = await waitForStart(gate)
-            // Wait for both spinner and timeout sleeps to arm, then fire the timeout sleep.
-            await h.clock.waitForSleeps(count: 2)
-            readopt()
+            // Wait for the timeout sleep to arm, then fire it.
             let timeoutNS = UInt64(20 * 1_000_000_000)
+            await h.clock.waitForSleep(nanoseconds: timeoutNS)
+            readopt()
             #expect(h.clock.fireFirst(where: { $0 == timeoutNS }) != nil)
             #expect(await waitUntilDone(h) == "unreachable-note")
             #expect(!h.controller.isInstructedReplyWritingForTesting)
@@ -3647,8 +3677,9 @@ struct GhostInputControllerInstructedReplyTests {
             #expect(h.client.text == original + firstFrame)
 
             // Spinner animates even though markedRange.location == 0 != caret.
-            await h.clock.waitForSleeps(count: 2)
             let spinnerNS = h.controller.instructedReplySpinnerIntervalNanoseconds
+            await h.clock.waitForSleep(nanoseconds: spinnerNS)
+            readopt()
             #expect(h.clock.fireFirst(where: { $0 == spinnerNS }) != nil)
             await tickSignal.wait()
             readopt()
@@ -3669,7 +3700,7 @@ struct GhostInputControllerInstructedReplyTests {
             let h = makeHarness(gate: gate)
             h.client.markedRangeOverride = NSRange(location: 0, length: 10)
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             h.client.text = "Different draft altogether"
             let insertsBefore = h.client.insertTextCalls.count
             gate.release(with: defaultSuccessResponse(replyID: replyID))
@@ -3708,17 +3739,19 @@ struct GhostInputControllerInstructedReplyTests {
             let tickSignal = SignalBox()
             h.controller.onInstructedReplySpinnerTickForTesting = { tickSignal.signal() }
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             #expect(h.client.setMarkedTextCalls.count == 1)
 
             // Host commits the spinner after the untouched command.
             h.client.simulateHostUnmark()
             #expect(h.client.text == original + GhostInputController.instructedReplySpinnerFrames[0])
 
-            await h.clock.waitForSleeps(count: 2)
             let spinnerNS = h.controller.instructedReplySpinnerIntervalNanoseconds
+            await h.clock.waitForSleep(nanoseconds: spinnerNS)
+            readopt()
             #expect(h.clock.fireFirst(where: { $0 == spinnerNS }) != nil)
             await tickSignal.wait()
+            readopt()
             // Never re-marks a second spinner, and keeps the job alive for finish.
             #expect(h.client.setMarkedTextCalls.count == 1)
             #expect(h.controller.isInstructedReplyWritingForTesting)
@@ -3735,7 +3768,7 @@ struct GhostInputControllerInstructedReplyTests {
             let gate = InstructedReplyGate()
             let h = makeHarness(gate: gate)
             #expect(h.controller.handle(returnKey, client: h.client))
-            _ = await gate.waitForStart()
+            _ = await waitForStart(gate)
             let frame0 = GhostInputController.instructedReplySpinnerFrames[0]
             h.client.simulateHostUnmark()
             #expect(h.client.text == original + frame0)
@@ -3755,12 +3788,14 @@ struct GhostInputControllerInstructedReplyTests {
                 let tickSignal = SignalBox()
                 h.controller.onInstructedReplySpinnerTickForTesting = { tickSignal.signal() }
                 #expect(h.controller.handle(returnKey, client: h.client))
-                let replyID = await gate.waitForStart()
+                let replyID = await waitForStart(gate)
                 let spinnerNS = h.controller.instructedReplySpinnerIntervalNanoseconds
                 for step in 0..<frameIndex {
-                    await h.clock.waitForSleeps(count: 2 + step)
+                    await h.clock.waitForSleep(nanoseconds: spinnerNS)
+                    readopt()
                     #expect(h.clock.fireFirst(where: { $0 == spinnerNS }) != nil)
                     await tickSignal.wait(count: step + 1)
+                    readopt()
                 }
                 #expect(h.client.markedText == frame)
                 h.client.simulateHostUnmark(keepCaretBeforeSpinner: true)
@@ -3778,7 +3813,7 @@ struct GhostInputControllerInstructedReplyTests {
             let gate = InstructedReplyGate()
             let h = makeHarness(gate: gate)
             #expect(h.controller.handle(returnKey, client: h.client))
-            _ = await gate.waitForStart()
+            _ = await waitForStart(gate)
             let frame0 = GhostInputController.instructedReplySpinnerFrames[0]
             h.client.simulateHostUnmark()
             h.client.text = original + frame0 + ".."
@@ -3797,7 +3832,7 @@ struct GhostInputControllerInstructedReplyTests {
             let gate = InstructedReplyGate()
             let h = makeHarness(gate: gate)
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             h.client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
             h.client.selection = NSRange(location: 10, length: 9)
             let insertsBefore = h.client.insertTextCalls.count
@@ -3829,7 +3864,7 @@ struct GhostInputControllerInstructedReplyTests {
             let gate = InstructedReplyGate()
             let h = makeHarness(gate: gate)
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             // Replace same-length prefix before commandRange ("Hey Maya, " -> "Hey Alex, ") while spinner is marked.
             let frame0 = GhostInputController.instructedReplySpinnerFrames[0]
             h.client.text = "Hey Alex, " + command + frame0
@@ -3846,7 +3881,7 @@ struct GhostInputControllerInstructedReplyTests {
             let gate = InstructedReplyGate()
             let h = makeHarness(gate: gate)
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             let frame0 = GhostInputController.instructedReplySpinnerFrames[0]
             h.client.simulateHostUnmark()
             h.client.text = "Hey Alex, " + command + frame0
@@ -3890,7 +3925,7 @@ struct GhostInputControllerInstructedReplyTests {
             let h = makeHarness(gate: gate)
             h.client.honorsReplacementRange = false
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             gate.release(with: defaultSuccessResponse(replyID: replyID))
             #expect(await waitUntilDone(h) == "replacement-ignored")
             #expect(h.client.insertTextCalls.count == 1)
@@ -3911,7 +3946,7 @@ struct GhostInputControllerInstructedReplyTests {
             let h = makeHarness(bundle: "com.google.Chrome", gate: gate)
             h.client.appliesInsertsImmediately = false
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             gate.release(with: defaultSuccessResponse(replyID: replyID))
 
             // Wait for the deferred 100 ms post-insert verification sleep to arm.
@@ -3939,7 +3974,7 @@ struct GhostInputControllerInstructedReplyTests {
             h.client.appliesInsertsImmediately = false
             h.client.honorsReplacementRange = false
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             gate.release(with: defaultSuccessResponse(replyID: replyID))
 
             await h.clock.waitForSleep(nanoseconds: verifyDelay)
@@ -3959,7 +3994,7 @@ struct GhostInputControllerInstructedReplyTests {
             let h = makeHarness(bundle: "com.google.Chrome", gate: gate)
             h.client.appliesInsertsImmediately = false
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             gate.release(with: defaultSuccessResponse(replyID: replyID))
 
             await h.clock.waitForSleep(nanoseconds: verifyDelay)
@@ -4487,9 +4522,9 @@ struct GhostInputControllerInstructedReplyTests {
                 }
 
                 // Trigger timeout -> enters showInstructedReplyFailureNote(.unreachable).
-                await h.clock.waitForSleeps(count: 2)
-                readopt()
                 let timeoutNS = UInt64(20 * 1_000_000_000)
+                await h.clock.waitForSleep(nanoseconds: timeoutNS)
+                readopt()
                 #expect(h.clock.fireFirst(where: { $0 == timeoutNS }) != nil)
                 await h.clock.waitForSleep(nanoseconds: verifyDelay)
                 readopt()
@@ -4514,6 +4549,7 @@ struct GhostInputControllerInstructedReplyTests {
                 h.client.settle()
                 #expect(h.clock.fireFirst(where: { $0 == verifyDelay }) != nil)
                 await cleared.wait()
+                readopt()
                 h.client.settle()
                 #expect(h.client.text == before + cmd + after, "preCommitAll=\(preCommitAll)")
                 if !preCommitAll {
@@ -4591,7 +4627,7 @@ struct GhostInputControllerInstructedReplyTests {
             let gate = InstructedReplyGate()
             let h = makeHarness(gate: gate, recorder: recorder)
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             let firstID = h.controller.instructedReplyIDForTesting
             #expect(h.controller.handle(returnKey, client: h.client))
             #expect(h.controller.instructedReplyIDForTesting == firstID)
@@ -4610,7 +4646,7 @@ struct GhostInputControllerInstructedReplyTests {
             let h = makeHarness(gate: gate)
             h.controller.secureEventInputOverrideForTesting = { secure }
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             secure = true
             h.client.resetCallCounts()
 
@@ -4631,7 +4667,7 @@ struct GhostInputControllerInstructedReplyTests {
             let h = makeHarness(gate: gate)
             h.controller.secureEventInputOverrideForTesting = { secure }
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             h.client.simulateHostUnmark()
             let textBefore = h.client.text
             let insertsBefore = h.client.insertTextCalls.count
@@ -4657,7 +4693,7 @@ struct GhostInputControllerInstructedReplyTests {
                 let h = makeHarness(gate: gate)
                 h.controller.secureEventInputOverrideForTesting = { secure }
                 #expect(h.controller.handle(returnKey, client: h.client))
-                _ = await gate.waitForStart()
+                _ = await waitForStart(gate)
                 secure = true
                 h.client.resetCallCounts()
 
@@ -4684,7 +4720,7 @@ struct GhostInputControllerInstructedReplyTests {
                 h.controller.secureEventInputOverrideForTesting = { secure }
                 h.controller.nowForTesting = { now }
                 #expect(h.controller.handle(returnKey, client: h.client))
-                let replyID = await gate.waitForStart()
+                let replyID = await waitForStart(gate)
                 secure = true
                 gate.release(with: defaultSuccessResponse(replyID: replyID))
                 #expect(await waitUntilDone(h) == "restored")
@@ -4711,11 +4747,14 @@ struct GhostInputControllerInstructedReplyTests {
             h.controller.secureEventInputOverrideForTesting = { secure }
             h.controller.nowForTesting = { now }
             #expect(h.controller.handle(returnKey, client: h.client))
-            _ = await gate.waitForStart()
-            await h.clock.waitForSleeps(count: 2)
+            _ = await waitForStart(gate)
+            let spinnerNS = h.controller.instructedReplySpinnerIntervalNanoseconds
+            await h.clock.waitForSleep(nanoseconds: spinnerNS)
+            readopt()
             secure = true
-            #expect(h.clock.fireFirst(where: { $0 == h.controller.instructedReplySpinnerIntervalNanoseconds }) != nil)
+            #expect(h.clock.fireFirst(where: { $0 == spinnerNS }) != nil)
             await tickSignal.wait()
+            readopt()
 
             // Pressing another key clears the latch; the following Return is not swallowed.
             #expect(!h.controller.handle(key("x", keyCode: 7), client: h.client))
@@ -4731,7 +4770,7 @@ struct GhostInputControllerInstructedReplyTests {
             h.controller.secureEventInputOverrideForTesting = { secure }
             h.controller.nowForTesting = { now }
             #expect(h.controller.handle(returnKey, client: h.client))
-            let replyID = await gate.waitForStart()
+            let replyID = await waitForStart(gate)
             secure = true
             gate.release(with: defaultSuccessResponse(replyID: replyID))
             #expect(await waitUntilDone(h) == "restored")
@@ -4785,6 +4824,7 @@ struct GhostInputControllerInstructedReplyTests {
                     _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
                 }
                 // Fire any scheduled flushes AND explicitly flushAndWait: held segment must NOT flush.
+                await capture.drainQueueForTesting()
                 flushClock.fireAll()
                 await flushWithTimeout(capture)
                 readopt()
@@ -4824,6 +4864,7 @@ struct GhostInputControllerInstructedReplyTests {
                     readopt()
                     _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
                 }
+                await capture.drainQueueForTesting()
                 flushClock.fireAll()
                 await flushWithTimeout(capture)
                 readopt()
@@ -4906,6 +4947,7 @@ struct GhostInputControllerInstructedReplyTests {
                     readopt()
                     _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
                 }
+                await capture.drainQueueForTesting()
                 flushClock.fireAll()
                 await flushWithTimeout(capture)
                 readopt()
@@ -5059,6 +5101,7 @@ struct GhostInputControllerInstructedReplyTests {
                     _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
                 }
                 #expect(h.client.attributedSubstringCalls == readsAfterFirst)
+                await capture.drainQueueForTesting()
                 flushClock.fireAll()
                 await flushWithTimeout(capture)
                 readopt()
@@ -5095,6 +5138,7 @@ struct GhostInputControllerInstructedReplyTests {
                     readopt()
                     _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
                 }
+                await capture.drainQueueForTesting()
                 flushClock.fireAll()
                 await flushWithTimeout(capture)
                 readopt()
@@ -5107,6 +5151,7 @@ struct GhostInputControllerInstructedReplyTests {
                     readopt()
                     _ = h.controller.handle(key(String(ch), keyCode: 0), client: h.client)
                 }
+                await capture.drainQueueForTesting()
                 flushClock.fireAll()
                 await flushWithTimeout(capture)
                 readopt()
@@ -5166,4 +5211,5 @@ struct GhostInputControllerInstructedReplyTests {
             #expect(encoded.count + 1 <= GhostBrainRequest.maximumWireBytes)
         }
     }
+}
 }

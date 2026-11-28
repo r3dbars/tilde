@@ -196,6 +196,14 @@ final class PersonalHistoryCapture: @unchecked Sendable {
         }
     }
 
+    /// Test seam: waits until all previously enqueued `queue.async` operations
+    /// (records, holds, discards, flush schedules) have executed on the serial queue.
+    func drainQueueForTesting() async {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+    }
+
     /// Holds back flushing buffered events for `sessionIdentifier` while a
     /// pending `@@` instructed-reply command is being typed so a pause longer
     /// than `flushDelay` inside the command never persists command keystrokes.
