@@ -61,7 +61,7 @@ private let transcript: [ScreenScene.OCRBlock] = [
     line("Today 9:12 AM", x: 0.58, y: 0.15, width: 0.12),
     line("hey are you still coming to the picnic on saturday?", x: 0.32, y: 0.22, width: 0.36),
     line("yes! what should I bring", x: 0.70, y: 0.30, width: 0.27),
-    line("Delivered", x: 0.90, y: 0.335, width: 0.07),
+    line("Delivered", x: 0.90, y: 0.335, width: 0.07, height: 0.016),
     line("could you grab some lemonade and cups", x: 0.32, y: 0.42, width: 0.33),
     line("sure thing", x: 0.85, y: 0.50, width: 0.12),
     line("Read 9:21 AM", x: 0.86, y: 0.535, width: 0.11),
@@ -215,17 +215,19 @@ struct ScreenSceneSplitViewTests {
     @Test("Service labels, receipts, centered separators and reaction notices are chrome")
     func chromeLinesAreRecognized() {
         let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
-        func at(_ text: String, x: Double, width: Double = 0.2) -> ScreenScene.OCRBlock {
-            line(text, x: x, y: 0.5, width: width, frame: fullWindow)
+        func at(_ text: String, x: Double, y: Double = 0.5, width: Double = 0.2) -> ScreenScene.OCRBlock {
+            line(text, x: x, y: y, width: width, frame: fullWindow)
         }
         let chrome = [
             at("iMessage", x: 0.45, width: 0.1),
             at("Text Message • RCS", x: 0.05),
-            at("Text Message", x: 0.05),
-            at("SMS", x: 0.05, width: 0.05),
-            at("Delivered", x: 0.85, width: 0.1),
+            at("Text Message", x: 0.05, y: 0.92),
+            at("SMS", x: 0.05, y: 0.92, width: 0.05),
+            at("SMS", x: 0.47, width: 0.06),
+            at("Delivered 9:41 AM", x: 0.80, width: 0.15),
             at("Read 9:41 AM", x: 0.80, width: 0.15),
             at("Read Yesterday", x: 0.05, width: 0.15),
+            at("Seen 10:02 PM", x: 0.80, width: 0.15),
             at("Today 9:41 AM", x: 0.42, width: 0.16),
             at("Yesterday", x: 0.45, width: 0.10),
             at("Tue, Nov 24 at 3:10 PM", x: 0.40, width: 0.20),
@@ -241,16 +243,24 @@ struct ScreenSceneSplitViewTests {
     @Test("Real short messages that look like chrome words are kept")
     func realShortMessagesAreNotChrome() {
         let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
-        func at(_ text: String, x: Double, width: Double = 0.2) -> ScreenScene.OCRBlock {
-            line(text, x: x, y: 0.5, width: width, frame: fullWindow)
+        func at(_ text: String, x: Double, y: Double = 0.5, width: Double = 0.2) -> ScreenScene.OCRBlock {
+            line(text, x: x, y: y, width: width, frame: fullWindow)
         }
         let messagesThatStay = [
             at("Read", x: 0.05, width: 0.06), // incoming reply, not a receipt
+            at("Sent", x: 0.82, width: 0.13), // bare self reply without receipt geometry
+            at("Delivered", x: 0.82, width: 0.13), // bare self reply without receipt geometry
             at("Yesterday", x: 0.05, width: 0.10), // incoming answer to "when?"
             at("tuesday at 3:00", x: 0.80, width: 0.15), // outgoing answer
             at("at 5", x: 0.05, width: 0.06),
             at("loved it", x: 0.05, width: 0.08),
+            at("Loved “Dune” honestly", x: 0.05, width: 0.30),
             at("she reacted badly to that", x: 0.05),
+            at("lol she reacted 😂 to my text", x: 0.05, width: 0.35),
+            at("reacted with shock tbh", x: 0.05, width: 0.30),
+            at("SMS", x: 0.03, width: 0.14), // bare service label on incoming side in middle band
+            at("iMessage", x: 0.03, width: 0.16), // bare service label on incoming side in middle band
+            at("Text Message", x: 0.03, width: 0.18), // bare service label on incoming side in middle band
             at("text message me later", x: 0.80, width: 0.15),
             at("sent you the file", x: 0.80, width: 0.15),
             at("ok", x: 0.05, width: 0.04),
@@ -258,5 +268,181 @@ struct ScreenSceneSplitViewTests {
         for block in messagesThatStay {
             #expect(!ScreenScene.isConversationChrome(block), "\(block.text)")
         }
+    }
+
+    // MARK: - Review round 1 regressions
+
+    @Test("Sidebar plus paragraph-width multi-line messages keep complete turns")
+    func sidebarWithParagraphWidthMessagesKeepsCompleteTurns() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        let slackApp = "com.example.teamchat"
+        func at(_ text: String, x: Double, y: Double, width: Double) -> ScreenScene.OCRBlock {
+            line(text, x: x, y: y, width: width, app: slackApp, frame: fullWindow)
+        }
+        let channels = ["# general", "# random", "# design", "Dana Park", "Sam Lee", "Ops Team"]
+        let sidebarBlocks = channels.enumerated().map { idx, name in
+            at(name, x: 0.02, y: 0.10 + Double(idx) * 0.08, width: 0.12)
+        }
+        // Lines spanning x = 0.22...0.96 (0.74 window width, >0.90 of the
+        // 0.82 pane) must pass the max-width banner gate against the original
+        // window frame rather than being discarded against the pane.
+        let paneBlocks = [
+            at("Dana Park  10:02 AM", x: 0.22, y: 0.10, width: 0.18),
+            at("can someone review the deck before standup, I want to make sure the numbers in the", x: 0.22, y: 0.13, width: 0.74),
+            at("appendix match the finance sheet", x: 0.22, y: 0.16, width: 0.30),
+            at("Sam Lee  10:05 AM", x: 0.22, y: 0.34, width: 0.16),
+            at("on it, give me ten minutes and I will send notes on the appendix and the summary", x: 0.22, y: 0.37, width: 0.74),
+            at("slide too", x: 0.22, y: 0.40, width: 0.13),
+            at("Dana Park  10:12 AM", x: 0.22, y: 0.50, width: 0.18),
+            at("thanks, I will hold off on sharing the slide deck until you have had a quick look", x: 0.22, y: 0.53, width: 0.74),
+        ]
+        let blocks = sidebarBlocks + paneBlocks
+        let kept = ScreenScene.transcriptPaneBlocks(of: blocks)
+        #expect(kept.count == paneBlocks.count)
+        let scene = ScreenScene.classify(
+            blocks: blocks,
+            frontmostBundleID: slackApp,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(scene.mode == .replying)
+        #expect(scene.conversationTurns.count == 3)
+        #expect(scene.conversationTurns[0].text.contains("can someone review the deck before standup"))
+        #expect(scene.conversationTurns[0].text.contains("appendix match the finance sheet"))
+        #expect(scene.conversationTurns[1].text.contains("on it, give me ten minutes"))
+        #expect(scene.conversationTurns[1].text.contains("slide too"))
+        #expect(scene.conversationTurns[2].text.contains("thanks, I will hold off on sharing"))
+    }
+
+    @Test("Single-column sensitive chat with header and compose chrome does not false-split and preserves sensitivity")
+    func singleColumnSensitiveChatDoesNotSplitAndPreservesSensitivity() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        func at(_ text: String, x: Double, y: Double, width: Double) -> ScreenScene.OCRBlock {
+            line(text, x: x, y: y, width: width, frame: fullWindow)
+        }
+        let blocks = [
+            at("Mom", x: 0.03, y: 0.02, width: 0.10),
+            at("FaceTime", x: 0.85, y: 0.02, width: 0.12),
+            at("funeral is friday", x: 0.03, y: 0.15, width: 0.22),
+            at("ok", x: 0.86, y: 0.22, width: 0.05),
+            at("can you drive?", x: 0.03, y: 0.30, width: 0.20),
+            at("yes I can drive", x: 0.72, y: 0.38, width: 0.23),
+            at("thank you", x: 0.03, y: 0.46, width: 0.15),
+            at("of course, love you", x: 0.70, y: 0.54, width: 0.25),
+            at("Type a message", x: 0.03, y: 0.95, width: 0.20),
+            at("Send", x: 0.90, y: 0.95, width: 0.06),
+        ]
+        #expect(ScreenScene.transcriptPaneBlocks(of: blocks) == blocks)
+        let scene = ScreenScene.classify(
+            blocks: blocks,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(scene.mode == .replying)
+        #expect(scene.conversationTurns.contains { $0.text == "funeral is friday" })
+        #expect(SensitiveScenePolicy.isSensitive(scene: scene))
+        #expect(SensitiveScenePolicy.matchedCategory(scene: scene) == .bereavement)
+    }
+
+    @Test("Defense in depth: sensitive text in a dropped split-view column still fails closed as sensitive")
+    func sensitiveTextInDroppedColumnFailsClosed() {
+        let sensitiveSidebar = sidebar + [
+            line("funeral is friday", x: 0.08, y: 0.68, width: 0.18),
+        ]
+        let blocks = sensitiveSidebar + transcript
+        #expect(ScreenScene.transcriptPaneBlocks(of: blocks).count == transcript.count)
+        let scene = ScreenScene.classify(
+            blocks: blocks,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(SensitiveScenePolicy.isSensitive(scene: scene))
+        #expect(SensitiveScenePolicy.matchedCategory(scene: scene) == .bereavement)
+    }
+
+    @Test("A bare self reply 'Sent' at message height stays and remains the newest turn")
+    func bareSelfReplySentStaysAsNewestTurn() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        func at(_ text: String, x: Double, y: Double, width: Double, height: Double = 0.025) -> ScreenScene.OCRBlock {
+            line(text, x: x, y: y, width: width, height: height, frame: fullWindow)
+        }
+        let blocks = [
+            at("did you send the invoice yet?", x: 0.03, y: 0.40, width: 0.35),
+            at("ok thanks, also can you cc Dana on the next one?", x: 0.03, y: 0.48, width: 0.45),
+            at("Sent", x: 0.82, y: 0.60, width: 0.13),
+        ]
+        let scene = ScreenScene.classify(
+            blocks: blocks,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(scene.mode == .replying)
+        #expect(scene.conversationTurns.last == ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Sent"))
+    }
+
+    @Test("A smaller-height bare receipt directly below a self bubble is still filtered out")
+    func smallerHeightBareReceiptBelowSelfBubbleIsFiltered() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        func at(_ text: String, x: Double, y: Double, width: Double, height: Double = 0.025) -> ScreenScene.OCRBlock {
+            line(text, x: x, y: y, width: width, height: height, frame: fullWindow)
+        }
+        let blocks = [
+            at("did you send the invoice yet?", x: 0.03, y: 0.30, width: 0.35),
+            at("yes just sent it over", x: 0.72, y: 0.40, width: 0.24),
+            // Smaller receipt font directly beneath the self bubble, wide enough
+            // to otherwise pass bubbleMinWidth.
+            at("Delivered", x: 0.82, y: 0.435, width: 0.14, height: 0.016),
+            at("awesome thank you!", x: 0.03, y: 0.54, width: 0.26),
+        ]
+        let scene = ScreenScene.classify(
+            blocks: blocks,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(scene.conversationTurns.map(\.text) == [
+            "did you send the invoice yet?",
+            "yes just sent it over",
+            "awesome thank you!",
+        ])
+    }
+
+    @Test("Wrapped continuation line 'Tuesday at 3pm' is kept and merged instead of dropped as a timestamp")
+    func wrappedContinuationTimestampLineIsKeptAndMerged() {
+        let fullWindow = ScreenScene.NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        func at(_ text: String, x: Double, y: Double, width: Double) -> ScreenScene.OCRBlock {
+            line(text, x: x, y: y, width: width, frame: fullWindow)
+        }
+        var side: [ScreenScene.OCRBlock] = []
+        for i in 0..<5 {
+            side.append(at("Contact \(i) 9:0\(i) AM", x: 0.03, y: 0.10 + Double(i) * 0.10, width: 0.22))
+            side.append(at("preview line number \(i)", x: 0.03, y: 0.13 + Double(i) * 0.10, width: 0.22))
+        }
+        let pane = [
+            at("when works for the dentist thing?", x: 0.32, y: 0.10, width: 0.30),
+            at("i can do the appointment on", x: 0.55, y: 0.20, width: 0.40),
+            at("Tuesday at 3pm", x: 0.55, y: 0.23, width: 0.13),
+            at("great see you then", x: 0.32, y: 0.40, width: 0.20),
+            at("sounds good, thanks!", x: 0.68, y: 0.50, width: 0.25),
+        ]
+        let blocks = side + pane
+        #expect(ScreenScene.transcriptPaneBlocks(of: blocks).count == pane.count)
+        let scene = ScreenScene.classify(
+            blocks: blocks,
+            frontmostBundleID: messages,
+            targetWindowIdentifier: 42,
+            fieldText: ""
+        )
+        #expect(scene.mode == .replying)
+        #expect(scene.conversationTurns.map(\.text) == [
+            "when works for the dentist thing?",
+            "i can do the appointment on Tuesday at 3pm",
+            "great see you then",
+            "sounds good, thanks!",
+        ])
+        #expect(scene.conversationTurns.map(\.speaker) == [.other, .selfSpeaker, .other, .selfSpeaker])
     }
 }

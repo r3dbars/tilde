@@ -135,7 +135,7 @@ public enum SensitiveScenePolicy {
         return nil
     }
 
-    private static func matchedCategory(in text: String) -> Category? {
+    static func matchedCategory(in text: String) -> Category? {
         let range = NSRange(text.startIndex..., in: text)
         for category in Category.allCases {
             guard let patterns = compiledPhrases[category] else { continue }

@@ -14,16 +14,23 @@ import Foundation
 ///
 /// The fix is geometric and app-agnostic: find a clean vertical gutter that
 /// separates a narrower list column from a wider pane, where both columns
-/// are populated side by side, and keep only the pane, re-measured against
-/// its own bounds. A single-column chat never trips it, because its
-/// incoming and outgoing bubbles take turns down the window instead of
-/// sharing rows.
+/// are populated side by side in the body of the window, and keep only the
+/// pane, measuring speaker alignment and min-width against the pane while
+/// keeping the max-width banner gate against the original window. A
+/// single-column chat never trips it, because its incoming and outgoing
+/// bubbles take turns down the window instead of sharing rows.
 extension ScreenScene {
     // MARK: - Split-view transcript pane
 
     /// A gutter is only looked for in this band of the window width. Below
     /// it sit avatars and initials beside their own text; above it the
     /// "left column" would be the wider one, which is not a list.
+    ///
+    /// Layouts outside this shape — RTL split views (sidebar on the right),
+    /// ultrawide windows whose sidebar is narrower than `0.12`, and browser
+    /// tab strips (horizontal top chrome with no side-by-side list column) —
+    /// safely fall back to the unsplit single-column path rather than
+    /// risking a false split.
     private static let gutterMinPosition = 0.12
     private static let gutterMaxPosition = 0.5
     /// The narrowest empty vertical strip that counts as a gutter.
@@ -32,12 +39,21 @@ extension ScreenScene {
     /// this fraction of the window height: a list fills its column.
     private static let listMinBlocks = 3
     private static let listMinVerticalExtent = 0.4
-    /// How many list blocks must share a row with a pane block. This is the
-    /// signal that separates two columns from a single chat column, whose
-    /// left and right bubbles never sit on the same row.
-    private static let sharedRowsMin = 2
+    /// Ignore rows in the top and bottom 10% of the window when counting
+    /// side-by-side shared rows so a single-column chat's header (name left
+    /// / action button right) and compose bar (placeholder left / "Send"
+    /// right) never masquerade as two columns.
+    private static let sharedRowMinY = 0.10
+    private static let sharedRowMaxY = 0.90
+    /// How many list blocks in the window body must share a row with a pane
+    /// block: at least `sharedRowsMin` AND at least 30% of all list-column
+    /// blocks. This separates genuine two-column layouts from single-column
+    /// chats, whose left and right bubbles take turns vertically.
+    private static let sharedRowsMin = 3
+    private static let sharedRowsMinPercent = 30
     /// The pane must hold real message-shaped content, measured against the
-    /// pane's own width, or there is nothing worth keeping on that side.
+    /// pane's own width (min) and window width (max), or there is nothing
+    /// worth keeping on that side.
     private static let paneMinBubbles = 2
 
     private struct WindowRelativeBlock {
@@ -48,10 +64,11 @@ extension ScreenScene {
         let bottom: Double
     }
 
-    /// Drops the list column of a split-view window and re-stamps the kept
-    /// blocks' `windowFrame` with the pane's bounds, so bubble-width gates
-    /// and speaker bucketing are measured against the transcript instead of
-    /// the whole window. Blocks without a window frame, and windows with no
+    /// Drops the list column of a split-view window and attaches the pane's
+    /// bounds as `paneFrame` alongside the original `windowFrame`, so
+    /// speaker bucketing and `bubbleMinWidth` are measured against the
+    /// transcript pane while `bubbleMaxWidth` stays measured against the
+    /// whole window. Blocks without a window frame, and windows with no
     /// detectable split, pass through unchanged. Input order is preserved.
     static func transcriptPaneBlocks(of blocks: [OCRBlock]) -> [OCRBlock] {
         var frames: [NormalizedRect] = []
@@ -87,7 +104,8 @@ extension ScreenScene {
                 windowOwnerBundleID: block.windowOwnerBundleID,
                 windowIdentifier: block.windowIdentifier,
                 windowTitle: block.windowTitle,
-                windowFrame: split.pane,
+                windowFrame: frame,
+                paneFrame: split.pane,
                 confidence: block.confidence
             )
         }
@@ -136,15 +154,34 @@ extension ScreenScene {
                   listBottom - listTop >= listMinVerticalExtent else { continue }
             let paneWidth = 1 - gutter
             let paneBubbles = pane.filter {
-                let width = ($0.right - $0.left) / paneWidth
-                return width >= bubbleMinWidth && width <= bubbleMaxWidth
+                let windowWidth = $0.right - $0.left
+                let paneRelativeWidth = windowWidth / paneWidth
+                return paneRelativeWidth >= bubbleMinWidth && windowWidth <= bubbleMaxWidth
             }
             guard paneBubbles.count >= paneMinBubbles else { continue }
-            let sharedRows = list.filter { item in pane.contains { sharesRow(item, $0) } }
-            guard sharedRows.count >= sharedRowsMin else { continue }
+            let requiredSharedRows = max(
+                sharedRowsMin,
+                (list.count * sharedRowsMinPercent + 99) / 100
+            )
+            let bodyList = list.filter(inSharedRowBodyBand)
+            guard bodyList.count >= requiredSharedRows else { continue }
+            let bodyPane = pane.filter(inSharedRowBodyBand)
+            guard !bodyPane.isEmpty else { continue }
+            var sharedRows = 0
+            for item in bodyList {
+                if bodyPane.contains(where: { sharesRow(item, $0) }) {
+                    sharedRows += 1
+                    if sharedRows >= requiredSharedRows { break }
+                }
+            }
+            guard sharedRows >= requiredSharedRows else { continue }
             return gutter
         }
         return nil
+    }
+
+    private static func inSharedRowBodyBand(_ block: WindowRelativeBlock) -> Bool {
+        block.top >= sharedRowMinY && block.bottom <= sharedRowMaxY
     }
 
     /// Two blocks share a row when they overlap vertically by at least half
@@ -157,66 +194,268 @@ extension ScreenScene {
 
     // MARK: - Conversation chrome
 
-    /// Lines a chat window draws around messages that are not messages: the
-    /// service label and compose placeholder ("iMessage", "Text Message •
-    /// RCS"), delivery receipts ("Delivered", "Read 9:41 AM"), centered day
-    /// and time separators ("Today 9:41 AM", "Yesterday"), and reaction
-    /// notices ("Liked “…”", "reacted ♥ to …"). Each rule matches the whole
-    /// line, never a word inside a longer message, and the ones a real short
-    /// reply could also say (a bare "Read", a bare "Yesterday") only match
-    /// where chrome sits: receipts never on the incoming side, separators
-    /// only when centered.
+    /// Bare service labels ("SMS", "iMessage", "Text Message") only count as
+    /// chrome when centered (`unknown` speaker) or in the bottom compose band.
+    private static let serviceLabelBottomBandMinY = 0.85
+    /// A bare receipt word ("Delivered", "Sent", "Read", "Seen", "Edited")
+    /// only counts as chrome when its line height is strictly below this
+    /// fraction of the pane's median message line height AND it sits
+    /// directly below a `self` bubble.
+    private static let receiptMaxHeightRatio = 0.85
+    private static let receiptMaxGapRatio = 1.5
+
+    /// Filters chat-window chrome out of a pane's blocks with full neighbor
+    /// and line-height context:
+    /// - Service labels: compound badges ("Text Message • RCS") anywhere;
+    ///   bare labels ("SMS", "iMessage", "Text Message") only in the bottom
+    ///   band or on unknown-speaker lines.
+    /// - Anchored reaction notices ("Liked “…”", "<name> reacted ♥ to “…”").
+    /// - Delivery receipts: "Delivered"/"Read"/"Seen" followed by a
+    ///   timestamp, unambiguous multi-word system statuses ("Sent as Text
+    ///   Message", "Delivered Quietly"), or a bare receipt word whose height
+    ///   is clearly smaller than the pane's median message line height AND
+    ///   sits directly below a `self` bubble.
+    /// - Centered day/time separators ("Today 9:41 AM", "Yesterday") only
+    ///   when vertically separated from the block above (never a wrapped
+    ///   continuation of a multi-line message).
+    ///
+    /// Order-independent: geometry is evaluated in top-to-bottom order and
+    /// surviving blocks are returned in deterministic reading order.
+    static func filteringConversationChrome(from blocks: [OCRBlock]) -> [OCRBlock] {
+        let sorted = blocks.sorted { lhs, rhs in
+            if lhs.boundingBox.y != rhs.boundingBox.y { return lhs.boundingBox.y < rhs.boundingBox.y }
+            if lhs.boundingBox.x != rhs.boundingBox.x { return lhs.boundingBox.x < rhs.boundingBox.x }
+            return lhs.text < rhs.text
+        }
+        let medianHeight = medianMessageLineHeight(in: sorted)
+
+        struct MessageRun {
+            let block: OCRBlock
+            let speaker: Speaker
+            let lastLineHeight: Double
+        }
+
+        var kept: [OCRBlock] = []
+        var lastRun: MessageRun?
+
+        for block in sorted {
+            let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else {
+                kept.append(block)
+                continue
+            }
+            let blockSpeaker = speaker(for: block)
+            if isServiceLabelChrome(text, block: block, speaker: blockSpeaker) { continue }
+            if isReactionNotice(text) { continue }
+
+            let words = chromeWords(of: text)
+            if isTimestampedOrSystemReceipt(words, speaker: blockSpeaker) { continue }
+
+            if isBareReceiptWord(words) {
+                if blockSpeaker != .other,
+                   let medianHeight,
+                   block.boundingBox.height < medianHeight * receiptMaxHeightRatio,
+                   let run = lastRun,
+                   run.speaker == .selfSpeaker,
+                   isDirectlyBelow(block, previous: run.block, medianHeight: medianHeight) {
+                    continue
+                }
+            }
+
+            let isContinuation: Bool
+            if let run = lastRun {
+                isContinuation = isWrappedContinuation(
+                    block,
+                    below: run.block,
+                    previousLineHeight: run.lastLineHeight
+                )
+            } else {
+                isContinuation = false
+            }
+
+            if isTimestamp(words), blockSpeaker == .unknown, !isContinuation {
+                continue
+            }
+
+            kept.append(block)
+            if isContinuation, let run = lastRun {
+                let bottom = max(
+                    run.block.boundingBox.y + run.block.boundingBox.height,
+                    block.boundingBox.y + block.boundingBox.height
+                )
+                let right = max(
+                    run.block.boundingBox.x + run.block.boundingBox.width,
+                    block.boundingBox.x + block.boundingBox.width
+                )
+                let left = min(run.block.boundingBox.x, block.boundingBox.x)
+                let extended = OCRBlock(
+                    text: run.block.text + " " + block.text,
+                    boundingBox: NormalizedRect(
+                        x: left,
+                        y: run.block.boundingBox.y,
+                        width: right - left,
+                        height: bottom - run.block.boundingBox.y
+                    ),
+                    windowOwnerBundleID: run.block.windowOwnerBundleID,
+                    windowIdentifier: run.block.windowIdentifier,
+                    windowTitle: run.block.windowTitle,
+                    windowFrame: run.block.windowFrame,
+                    paneFrame: run.block.paneFrame,
+                    confidence: run.block.confidence
+                )
+                let effectiveSpeaker = run.speaker != .unknown ? run.speaker : blockSpeaker
+                lastRun = MessageRun(
+                    block: extended,
+                    speaker: effectiveSpeaker,
+                    lastLineHeight: block.boundingBox.height
+                )
+            } else {
+                lastRun = MessageRun(
+                    block: block,
+                    speaker: blockSpeaker,
+                    lastLineHeight: block.boundingBox.height
+                )
+            }
+        }
+        return kept
+    }
+
+    /// Single-block chrome predicate for rules that do not depend on
+    /// neighboring blocks or pane line heights: service labels (with bare
+    /// labels restricted to the bottom band or unknown-speaker lines),
+    /// anchored whole-line reaction notices, timestamped or multi-word
+    /// delivery receipts, and centered day/time separators. Bare single-word
+    /// receipt terms ("Sent", "Read", "Seen", "Delivered", "Edited") require
+    /// pane context (`filteringConversationChrome(from:)`) so real short
+    /// self replies are never dropped here.
     static func isConversationChrome(_ block: OCRBlock) -> Bool {
         let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }
-        if isServiceLabel(text) { return true }
+        let blockSpeaker = speaker(for: block)
+        if isServiceLabelChrome(text, block: block, speaker: blockSpeaker) { return true }
         if isReactionNotice(text) { return true }
 
-        let words = text
-            .lowercased()
-            .split(whereSeparator: { $0.isWhitespace || $0 == "," })
-            .map(String.init)
-        let speaker = speaker(for: block)
-        if let status = statusPhraseLength(words) {
-            let rest = Array(words.dropFirst(status))
-            if rest.isEmpty { return speaker != .other }
-            if isTimestamp(rest) { return true }
-        }
-        if isTimestamp(words) { return speaker == .unknown }
+        let words = chromeWords(of: text)
+        if isTimestampedOrSystemReceipt(words, speaker: blockSpeaker) { return true }
+        if isTimestamp(words) { return blockSpeaker == .unknown }
         return false
     }
 
+    private static func chromeWords(of text: String) -> [String] {
+        text
+            .lowercased()
+            .split(whereSeparator: { $0.isWhitespace || $0 == "," })
+            .map(String.init)
+    }
+
+    private static func medianMessageLineHeight(in blocks: [OCRBlock]) -> Double? {
+        let candidateHeights = blocks.compactMap { block -> Double? in
+            guard block.boundingBox.height > 0, isBubbleCandidate(block) else { return nil }
+            let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let blockSpeaker = speaker(for: block)
+            if isServiceLabelChrome(text, block: block, speaker: blockSpeaker) { return nil }
+            if isReactionNotice(text) { return nil }
+            let words = chromeWords(of: text)
+            if isTimestampedOrSystemReceipt(words, speaker: blockSpeaker) { return nil }
+            if isBareReceiptWord(words) { return nil }
+            if isTimestamp(words), blockSpeaker == .unknown { return nil }
+            return block.boundingBox.height
+        }
+        let heights: [Double]
+        if !candidateHeights.isEmpty {
+            heights = candidateHeights.sorted()
+        } else {
+            heights = blocks.compactMap { block -> Double? in
+                guard block.boundingBox.height > 0 else { return nil }
+                let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty, !isBareReceiptWord(chromeWords(of: text)) else { return nil }
+                return block.boundingBox.height
+            }.sorted()
+        }
+        guard !heights.isEmpty else { return nil }
+        let mid = heights.count / 2
+        return heights.count.isMultiple(of: 2)
+            ? (heights[mid - 1] + heights[mid]) / 2
+            : heights[mid]
+    }
+
+    private static func isDirectlyBelow(
+        _ block: OCRBlock,
+        previous: OCRBlock,
+        medianHeight: Double
+    ) -> Bool {
+        guard block.windowOwnerBundleID == previous.windowOwnerBundleID else { return false }
+        let previousBottom = previous.boundingBox.y + previous.boundingBox.height
+        let gap = block.boundingBox.y - previousBottom
+        guard gap >= -block.boundingBox.height * 0.25,
+              gap <= medianHeight * receiptMaxGapRatio else { return false }
+        let blockLeft = block.boundingBox.x
+        let blockRight = blockLeft + block.boundingBox.width
+        let prevLeft = previous.boundingBox.x
+        let prevRight = prevLeft + previous.boundingBox.width
+        return min(blockRight, prevRight) > max(blockLeft, prevLeft)
+    }
+
+    private static let transportServiceWords: Set<String> = ["imessage", "rcs", "sms", "mms"]
     private static let serviceWords: Set<String> = ["imessage", "text", "message", "rcs", "sms", "mms"]
 
-    private static func isServiceLabel(_ text: String) -> Bool {
+    private static func isServiceLabelChrome(_ text: String, block: OCRBlock, speaker: Speaker) -> Bool {
         let tokens = text
             .lowercased()
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
             .map(String.init)
         guard !tokens.isEmpty, tokens.allSatisfy(serviceWords.contains) else { return false }
-        if tokens.contains(where: { ["imessage", "rcs", "sms", "mms"].contains($0) }) { return true }
-        return tokens == ["text", "message"]
+        let isBare = tokens == ["text", "message"]
+            || (tokens.count == 1 && transportServiceWords.contains(tokens[0]))
+        if isBare {
+            return speaker == .unknown || windowRelativeY(of: block) >= serviceLabelBottomBandMinY
+        }
+        return tokens.contains(where: transportServiceWords.contains)
     }
 
-    private static let statusPhrases: [[String]] = [
+    /// Multi-word system status notices that are unambiguous receipt chrome.
+    private static let systemReceiptPhrases: [[String]] = [
         ["sent", "as", "text", "message"],
         ["delivered", "quietly"],
+    ]
+
+    /// Receipt prefixes that count as chrome when followed by a timestamp
+    /// (e.g. "Delivered 9:41 AM", "Read 9:41 AM", "Seen Yesterday").
+    private static let timestampedReceiptHeads: Set<String> = ["delivered", "read", "seen"]
+
+    /// Bare receipt words/phrases that could also be a real short self reply
+    /// ("Sent", "Read", "Seen", "Delivered", "Edited") and therefore require
+    /// smaller receipt line height + sitting directly below a self bubble.
+    private static let bareReceiptPhrases: [[String]] = [
         ["not", "delivered"],
         ["delivered"],
         ["read"],
+        ["seen"],
         ["sent"],
+        ["edited"],
         ["sending"],
         ["sending…"],
         ["sending..."],
-        ["seen"],
-        ["edited"],
     ]
 
-    /// How many leading words form a delivery-receipt phrase, if any.
-    private static func statusPhraseLength(_ words: [String]) -> Int? {
-        statusPhrases.first { phrase in
-            words.count >= phrase.count && Array(words.prefix(phrase.count)) == phrase
-        }?.count
+    private static func isTimestampedOrSystemReceipt(_ words: [String], speaker: Speaker) -> Bool {
+        if let first = words.first,
+           timestampedReceiptHeads.contains(first),
+           words.count >= 2,
+           isTimestamp(Array(words.dropFirst())) {
+            return true
+        }
+        for phrase in systemReceiptPhrases where words.count >= phrase.count && Array(words.prefix(phrase.count)) == phrase {
+            let rest = Array(words.dropFirst(phrase.count))
+            if rest.isEmpty { return speaker != .other }
+            if isTimestamp(rest) { return true }
+        }
+        return false
+    }
+
+    private static func isBareReceiptWord(_ words: [String]) -> Bool {
+        bareReceiptPhrases.contains(words)
     }
 
     private static let dayWords: Set<String> = [
@@ -277,14 +516,15 @@ extension ScreenScene {
         !text.isEmpty && text.count <= maxLength && text.allSatisfy(\.isASCII) && text.allSatisfy(\.isNumber)
     }
 
-    /// "Liked “see you at 6”", "Laughed at “…”", and "<name> reacted ♥ to
-    /// “…”". The quote (or the symbol between "reacted" and "to") is what
-    /// keeps ordinary sentences like "loved it" or "she reacted badly to
-    /// that" out.
+    /// Whole-line anchored reaction notices: "Liked “see you at 6”",
+    /// "Laughed at “…”", and "<name> reacted ♥ to “…”". Requiring both a
+    /// whole-line anchor and a closing quote at the end keeps ordinary
+    /// sentences ("lol she reacted 😂 to my text", "Loved “Dune” honestly",
+    /// "reacted with shock tbh") untouched.
     private static let reactionPatterns: [NSRegularExpression] = [
-        #"^(liked|loved|disliked|laughed at|emphasized|emphasised|questioned)\s+["“‘']"#,
-        #"\breacted\s+[^\p{L}\s]{1,8}\s+to\b"#,
-        #"^reacted\s+with\b"#,
+        #"^(liked|loved|disliked|laughed at|emphasized|emphasised|questioned)\s+["“‘'].*["”’']$"#,
+        #"^\S+(\s\S+)?\s+reacted\s+\S{1,8}\s+to\s+["“‘'].*["”’']$"#,
+        #"^reacted\s+with\s+[^\p{L}\s]{1,8}\s+to\s+["“‘'].*["”’']$"#,
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
     private static func isReactionNotice(_ text: String) -> Bool {

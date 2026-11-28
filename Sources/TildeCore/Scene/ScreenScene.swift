@@ -57,7 +57,18 @@ public enum ScreenScene {
         /// every block's *display*-relative centerX on one side regardless
         /// of which side of the *window* it's actually on.
         public let windowFrame: NormalizedRect?
+        /// The transcript pane bounds inside `windowFrame` when split-view
+        /// detection isolated a narrower message pane from a sidebar. Used
+        /// only for speaker bucketing and the min-width gate; `windowFrame`
+        /// stays the original window so the max-width banner gate still
+        /// measures against the whole window.
+        let paneFrame: NormalizedRect?
         public let confidence: Double?
+
+        /// Reference frame for horizontal speaker bucketing and min-width
+        /// checks: the isolated transcript pane when split, otherwise the
+        /// whole window.
+        var alignmentFrame: NormalizedRect? { paneFrame ?? windowFrame }
 
         public init(
             text: String,
@@ -68,12 +79,35 @@ public enum ScreenScene {
             windowFrame: NormalizedRect? = nil,
             confidence: Double? = nil
         ) {
+            self.init(
+                text: text,
+                boundingBox: boundingBox,
+                windowOwnerBundleID: windowOwnerBundleID,
+                windowIdentifier: windowIdentifier,
+                windowTitle: windowTitle,
+                windowFrame: windowFrame,
+                paneFrame: nil,
+                confidence: confidence
+            )
+        }
+
+        init(
+            text: String,
+            boundingBox: NormalizedRect,
+            windowOwnerBundleID: String?,
+            windowIdentifier: UInt32?,
+            windowTitle: String?,
+            windowFrame: NormalizedRect?,
+            paneFrame: NormalizedRect?,
+            confidence: Double?
+        ) {
             self.text = text
             self.boundingBox = boundingBox
             self.windowOwnerBundleID = windowOwnerBundleID
             self.windowIdentifier = windowIdentifier
             self.windowTitle = windowTitle
             self.windowFrame = windowFrame
+            self.paneFrame = paneFrame
             self.confidence = confidence
         }
     }
@@ -192,18 +226,60 @@ public enum ScreenScene {
             // service labels, delivery receipts, centered timestamps and
             // reaction notices are chrome, not turns. See
             // `ScreenSceneLayout.swift`.
-            let transcriptBlocks = transcriptPaneBlocks(of: ownWindowBlocks)
-                .filter { !isConversationChrome($0) }
-            if looksLikeMessageList(transcriptBlocks) {
-                let turns = conversationTurns(from: transcriptBlocks, normalizedField: normalizedField)
-                if !turns.isEmpty {
+            let windowTitle = dominantWindowTitle(of: ownWindowBlocks)
+            let paneBlocks = transcriptPaneBlocks(of: ownWindowBlocks)
+            let paneScene = replyingScene(
+                from: paneBlocks,
+                filterChrome: true,
+                normalizedField: normalizedField,
+                windowTitle: windowTitle
+            )
+
+            // Defense in depth: if any pre-split own-window block matches
+            // `SensitiveScenePolicy`, fail closed so split-view or chrome
+            // filtering can never hide a sensitive context from callers.
+            let sensitiveBlock = ownWindowBlocks
+                .filter { SensitiveScenePolicy.matchedCategory(in: $0.text) != nil }
+                .sorted {
+                    if $0.boundingBox.y != $1.boundingBox.y { return $0.boundingBox.y < $1.boundingBox.y }
+                    if $0.boundingBox.x != $1.boundingBox.x { return $0.boundingBox.x < $1.boundingBox.x }
+                    return $0.text < $1.text
+                }
+                .first
+            if let sensitiveBlock {
+                if let paneScene, SensitiveScenePolicy.isSensitive(scene: paneScene) {
+                    return paneScene
+                }
+                if let unsplitScene = replyingScene(
+                    from: ownWindowBlocks,
+                    filterChrome: false,
+                    normalizedField: normalizedField,
+                    windowTitle: windowTitle
+                ), SensitiveScenePolicy.isSensitive(scene: unsplitScene) {
+                    return unsplitScene
+                }
+                let preservedText = preservedSensitiveText(
+                    from: sensitiveBlock.text,
+                    cap: paneScene != nil ? maxTurnsCharacterBudget : maxReferenceCharacters
+                )
+                if paneScene != nil {
                     return Scene(
                         mode: .replying,
-                        conversationTurns: turns,
+                        conversationTurns: [ConversationTurn(speaker: speaker(for: sensitiveBlock), text: preservedText)],
                         referenceSnippets: [],
-                        windowTitle: dominantWindowTitle(of: ownWindowBlocks)
+                        windowTitle: windowTitle
                     )
                 }
+                return Scene(
+                    mode: .referencing,
+                    conversationTurns: [],
+                    referenceSnippets: [preservedText],
+                    windowTitle: windowTitle
+                )
+            }
+
+            if let paneScene {
+                return paneScene
             }
         }
 
@@ -218,6 +294,38 @@ public enum ScreenScene {
         }
 
         return .empty
+    }
+
+    /// Builds a `.replying` scene from a window's (or pane's) blocks when
+    /// they form a message list with at least one surviving turn.
+    private static func replyingScene(
+        from blocks: [OCRBlock],
+        filterChrome: Bool,
+        normalizedField: String,
+        windowTitle: String?
+    ) -> Scene? {
+        let candidateBlocks = filterChrome ? filteringConversationChrome(from: blocks) : blocks
+        guard looksLikeMessageList(candidateBlocks) else { return nil }
+        let turns = conversationTurns(from: candidateBlocks, normalizedField: normalizedField)
+        guard !turns.isEmpty else { return nil }
+        return Scene(
+            mode: .replying,
+            conversationTurns: turns,
+            referenceSnippets: [],
+            windowTitle: windowTitle
+        )
+    }
+
+    private static func preservedSensitiveText(from text: String, cap: Int) -> String {
+        let prefix = String(text.prefix(cap))
+        if SensitiveScenePolicy.matchedCategory(in: prefix) != nil {
+            return prefix
+        }
+        let suffix = String(text.suffix(cap))
+        if SensitiveScenePolicy.matchedCategory(in: suffix) != nil {
+            return suffix
+        }
+        return text
     }
 
     // MARK: - Replying: message-list geometry + speaker attribution
@@ -242,13 +350,26 @@ public enum ScreenScene {
     /// 340pt bubble in a normal-sized Messages window is 11% of a 3024px
     /// display and would fail `bubbleMinWidth` while being a perfectly
     /// ordinary message. Without a window frame the display is the only
-    /// reference there is.
+    /// reference there is. When split-view detection isolated a narrower
+    /// transcript pane, `bubbleMinWidth` uses the pane frame while the
+    /// `bubbleMaxWidth` banner gate stays against the original window frame
+    /// so paragraph-width lines in sidebar apps (Slack, Discord, Mail) are
+    /// not discarded.
     static func isBubbleCandidate(_ block: OCRBlock) -> Bool {
-        var width = block.boundingBox.width
-        if let windowFrame = block.windowFrame, windowFrame.width > 0 {
-            width = block.boundingBox.width / windowFrame.width
+        guard !block.text.isEmpty else { return false }
+        let minWidth: Double
+        if let frame = block.alignmentFrame, frame.width > 0 {
+            minWidth = block.boundingBox.width / frame.width
+        } else {
+            minWidth = block.boundingBox.width
         }
-        return width >= bubbleMinWidth && width <= bubbleMaxWidth && !block.text.isEmpty
+        let maxWidth: Double
+        if let windowFrame = block.windowFrame, windowFrame.width > 0 {
+            maxWidth = block.boundingBox.width / windowFrame.width
+        } else {
+            maxWidth = block.boundingBox.width
+        }
+        return minWidth >= bubbleMinWidth && maxWidth <= bubbleMaxWidth
     }
 
     private static func looksLikeMessageList(_ blocks: [OCRBlock]) -> Bool {
@@ -277,12 +398,12 @@ public enum ScreenScene {
     /// way to recover window-relative position from a display-relative
     /// coordinate — guessing risks exactly that mislabeling, so this stays
     /// unknown rather than assuming the window is fullscreen. In a
-    /// split-view window `transcriptPaneBlocks(of:)` has already replaced
-    /// the frame with the transcript pane's bounds, so incoming bubbles that
-    /// start a third of the way across the window still read as left.
+    /// split-view window `transcriptPaneBlocks(of:)` attaches `paneFrame`
+    /// alongside `windowFrame`, so incoming bubbles that start a third of
+    /// the way across the window still read as left.
     static func speaker(for block: OCRBlock) -> Speaker {
-        guard let windowFrame = block.windowFrame, windowFrame.width > 0 else { return .unknown }
-        let relativeCenter = (block.boundingBox.centerX - windowFrame.x) / windowFrame.width
+        guard let frame = block.alignmentFrame, frame.width > 0 else { return .unknown }
+        let relativeCenter = (block.boundingBox.centerX - frame.x) / frame.width
         if relativeCenter >= rightBucketMin { return .selfSpeaker }
         if relativeCenter <= leftBucketMax { return .other }
         return .unknown
@@ -346,7 +467,32 @@ public enum ScreenScene {
     /// downstream (including the terse-room median) ever sees them;
     /// everything else, including consecutive short messages from one
     /// speaker with normal spacing, stays as distinct turns.
-    private static let wrappedLineMaxGapRatio = 0.6
+    static let wrappedLineMaxGapRatio = 0.6
+    /// Tolerance (as a fraction of pane/window width) for two wrapped lines
+    /// sharing the same left margin inside a bubble or paragraph.
+    static let wrappedContinuationLeftTolerance = 0.03
+
+    static func sharesLeftMargin(_ lhs: OCRBlock, _ rhs: OCRBlock) -> Bool {
+        let referenceWidth = lhs.alignmentFrame?.width ?? rhs.alignmentFrame?.width ?? 1.0
+        guard referenceWidth > 0 else { return false }
+        return abs(lhs.boundingBox.x - rhs.boundingBox.x) <= referenceWidth * wrappedContinuationLeftTolerance
+    }
+
+    static func isWrappedContinuation(
+        _ block: OCRBlock,
+        below previous: OCRBlock,
+        previousLineHeight: Double
+    ) -> Bool {
+        guard previous.windowOwnerBundleID == block.windowOwnerBundleID else { return false }
+        let prevSpeaker = speaker(for: previous)
+        let blockSpeaker = speaker(for: block)
+        let speakerCompatible = prevSpeaker == blockSpeaker
+            || ((prevSpeaker == .unknown || blockSpeaker == .unknown) && sharesLeftMargin(previous, block))
+        guard speakerCompatible else { return false }
+        let gap = block.boundingBox.y - (previous.boundingBox.y + previous.boundingBox.height)
+        let referenceHeight = max(previousLineHeight, block.boundingBox.height)
+        return referenceHeight > 0 && gap <= referenceHeight * wrappedLineMaxGapRatio
+    }
 
     private static func mergeWrappedLines(_ sortedBlocks: [OCRBlock]) -> [OCRBlock] {
         var merged: [OCRBlock] = []
@@ -360,32 +506,28 @@ public enum ScreenScene {
         var lastLineHeights: [Double] = []
         for block in sortedBlocks {
             if let last = merged.last,
-               last.windowOwnerBundleID == block.windowOwnerBundleID,
-               speaker(for: last) == speaker(for: block) {
-                let gap = block.boundingBox.y - (last.boundingBox.y + last.boundingBox.height)
-                let referenceHeight = max(lastLineHeights.last ?? 0, block.boundingBox.height)
-                if referenceHeight > 0, gap <= referenceHeight * wrappedLineMaxGapRatio {
-                    let bottom = max(
-                        last.boundingBox.y + last.boundingBox.height,
-                        block.boundingBox.y + block.boundingBox.height
-                    )
-                    merged[merged.count - 1] = OCRBlock(
-                        text: last.text + " " + block.text,
-                        boundingBox: NormalizedRect(
-                            x: min(last.boundingBox.x, block.boundingBox.x),
-                            y: last.boundingBox.y,
-                            width: max(last.boundingBox.width, block.boundingBox.width),
-                            height: bottom - last.boundingBox.y
-                        ),
-                        windowOwnerBundleID: last.windowOwnerBundleID,
-                        windowIdentifier: last.windowIdentifier,
-                        windowTitle: last.windowTitle,
-                        windowFrame: last.windowFrame,
-                        confidence: mergedConfidence(last.confidence, block.confidence)
-                    )
-                    lastLineHeights[lastLineHeights.count - 1] = block.boundingBox.height
-                    continue
-                }
+               isWrappedContinuation(block, below: last, previousLineHeight: lastLineHeights.last ?? 0) {
+                let bottom = max(
+                    last.boundingBox.y + last.boundingBox.height,
+                    block.boundingBox.y + block.boundingBox.height
+                )
+                merged[merged.count - 1] = OCRBlock(
+                    text: last.text + " " + block.text,
+                    boundingBox: NormalizedRect(
+                        x: min(last.boundingBox.x, block.boundingBox.x),
+                        y: last.boundingBox.y,
+                        width: max(last.boundingBox.width, block.boundingBox.width),
+                        height: bottom - last.boundingBox.y
+                    ),
+                    windowOwnerBundleID: last.windowOwnerBundleID,
+                    windowIdentifier: last.windowIdentifier,
+                    windowTitle: last.windowTitle,
+                    windowFrame: last.windowFrame,
+                    paneFrame: last.paneFrame,
+                    confidence: mergedConfidence(last.confidence, block.confidence)
+                )
+                lastLineHeights[lastLineHeights.count - 1] = block.boundingBox.height
+                continue
             }
             merged.append(block)
             lastLineHeights.append(block.boundingBox.height)
@@ -521,7 +663,7 @@ public enum ScreenScene {
         return matches.map(\.boundingBox.y).min()
     }
 
-    private static func windowRelativeY(of block: OCRBlock) -> Double {
+    static func windowRelativeY(of block: OCRBlock) -> Double {
         guard let frame = block.windowFrame, frame.height > 0 else { return block.boundingBox.y }
         return (block.boundingBox.y - frame.y) / frame.height
     }
