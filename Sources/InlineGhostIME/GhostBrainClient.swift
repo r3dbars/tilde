@@ -61,6 +61,13 @@ enum GhostBrainClient {
         return await send(GhostBrainRequest(personalHistoryEvents: events))
     }
 
+    /// Owner-approved Reply Lab outcome for a served cloud reply. Local IPC
+    /// only; the app drops it unless Reply Lab capture is on.
+    static func recordReplyOutcome(_ event: ReplyOutcomeEvent) async -> GhostBrainResponse {
+        guard event.isValid else { return .invalidRequest }
+        return await send(GhostBrainRequest(replyOutcomeEvent: event))
+    }
+
     static func notifyScreenMemory(_ event: ScreenMemoryInputEvent) async -> GhostBrainResponse {
         await send(GhostBrainRequest(screenMemoryEvent: event))
     }

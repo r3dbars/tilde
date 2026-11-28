@@ -148,6 +148,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }()
 
+    /// Owner-approved, local-only Reply Lab answer key. Writes nothing unless
+    /// both `ReplyLabCaptureEnabled` and Cloud Pause Thinker are on.
+    private nonisolated static let replyLabStore = ReplyLabStore(isEnabled: {
+        let settings = TildeSettings()
+        return settings.replyLabCaptureEnabled && settings.cloudPauseThinkerEnabled
+    })
+
     // Phrase continuations go to the llama/Gemma engine. Mid-word completion
     // belongs only to the keyboard's system spell-checker path.
     private lazy var ghostBrainServerHost = GhostBrainServerHost(
@@ -184,6 +191,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cloudPauseRejectionHandler: launchMode == .production
             ? Self.cloudPauseRejectionHandler(for: self)
             : nil,
+        replyLabServedRecorder: launchMode == .production
+            ? Self.replyLabServedRecorder
+            : nil,
+        replyLabOutcomeRecorder: launchMode == .production
+            ? Self.replyLabOutcomeRecorder
+            : nil,
         cloudPauseGate: launchMode == .production
             ? Self.cloudPauseGate
             : nil,
@@ -191,6 +204,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configuration: effectiveConfiguration,
         productProfile: completionProductProfile
     )
+
+    @Sendable private nonisolated static func replyLabServedRecorder(_ record: ReplyLabServedRecord) async {
+        await replyLabStore.recordServed(record)
+    }
+
+    @Sendable private nonisolated static func replyLabOutcomeRecorder(_ event: ReplyOutcomeEvent) async {
+        await replyLabStore.recordOutcome(event)
+    }
 
     private nonisolated static func cloudPauseGate() -> Bool {
         TildeSettings().cloudPauseThinkerEnabled
@@ -946,6 +967,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func deleteCloudPauseMemoryIndex() async {
+        ReplyLabStore.deleteAll()
         if hasInitializedCloudPauseCoordinator {
             await cloudPauseCoordinator.deleteAllMemoryIndex()
         } else {

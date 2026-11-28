@@ -1,7 +1,8 @@
 import TildeCore
 import Foundation
 
-/// Wipes the text-free outcome ledger and the local word diary.
+/// Wipes the text-free outcome ledger, the local word diary, and the
+/// owner-approved Reply Lab answer key (`ReplyLabStore`).
 /// Called from Delete Personalization Data. Lab never reads the diary.
 enum TildeLocalOutcomeStores {
     static func eventURL(
@@ -38,8 +39,10 @@ enum TildeLocalOutcomeStores {
         profile: TildeProductProfile = .current
     ) -> Bool {
         bumpGeneration()
+        let replyLabRemoved = ReplyLabStore.deleteAll(homeDirectory: homeDirectory, profile: profile)
         return removeIfPresent(eventURL(homeDirectory: homeDirectory, profile: profile))
             && removeIfPresent(diaryURL(homeDirectory: homeDirectory, profile: profile))
+            && replyLabRemoved
     }
 
     static func bumpGeneration(

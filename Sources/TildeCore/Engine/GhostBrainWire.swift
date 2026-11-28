@@ -42,6 +42,10 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     /// Tier selector for hybrid pause completion (`nil` means `.standard` so
     /// older peers remain 100% wire-compatible).
     public let requestKind: GhostBrainRequestKind?
+    /// Owner-approved Reply Lab outcome for a served cloud reply (what the
+    /// writer did with it). Local IPC only; the app drops it unless Reply
+    /// Lab capture is on. `nil` for every other request.
+    public let replyOutcomeEvent: ReplyOutcomeEvent?
 
     public var supportsStreamingResponses: Bool { streamResponses == true }
     public var effectiveKind: GhostBrainRequestKind { requestKind ?? .standard }
@@ -64,6 +68,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.experimentArm = experimentArm
         self.opportunityID = opportunityID
         self.requestKind = requestKind
+        self.replyOutcomeEvent = nil
     }
 
     public init(personalHistoryEvents: [PersonalHistoryEvent]) {
@@ -77,6 +82,21 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.experimentArm = nil
         self.opportunityID = nil
         self.requestKind = nil
+        self.replyOutcomeEvent = nil
+    }
+
+    public init(replyOutcomeEvent: ReplyOutcomeEvent) {
+        self.v = Self.version
+        self.context = ""
+        self.app = nil
+        self.personalHistoryEvents = nil
+        self.screenMemoryEvent = nil
+        self.streamResponses = nil
+        self.fieldSessionIdentifier = nil
+        self.experimentArm = nil
+        self.opportunityID = nil
+        self.requestKind = nil
+        self.replyOutcomeEvent = replyOutcomeEvent
     }
 
     public init(screenMemoryEvent: ScreenMemoryInputEvent) {
@@ -90,6 +110,50 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.experimentArm = nil
         self.opportunityID = nil
         self.requestKind = nil
+        self.replyOutcomeEvent = nil
+    }
+}
+
+/// What the writer did with one served cloud reply, keyed by the random
+/// `replyID` the keyboard minted as the request's `opportunityID`. Feeds the
+/// owner-approved, local-only Reply Lab answer key; never sent off-device.
+public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable {
+        /// Tab accepted the next word.
+        case acceptedWord = "accepted-word"
+        /// The tilde/backtick key accepted the whole visible reply.
+        case acceptedAll = "accepted-all"
+        /// Escape dismissed the visible reply.
+        case dismissed
+        /// The writer typed something other than the reply.
+        case typedPast = "typed-past"
+        /// The writer pressed a send/commit key; `sentText` is the field as
+        /// it stood just before the host handled that key.
+        case sent
+    }
+
+    public static let maximumSentCharacters = 2_000
+
+    public let replyID: String
+    public let kind: Kind
+    public let acceptedCharacters: Int?
+    public let sentText: String?
+
+    public init(replyID: String, kind: Kind, acceptedCharacters: Int? = nil, sentText: String? = nil) {
+        self.replyID = replyID
+        self.kind = kind
+        self.acceptedCharacters = acceptedCharacters
+        self.sentText = sentText.map { String($0.suffix(Self.maximumSentCharacters)) }
+    }
+
+    /// Wire validity: a UUID reply id, a non-negative accepted count, and
+    /// sent text only on `.sent`.
+    public var isValid: Bool {
+        guard UUID(uuidString: replyID) != nil else { return false }
+        if let acceptedCharacters, acceptedCharacters < 0 { return false }
+        if sentText != nil, kind != .sent { return false }
+        if let sentText, sentText.count > Self.maximumSentCharacters { return false }
+        return true
     }
 }
 

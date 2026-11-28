@@ -44,6 +44,12 @@ Data button, and read-only built-in agent capabilities that do not request
 permission are constrained only by `--sandbox`, empty `cwd`, and prompt
 instructions).
 
+The owner-approved Reply Lab answer key (`ReplyLabCaptureEnabled`, OFF by
+default, effective only while Cloud Pause Thinker is ON) keeps one local
+owner-only file of served cloud replies, their scrubbed scenes, and the
+writer's outcomes. It is never synced or sent, and Delete Learning Data wipes
+it.
+
 For Tilde Lab or autocomplete research work, also read
 [the staged research roadmap](docs/research-roadmap.md),
 [the Learning Ledger contract](docs/learning-ledger.md),

@@ -37,6 +37,7 @@ struct TildeSettings {
         case localOCREvaluation = "LocalOCREvaluationEnabled"
         case cloudPauseThinkerEnabled = "CloudPauseThinkerEnabled"
         case cloudPauseBackend = "CloudPauseBackend"
+        case replyLabCaptureEnabled = "ReplyLabCaptureEnabled"
     }
 
     static let currentSetupVersion = 2
@@ -104,6 +105,15 @@ struct TildeSettings {
     var cloudPauseThinkerEnabled: Bool {
         get { app.object(forKey: AppKey.cloudPauseThinkerEnabled.rawValue) as? Bool ?? false }
         nonmutating set { app.set(newValue, forKey: AppKey.cloudPauseThinkerEnabled.rawValue) }
+    }
+
+    /// Owner-approved Reply Lab answer key: when on (and Cloud Pause Thinker
+    /// is on), every served cloud reply, its scrubbed conversation, and what
+    /// the writer did with it are saved to one local owner-only file
+    /// (`ReplyLabStore`). Strictly OFF by default.
+    var replyLabCaptureEnabled: Bool {
+        get { app.object(forKey: AppKey.replyLabCaptureEnabled.rawValue) as? Bool ?? false }
+        nonmutating set { app.set(newValue, forKey: AppKey.replyLabCaptureEnabled.rawValue) }
     }
 
     /// Selected Tier-2 Cloud Pause Thinker backend when opt-in Cloud Pause

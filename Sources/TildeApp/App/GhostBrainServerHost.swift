@@ -142,6 +142,11 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// local and zero-egress.
     private let cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse?)?
     private let cloudPauseRejectionHandler: (@Sendable (CloudPauseRequest) async -> Void)?
+    /// Owner-approved Reply Lab capture (local-only answer key): one record
+    /// per served cloud reply, and the writer's outcome events for it. Both
+    /// `nil` by default, so tests and default installs persist nothing.
+    private let replyLabServedRecorder: (@Sendable (ReplyLabServedRecord) async -> Void)?
+    private let replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent) async -> Void)?
     private let cloudPauseGate: (@Sendable () -> Bool)?
     /// Injectable excluded-app lookup for Tier-2 Cloud Pause gating. Defaults
     /// to live `TildeSettings().personalHistoryExcludedApps` when `nil`.
@@ -179,6 +184,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
         personalPhraseMatchProvider: (@Sendable (String, ContinuationRegister, String?) -> PersonalPhraseMatch?)? = nil,
         cloudPauseProvider: (@Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse?)? = nil,
         cloudPauseRejectionHandler: (@Sendable (CloudPauseRequest) async -> Void)? = nil,
+        replyLabServedRecorder: (@Sendable (ReplyLabServedRecord) async -> Void)? = nil,
+        replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent) async -> Void)? = nil,
         cloudPauseGate: (@Sendable () -> Bool)? = nil,
         excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
         secureEventInputChecker: (@Sendable () -> Bool)? = nil,
@@ -220,6 +227,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.personalPhraseMatchProvider = personalPhraseMatchProvider
         self.cloudPauseProvider = cloudPauseProvider
         self.cloudPauseRejectionHandler = cloudPauseRejectionHandler
+        self.replyLabServedRecorder = replyLabServedRecorder
+        self.replyLabOutcomeRecorder = replyLabOutcomeRecorder
         self.cloudPauseGate = cloudPauseGate
         self.excludedAppsProvider = excludedAppsProvider
         self.secureEventInputChecker = secureEventInputChecker ?? { IsSecureEventInputEnabled() }
@@ -368,6 +377,11 @@ final class GhostBrainServerHost: @unchecked Sendable {
             if case let .personalHistory(events) = request {
                 let accepted = await self.personalHistory.ingest(events)
                 _ = Self.write(accepted ? .recorded : .error, to: connection)
+                return
+            }
+            if case let .replyOutcome(event) = request {
+                await self.replyLabOutcomeRecorder?(event)
+                _ = Self.write(.recorded, to: connection)
                 return
             }
             if case let .screenMemory(event) = request {
@@ -1276,6 +1290,21 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
 
         trace.stage = "served"
+        if let replyLabServedRecorder,
+           let replyID = opportunityID,
+           UUID(uuidString: replyID) != nil {
+            let record = ReplyLabServedRecord(
+                replyID: replyID,
+                app: appBundle,
+                kind: kind,
+                origin: providerResponse?.origin ?? .live,
+                generatorMilliseconds: generatorMilliseconds,
+                scene: scrubbedScene,
+                context: scrubbedContext,
+                reply: served
+            )
+            Task.detached(priority: .utility) { await replyLabServedRecorder(record) }
+        }
         return GhostBrainResponse.suggestion(
             served,
             register: register,
@@ -1523,6 +1552,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         case completion(GhostBrainRequest)
         case personalHistory([PersonalHistoryEvent])
         case screenMemory(ScreenMemoryInputEvent)
+        case replyOutcome(ReplyOutcomeEvent)
     }
 
     /// Where a completion request is allowed to have left the caret.
@@ -1598,6 +1628,18 @@ final class GhostBrainServerHost: @unchecked Sendable {
             }
             return .success(.personalHistory(events))
         }
+        if let event = request.replyOutcomeEvent {
+            guard request.context.isEmpty, request.app == nil,
+                  request.personalHistoryEvents == nil,
+                  request.screenMemoryEvent == nil,
+                  request.fieldSessionIdentifier == nil,
+                  request.experimentArm == nil,
+                  request.requestKind == nil,
+                  event.isValid else {
+                return .failure(WireError.invalid)
+            }
+            return .success(.replyOutcome(event))
+        }
         if let event = request.screenMemoryEvent {
             guard request.context.isEmpty, request.app == nil,
                   request.personalHistoryEvents == nil,
@@ -1609,6 +1651,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             }
             return .success(.screenMemory(event))
         }
+        guard request.replyOutcomeEvent == nil else { return .failure(WireError.invalid) }
         let effectiveKind = request.effectiveKind
         let contextLengthValid = effectiveKind == .emptyCursor
             ? request.context.count <= 3_000

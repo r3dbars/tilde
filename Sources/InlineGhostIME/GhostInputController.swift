@@ -233,6 +233,12 @@ final class GhostInputController: IMKInputController {
     /// The app's receipt for the ghost most recently handed to the reducer,
     /// read back by `recordOutcomeShown` when the `.shown` effect fires.
     private var presentedProvenance: (ticket: InlineSuggestionTicket, provenance: GhostProvenance)?
+    /// The cloud reply currently on screen (or last shown in this field), for
+    /// the owner-approved Reply Lab answer key. `replyID` is the random
+    /// `opportunityID` minted for that Tier-2 request; the app joins every
+    /// outcome to its served record by it and drops all of them unless Reply
+    /// Lab capture is on.
+    private var activeCloudReply: (replyID: String, fieldSession: String, shownAt: Date)?
     /// The eligible opportunity the keyboard has asked the app about and
     /// not yet shown or closed. Every path that ends it says why, once.
     private var openOpportunity: (ticket: InlineSuggestionTicket, id: UUID)?
@@ -279,7 +285,13 @@ final class GhostInputController: IMKInputController {
         }
         let isCommitKey = event.keyCode == 36 || event.keyCode == 76 // Return, keypad Enter
         if isCommitKey {
-            noteCommitKey(client)
+            // Shift/Option-Return inserts a newline in chat composers; only a
+            // plain Return sends, so only it closes a Reply Lab outcome.
+            let commitModifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            noteCommitKey(
+                client,
+                sends: !commitModifiers.contains(.shift) && !commitModifiers.contains(.option)
+            )
         }
 
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -382,7 +394,11 @@ final class GhostInputController: IMKInputController {
 
         case 53: // Escape dismisses only when something is visible.
             let wasVisible = state.isVisible
+            let dismissedCloudReply = wasVisible && isCloudReplyVisible
             dismiss(client)
+            if dismissedCloudReply, let reply = activeCloudReply {
+                reportCloudReplyOutcome(.dismissed, replyID: reply.replyID)
+            }
             if wasVisible {
                 GhostOutcomeLedger.noteDismissed()
                 refractory.noteGhostClosed(.dismissed, policy: Self.flowReveal)
@@ -427,11 +443,15 @@ final class GhostInputController: IMKInputController {
                 policy: Self.flowReveal
             )
             let wasVisible = state.isVisible
+            let cloudReplyWasVisible = wasVisible && isCloudReplyVisible
             let effects = state.reduce(.type(grapheme, current: current, advanced: advanced))
             // Typed past rather than through: the reducer only reschedules
             // when the key did not follow the ghost. Noted before `apply`,
             // so the request this key schedules already sees the cooldown.
             if wasVisible, !state.isVisible, effects.contains(.schedule(afterTyping: grapheme)) {
+                if cloudReplyWasVisible, let reply = activeCloudReply {
+                    reportCloudReplyOutcome(.typedPast, replyID: reply.replyID)
+                }
                 let shownAt = ghostShownAtUptime ?? keyUptime
                 refractory.noteGhostClosed(
                     .typedPast(visibleMilliseconds: Int(((keyUptime - shownAt) * 1_000).rounded())),
@@ -490,6 +510,7 @@ final class GhostInputController: IMKInputController {
     }
 
     override func deactivateServer(_ sender: Any!) {
+        activeCloudReply = nil
         screenMemoryTypingTask?.cancel()
         screenMemoryTypingTask = nil
         emptyCursorFocusUntouchedSince = nil
@@ -508,7 +529,19 @@ final class GhostInputController: IMKInputController {
     /// as it stands now, before the host handles the key, and read it again
     /// shortly after (or at the next key): a cleared field closes the segment
     /// on the pre-send text instead of scoring the sent span as deleted.
-    private func noteCommitKey(_ client: IMKTextInput) {
+    private func noteCommitKey(_ client: IMKTextInput, sends: Bool = true) {
+        if sends,
+           let reply = activeCloudReply,
+           reply.fieldSession == suggestionSessionIdentifier,
+           Date().timeIntervalSince(reply.shownAt) < Self.cloudReplyOutcomeWindowSeconds,
+           !IsSecureEventInputEnabled(),
+           !Self.isOutcomeExcluded(bundleIdentifier: client.bundleIdentifier() ?? "") {
+            let sent = contextBeforeCaret(client)
+            if !sent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                reportCloudReplyOutcome(.sent, replyID: reply.replyID, sentText: sent)
+            }
+            activeCloudReply = nil
+        }
         refractory.reset()
         guard let generation = GhostOutcomeLedger.noteCommitKey(readWindow: { [self] in
             Self.isOutcomeExcluded(bundleIdentifier: client.bundleIdentifier() ?? "")
@@ -861,6 +894,7 @@ final class GhostInputController: IMKInputController {
             return false
         }
         let match = matchingVisibleState(for: client)
+        let cloudReplyWasVisible = isCloudReplyVisible
         cancelPendingWork(preservingSpeculativeChain: true)
         let effects = state.reduce(.acceptNextWord(
             current: match?.ticket,
@@ -885,6 +919,9 @@ final class GhostInputController: IMKInputController {
             observation: observation
         )
         GhostStats.recordAccepted(accepted)
+        if cloudReplyWasVisible, let reply = activeCloudReply {
+            reportCloudReplyOutcome(.acceptedWord, replyID: reply.replyID, acceptedCharacters: accepted.count)
+        }
         GhostOutcomeLedger.noteAccepted(
             accepted,
             kind: .word,
@@ -1320,6 +1357,7 @@ final class GhostInputController: IMKInputController {
             return false
         }
         let match = matchingVisibleState(for: client)
+        let cloudReplyWasVisible = isCloudReplyVisible
         cancelPendingWork(preservingSpeculativeChain: true)
         let effects = state.reduce(.acceptAll(
             current: match?.ticket,
@@ -1343,6 +1381,9 @@ final class GhostInputController: IMKInputController {
             observation: observation
         )
         GhostStats.recordAccepted(accepted)
+        if cloudReplyWasVisible, let reply = activeCloudReply {
+            reportCloudReplyOutcome(.acceptedAll, replyID: reply.replyID, acceptedCharacters: accepted.count)
+        }
         GhostOutcomeLedger.noteAccepted(
             accepted,
             kind: .all,
@@ -2352,11 +2393,13 @@ final class GhostInputController: IMKInputController {
         activePauseRevealNotBefore = pauseRevealNotBefore
         let tail = String(requestContext.suffix(Self.contextLimit))
         let fieldSessionIdentifier = suggestionSessionIdentifier
+        let replyID = UUID().uuidString
         inFlightCloudPauseTask = Task { [weak self] in
             let result = await GhostBrainClient.complete(
                 context: tail,
                 app: bundleIdentifier,
                 fieldSessionIdentifier: fieldSessionIdentifier,
+                opportunityID: replyID,
                 requestKind: kind
             )
             guard !Task.isCancelled else { return }
@@ -2493,6 +2536,40 @@ final class GhostInputController: IMKInputController {
         presentedProvenance = (liveTicket, provenance)
         apply(state.reduce(.awaitSuggestion(liveTicket)), to: liveClient)
         apply(state.reduce(.present(sliced, liveTicket)), to: liveClient)
+        if state.isVisible,
+           let replyID = result.opportunityID,
+           UUID(uuidString: replyID) != nil {
+            activeCloudReply = (replyID, suggestionSessionIdentifier, Date())
+        }
+    }
+
+    /// A sent message only counts toward a reply's outcome when it is sent
+    /// within this many seconds of the reply first appearing.
+    static let cloudReplyOutcomeWindowSeconds: TimeInterval = 600
+
+    /// True while the visible ghost is the Tier-2 cloud reply.
+    private var isCloudReplyVisible: Bool {
+        state.isVisible
+            && activeCloudReply != nil
+            && presentedProvenance?.provenance.source == .cloudPause
+    }
+
+    private func reportCloudReplyOutcome(
+        _ kind: ReplyOutcomeEvent.Kind,
+        replyID: String,
+        acceptedCharacters: Int? = nil,
+        sentText: String? = nil
+    ) {
+        let event = ReplyOutcomeEvent(
+            replyID: replyID,
+            kind: kind,
+            acceptedCharacters: acceptedCharacters,
+            sentText: sentText
+        )
+        guard event.isValid else { return }
+        Task.detached(priority: .utility) {
+            _ = await GhostBrainClient.recordReplyOutcome(event)
+        }
     }
 
     private func breakHistorySegment() {

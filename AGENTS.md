@@ -65,6 +65,16 @@ safer, or simpler.
     button, and read-only built-in agent capabilities that do not request
     permission are constrained only by `--sandbox`, the empty `cwd`, and prompt
     instructions.
+- Owner-approved Reply Lab answer key (2026-11-27 owner directive):
+  `ReplyLabCaptureEnabled`, strictly OFF by default and effective only while
+  Cloud Pause Thinker is ON. When on, Tilde appends one local owner-only
+  (`0600`) JSON Lines file (`ReplyLabStore`) holding each served cloud reply,
+  the `SecretRules`-scrubbed scene and context it answered, and the writer's
+  outcome for it (accepted word/all, dismissed, typed past, and the scrubbed
+  text actually sent with a plain Return within 10 minutes). It exists only to
+  compare faster generators on the owner's real replies. It is never synced,
+  sent anywhere, or written to diagnostics, and Delete Learning Data and the
+  Cloud Pause memory-index delete both wipe it.
 - The product is the input method. Render with IMKit marked text in the focused
   app; do not add an Accessibility/overlay insertion path. Reading screen
   text through the Accessibility API is permitted under the same Screen
