@@ -2191,6 +2191,90 @@ struct HybridCloudPauseIntegrationTests {
         })
         #expect(dropped.contains("reason=declined"))
     }
+
+    @Test("24. Title-less single-turn Messages scene dedupes duplicate prefetch and serves both completes as readAheadHit with 1 cloud call")
+    func titlelessSingleTurnMessagesDedupesPrefetchAndHitsCacheOnBothCompletes() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let logURL = fixture.rootURL.appendingPathComponent("diagnostics.log")
+        let diagnostics = DiagnosticsLog(logURL: logURL, enabled: true)
+
+        let entered = SwitchAsyncSignal()
+        let release = SwitchAsyncSignal()
+        let spyClient = ReadAheadSpyClient(replyText: "Yes, noon works great for lunch.")
+        await spyClient.armNextComplete(entered: entered, release: release)
+
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { true },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            diagnostics: diagnostics
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let scene = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Are you free for lunch today?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: nil
+        )
+        let req = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: scene,
+            appBundleIdentifier: "com.apple.MobileSMS",
+            fieldSessionIdentifier: sessionID
+        )
+
+        // 1. First prefetch starts the single cloud call; hold it in flight.
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        await entered.wait()
+        #expect(await spyClient.completeCount == 1)
+        #expect(await coordinator.hasInFlightReadAheadForTesting)
+
+        // 2. Duplicate prefetch for the identical title-less single-turn scene
+        //    must be skipped without cancelling or restarting the in-flight call.
+        await coordinator.prefetchEmptyCursorIfNeeded(req)
+        #expect(await spyClient.completeCount == 1)
+        #expect(await spyClient.cancelledCount == 0)
+
+        await release.signal()
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+        #expect(await spyClient.completeCount == 1)
+
+        // 3. Two consecutive empty-cursor completes both hit the cached reply
+        //    with zero additional cloud calls.
+        let first = await coordinator.complete(req)
+        #expect(first?.text == "Yes, noon works great for lunch.")
+        #expect(first?.origin == .readAheadHit)
+        #expect(await spyClient.completeCount == 1)
+
+        let second = await coordinator.complete(req)
+        #expect(second?.text == "Yes, noon works great for lunch.")
+        #expect(second?.origin == .readAheadHit)
+        #expect(await spyClient.completeCount == 1)
+        #expect(await spyClient.cancelledCount == 0)
+
+        diagnostics.flush()
+        let logged = try String(contentsOf: logURL, encoding: .utf8)
+        let readAheadLines = logged.split(separator: "\n").filter {
+            $0.contains("cloud-pause-readahead")
+        }
+        #expect(readAheadLines.filter { $0.contains("outcome=started") }.count == 1)
+        #expect(readAheadLines.filter { $0.contains("outcome=skipped") }.count == 1)
+        #expect(readAheadLines.filter { $0.contains("outcome=hit") }.count == 2)
+    }
 }
 
 private final class AtomicUInt64Box: @unchecked Sendable {

@@ -266,13 +266,17 @@ public enum CloudPausePolicy {
     /// `threadDigest`. To prevent cross-conversation collisions between two
     /// threads ending in the same short message, `previousTurnDigest` hashes
     /// the previous non-empty turn (speaker plus normalized text) and
-    /// `titleDigest` hashes the normalized window title:
-    /// - `threadDigest` must always match.
-    /// - When both sides have a `previousTurnDigest`, they must match.
-    /// - When both sides have a `titleDigest`, they must match.
-    /// - When either `titleDigest` is missing, BOTH `previousTurnDigest`
-    ///   values must be present and equal (a missing title is never a wildcard
-    ///   on its own).
+    /// `titleDigest` hashes the normalized window title. Two signatures match
+    /// under this reflexive rule:
+    /// 1. If `threadDigest` differs, return `false`.
+    /// 2. If both `previousTurnDigest` values are non-`nil`, return whether
+    ///    they are equal; window titles are ignored so focus-time title changes
+    ///    (such as clearing an unread-count badge) do not cause a miss.
+    /// 3. If both `previousTurnDigest` values are `nil`, return
+    ///    `titleDigest == other.titleDigest` (two `nil` titles count as equal,
+    ///    so `matches` is reflexive for title-less single-turn captures).
+    /// 4. If exactly one `previousTurnDigest` is `nil`, return `false` (an
+    ///    equal app-level title cannot decide a match on its own).
     public struct EmptyCursorThreadSignature: Equatable, Sendable {
         public let threadDigest: String
         public let previousTurnDigest: String?
@@ -290,17 +294,14 @@ public enum CloudPausePolicy {
 
         public func matches(_ other: EmptyCursorThreadSignature) -> Bool {
             guard threadDigest == other.threadDigest else { return false }
-            if let previousTurnDigest, let otherPrevious = other.previousTurnDigest,
-               previousTurnDigest != otherPrevious {
+            switch (previousTurnDigest, other.previousTurnDigest) {
+            case let (lhs?, rhs?):
+                return lhs == rhs
+            case (nil, nil):
+                return titleDigest == other.titleDigest
+            case (_?, nil), (nil, _?):
                 return false
             }
-            if let titleDigest, let otherTitle = other.titleDigest {
-                return titleDigest == otherTitle
-            }
-            guard let previousTurnDigest, let otherPrevious = other.previousTurnDigest else {
-                return false
-            }
-            return previousTurnDigest == otherPrevious
         }
     }
 

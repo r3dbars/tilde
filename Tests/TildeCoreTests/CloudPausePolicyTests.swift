@@ -674,7 +674,9 @@ struct CloudPausePolicyTests {
         ))
         #expect(retitled.matches(signature))
 
-        // Same title when one capture has no previous turn still matches.
+        // (c) Exactly one side missing a previous-turn digest with equal titles
+        // MUST NOT match (an app-level window title cannot decide a match on
+        // its own; intentionally changed from the old title-wins rule).
         let titledSingleTurn = try #require(CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: app,
             scene: ScreenScene.Scene(
@@ -687,11 +689,27 @@ struct CloudPausePolicyTests {
             )
         ))
         #expect(titledSingleTurn.previousTurnDigest == nil)
-        #expect(titledSingleTurn.matches(signature))
-        #expect(signature.matches(titledSingleTurn))
+        #expect(titledSingleTurn.titleDigest == signature.titleDigest)
+        #expect(!titledSingleTurn.matches(signature))
+        #expect(!signature.matches(titledSingleTurn))
 
-        // A different app, a new incoming message, or a different thread
-        // never matches.
+        // Two single-turn threads with equal titles match; with different titles do not.
+        let otherTitledSingleTurn = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack - #general"
+            )
+        ))
+        #expect(titledSingleTurn.matches(titledSingleTurn))
+        #expect(!titledSingleTurn.matches(otherTitledSingleTurn))
+        #expect(!otherTitledSingleTurn.matches(titledSingleTurn))
+
+        // A different app or a new incoming message never matches.
         let otherApp = try #require(CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: "com.apple.MobileSMS",
             scene: windowCapture
@@ -707,18 +725,21 @@ struct CloudPausePolicyTests {
                 windowTitle: "Slack - #infra-deploy"
             )
         ))
+        // (d) Both previous-turn digests present and equal with different titles
+        // (e.g. an unread-count badge cleared from the title on focus) DO match;
+        // titles are ignored when both previousTurnDigest values are non-nil
+        // (intentionally changed from the old rule that rejected title changes).
         let otherTitledThread = try #require(CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: app,
             scene: ScreenScene.Scene(
                 mode: .replying,
                 conversationTurns: windowCapture.conversationTurns,
                 referenceSnippets: [],
-                windowTitle: "Slack - #general"
+                windowTitle: "Slack - (3) #infra-deploy"
             )
         ))
-        // Different thread ending with the exact same newest message: different
-        // previous turn (even with a missing window title, or with the same
-        // window title) MUST NOT match.
+        // (e) Both previous-turn digests present and different MUST NOT match,
+        // regardless of whether titles differ, match, or are nil.
         let otherThreadDifferentPrevious = try #require(CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: app,
             scene: ScreenScene.Scene(
@@ -729,6 +750,18 @@ struct CloudPausePolicyTests {
                 ],
                 referenceSnippets: [],
                 windowTitle: "Slack - #general"
+            )
+        ))
+        let otherThreadDifferentPreviousSameTitle = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Just finished lunch with Maya"),
+                    ScreenScene.ConversationTurn(speaker: .other, text: "Where did staging Redis move?"),
+                ],
+                referenceSnippets: [],
+                windowTitle: "Slack - #infra-deploy"
             )
         ))
         let otherThreadDifferentSpeaker = try #require(CloudPausePolicy.emptyCursorThreadSignature(
@@ -743,8 +776,10 @@ struct CloudPausePolicyTests {
                 windowTitle: "Slack - #infra-deploy"
             )
         ))
-        // A missing window title is never a wildcard on its own: when either
-        // side lacks a title, BOTH previous-turn digests must be present and equal.
+        // (a) & (b) Title-less single-turn captures: matches is reflexive, and
+        // two title-less single-turn captures with the same last message DO
+        // match because they are indistinguishable (both previousTurnDigest and
+        // titleDigest are nil).
         let titlelessSingleTurn = try #require(CloudPausePolicy.emptyCursorThreadSignature(
             appBundleIdentifier: app,
             scene: ScreenScene.Scene(
@@ -756,19 +791,48 @@ struct CloudPausePolicyTests {
                 windowTitle: nil
             )
         ))
+        let secondTitlelessSingleTurn = try #require(CloudPausePolicy.emptyCursorThreadSignature(
+            appBundleIdentifier: app,
+            scene: ScreenScene.Scene(
+                mode: .replying,
+                conversationTurns: [
+                    ScreenScene.ConversationTurn(speaker: .other, text: "where did staging redis move"),
+                ],
+                referenceSnippets: [],
+                windowTitle: nil
+            )
+        ))
 
+        // Reflexivity across every signature shape.
+        #expect(signature.matches(signature))
+        #expect(displaySignature.matches(displaySignature))
+        #expect(titledSingleTurn.matches(titledSingleTurn))
+        #expect(titlelessSingleTurn.matches(titlelessSingleTurn))
+
+        // (b) Two title-less single-turn threads with the same last message match.
+        #expect(titlelessSingleTurn.matches(secondTitlelessSingleTurn))
+        #expect(secondTitlelessSingleTurn.matches(titlelessSingleTurn))
+
+        // (d) Equal previous-turn digests with different titles match.
+        #expect(otherTitledThread.matches(signature))
+        #expect(signature.matches(otherTitledThread))
+
+        // Non-matches: different app, new message, different previous turn,
+        // one side missing previous turn, or single-turn title vs title-less.
         #expect(!otherApp.matches(signature))
         #expect(!newMessage.matches(signature))
-        #expect(!otherTitledThread.matches(signature))
         #expect(!otherThreadDifferentPrevious.matches(displaySignature))
         #expect(!displaySignature.matches(otherThreadDifferentPrevious))
         #expect(!otherThreadDifferentPrevious.matches(signature))
+        #expect(!otherThreadDifferentPreviousSameTitle.matches(signature))
+        #expect(!signature.matches(otherThreadDifferentPreviousSameTitle))
         #expect(!otherThreadDifferentSpeaker.matches(signature))
         #expect(!otherThreadDifferentSpeaker.matches(displaySignature))
         #expect(!titlelessSingleTurn.matches(signature))
         #expect(!signature.matches(titlelessSingleTurn))
         #expect(!titlelessSingleTurn.matches(titledSingleTurn))
-        #expect(!titlelessSingleTurn.matches(titlelessSingleTurn))
+        #expect(!titledSingleTurn.matches(titlelessSingleTurn))
         #expect(!titledSingleTurn.matches(displaySignature))
+        #expect(!displaySignature.matches(titledSingleTurn))
     }
 }
