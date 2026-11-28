@@ -28,6 +28,14 @@ How we work: [`lab-partnership.md`](lab-partnership.md).
 - **Next:** the one following question. Not a list.
 ```
 
+## 2026-11-28 — Reply Lab v2: record every moment Tilde could have helped
+
+- **Try:** Widened the owner-only Reply Lab answer key so it can later replay, race, and train candidate models on the owner's real moments. It now records served local and cloud replies (with model, timings, and for cloud the exact scrubbed prompt and raw output), cloud attempts that showed nothing (with the stage that stopped them), per-outcome latency, outcomes for local suggestions (including streams cancelled by an accept or typed-past), and every message sent with a plain Return in a chat or email context, linked to the replies accepted while writing it. Four Opus review rounds; the last two approved with nits.
+- **Learn:** Live logs showed the Messages empty-box path working end to end (window capture, replying scene, other person newest, cloud turn in 2–3 s) but the model answering `<no_suggestion>`; v1 kept no record of declined attempts, so the cause could not be seen. Messages also gets no read-ahead head start because the window is first captured on focus.
+- **Fail:** Not yet dogfooded. The v1 `ReplyLabCaptureEnabled` key now turns on the wider v2 capture and no longer requires Cloud Pause Thinker; nothing re-prompts the owner. Chained continuations after an accept carry no request ID and are not recorded as their own served replies; Electron fields whose text cannot be read never record a message.
+- **Where:** branch `feat/hybrid-pause-transcripted-rag`, commits `9e1e4135`, `7bdac29c`, `ede202f6`, `84349d60`; `Sources/TildeApp/ReplyLab/ReplyLabStore.swift`, `Sources/TildeApp/App/GhostBrainServerHost.swift`, `Sources/InlineGhostIME/GhostInputController.swift`.
+- **Next:** After a few Messages clicks, read the attempt records to find why the model declines, then fix one cause at a time.
+
 ## 2026-11-27 — Empty-cursor reply funnel repair and a cloud vs. on-device reply-speed hunch
 
 - **Try:** Read the live funnel after empty-cursor replies never appeared, fixed what it showed (focus race, a brittle read-ahead key, and the Dock's invisible full-display window winning every OCR attribution), then timed cloud and local models on one synthetic, non-personal empty-cursor prompt (median of three warm runs).
