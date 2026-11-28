@@ -147,6 +147,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// `nil` by default, so tests and default installs persist nothing.
     private let replyLabServedRecorder: (@Sendable (ReplyLabServedRecord) async -> Void)?
     private let replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent) async -> Void)?
+    private let replyLabGate: (@Sendable () -> Bool)?
     private let cloudPauseGate: (@Sendable () -> Bool)?
     /// Injectable excluded-app lookup for Tier-2 Cloud Pause gating. Defaults
     /// to live `TildeSettings().personalHistoryExcludedApps` when `nil`.
@@ -186,6 +187,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         cloudPauseRejectionHandler: (@Sendable (CloudPauseRequest) async -> Void)? = nil,
         replyLabServedRecorder: (@Sendable (ReplyLabServedRecord) async -> Void)? = nil,
         replyLabOutcomeRecorder: (@Sendable (ReplyOutcomeEvent) async -> Void)? = nil,
+        replyLabGate: (@Sendable () -> Bool)? = nil,
         cloudPauseGate: (@Sendable () -> Bool)? = nil,
         excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
         secureEventInputChecker: (@Sendable () -> Bool)? = nil,
@@ -229,6 +231,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.cloudPauseRejectionHandler = cloudPauseRejectionHandler
         self.replyLabServedRecorder = replyLabServedRecorder
         self.replyLabOutcomeRecorder = replyLabOutcomeRecorder
+        self.replyLabGate = replyLabGate
         self.cloudPauseGate = cloudPauseGate
         self.excludedAppsProvider = excludedAppsProvider
         self.secureEventInputChecker = secureEventInputChecker ?? { IsSecureEventInputEnabled() }
@@ -237,6 +240,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
 
     var isCloudPauseEnabled: Bool {
         (cloudPauseGate?() ?? false) && cloudPauseProvider != nil
+    }
+
+    var isReplyLabEnabled: Bool {
+        isCloudPauseEnabled && (replyLabGate?() ?? false)
     }
 
     func clearTokenBiasCache() {
@@ -381,13 +388,22 @@ final class GhostBrainServerHost: @unchecked Sendable {
             }
             if case let .replyOutcome(event) = request {
                 await self.replyLabOutcomeRecorder?(event)
-                _ = Self.write(.recorded, to: connection)
+                _ = Self.write(
+                    GhostBrainResponse.recorded.stamped(
+                        cloudPauseEnabled: self.isCloudPauseEnabled,
+                        replyLabEnabled: self.isReplyLabEnabled
+                    ),
+                    to: connection
+                )
                 return
             }
             if case let .screenMemory(event) = request {
                 self.onScreenMemoryEvent?(event)
                 _ = Self.write(
-                    GhostBrainResponse.recorded.stamped(cloudPauseEnabled: self.isCloudPauseEnabled),
+                    GhostBrainResponse.recorded.stamped(
+                        cloudPauseEnabled: self.isCloudPauseEnabled,
+                        replyLabEnabled: self.isReplyLabEnabled
+                    ),
                     to: connection
                 )
                 return
@@ -571,6 +587,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             // for the whole request (see `PartialResponseSink`).
             let configuration = self.configuration
             let cloudPauseEnabled = self.isCloudPauseEnabled
+            let replyLabEnabled = self.isReplyLabEnabled
             let midWordContext = RawContinuationPrompt.endsMidWord(completionRequest.context)
             let partials = PartialResponseSink(
                 enabled: completionRequest.supportsStreamingResponses,
@@ -585,7 +602,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                     Self.write(
                         response.stamped(
                             configuration: configuration,
-                            cloudPauseEnabled: cloudPauseEnabled
+                            cloudPauseEnabled: cloudPauseEnabled,
+                            replyLabEnabled: replyLabEnabled
                         ),
                         to: connection
                     )
@@ -1303,7 +1321,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 context: scrubbedContext,
                 reply: served
             )
-            Task.detached(priority: .utility) { await replyLabServedRecorder(record) }
+            await replyLabServedRecorder(record)
         }
         return GhostBrainResponse.suggestion(
             served,
@@ -1548,11 +1566,46 @@ final class GhostBrainServerHost: @unchecked Sendable {
         return metadata
     }
 
-    private enum ValidatedRequest {
+    enum ValidatedRequest: Equatable {
         case completion(GhostBrainRequest)
         case personalHistory([PersonalHistoryEvent])
         case screenMemory(ScreenMemoryInputEvent)
         case replyOutcome(ReplyOutcomeEvent)
+    }
+
+    /// Parses one newline-stripped wire request line into its validated
+    /// request variant. `internal` for wire-strictness unit tests.
+    static func parseWireRequest(
+        _ data: Data,
+        allowingPunctuation: Bool = true,
+        allowingMidWord: Bool = true
+    ) -> ValidatedRequest? {
+        guard case let .success(request) = parseRequest(
+            data,
+            allowingPunctuation: allowingPunctuation,
+            allowingMidWord: allowingMidWord
+        ) else {
+            return nil
+        }
+        return request
+    }
+
+    /// Parses and routes a reply-outcome wire payload to
+    /// `replyLabOutcomeRecorder`. `internal` so tests can verify the exact
+    /// parse + routing path without binding the owner's live socket.
+    func handleReplyOutcomeWireData(_ data: Data) async -> GhostBrainResponse {
+        guard case let .success(.replyOutcome(event)) = Self.parseRequest(
+            data,
+            allowingPunctuation: configuration.interaction.requestsAfterPunctuation,
+            allowingMidWord: configuration.interaction.requestsMidWordContinuation
+        ) else {
+            return .invalidRequest
+        }
+        await replyLabOutcomeRecorder?(event)
+        return GhostBrainResponse.recorded.stamped(
+            cloudPauseEnabled: isCloudPauseEnabled,
+            replyLabEnabled: isReplyLabEnabled
+        )
     }
 
     /// Where a completion request is allowed to have left the caret.
@@ -1620,6 +1673,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         if let events = request.personalHistoryEvents {
             guard request.context.isEmpty, request.app == nil,
                   request.screenMemoryEvent == nil,
+                  request.replyOutcomeEvent == nil,
                   request.fieldSessionIdentifier == nil,
                   request.experimentArm == nil,
                   request.requestKind == nil,
@@ -1634,6 +1688,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.screenMemoryEvent == nil,
                   request.fieldSessionIdentifier == nil,
                   request.experimentArm == nil,
+                  request.opportunityID == nil,
+                  request.streamResponses == nil,
                   request.requestKind == nil,
                   event.isValid else {
                 return .failure(WireError.invalid)
@@ -1643,6 +1699,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         if let event = request.screenMemoryEvent {
             guard request.context.isEmpty, request.app == nil,
                   request.personalHistoryEvents == nil,
+                  request.replyOutcomeEvent == nil,
                   request.fieldSessionIdentifier == nil,
                   request.experimentArm == nil,
                   request.requestKind == nil,
@@ -1999,12 +2056,13 @@ final class GhostBrainServerHost: @unchecked Sendable {
     }
 
     /// Every completion-path line carries the configuration stamp and current
-    /// Tier-2 Cloud Pause availability.
+    /// Tier-2 Cloud Pause and Reply Lab availability.
     private func writeStamped(_ response: GhostBrainResponse, to fd: Int32) -> Bool {
         Self.write(
             response.stamped(
                 configuration: configuration,
-                cloudPauseEnabled: isCloudPauseEnabled
+                cloudPauseEnabled: isCloudPauseEnabled,
+                replyLabEnabled: isReplyLabEnabled
             ),
             to: fd
         )

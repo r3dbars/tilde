@@ -383,7 +383,7 @@ actor CloudPauseCoordinator {
         let now = nowNanoseconds()
 
         if let cached = cachedReadAhead,
-           cached.sceneKey.isSameThreadForPrefetch(sceneKey),
+           cached.sceneKey.matches(sceneKey),
            cached.backend == backend,
            isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
             recordReadAheadOutcome("skipped")
@@ -398,7 +398,7 @@ actor CloudPauseCoordinator {
         }
 
         if let last = lastPrefetchedSceneKey,
-           last.key.isSameThreadForPrefetch(sceneKey),
+           last.key.matches(sceneKey),
            isWithinReadAheadTTL(last.atNanos, now: now) {
             recordReadAheadOutcome("skipped")
             return
@@ -409,7 +409,7 @@ actor CloudPauseCoordinator {
             inFlightReadAhead = nil
         }
         if let cached = cachedReadAhead,
-           !cached.sceneKey.isSameThreadForPrefetch(sceneKey) || cached.backend != backend || !isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
+           !cached.sceneKey.matches(sceneKey) || cached.backend != backend || !isWithinReadAheadTTL(cached.createdAtNanos, now: now) {
             cachedReadAhead = nil
         }
 
@@ -584,6 +584,10 @@ actor CloudPauseCoordinator {
                || cached.backend != desiredBackend()
                || !isWithinReadAheadTTL(cached.createdAtNanos, now: nowNanoseconds()) {
             cachedReadAhead = nil
+            if let last = lastPrefetchedSceneKey,
+               emptyCursorSceneKey.map({ !last.key.matches($0) }) ?? true {
+                lastPrefetchedSceneKey = nil
+            }
         }
 
         let liveBackend = desiredBackend()
@@ -605,12 +609,14 @@ actor CloudPauseCoordinator {
            screenMemoryEnabled(),
            !Task.isCancelled,
            activeBackend == liveBackend {
+            let cachedAt = nowNanoseconds()
             cachedReadAhead = (
                 sceneKey: emptyCursorSceneKey,
                 backend: liveBackend,
                 response: liveResponse,
-                createdAtNanos: nowNanoseconds()
+                createdAtNanos: cachedAt
             )
+            lastPrefetchedSceneKey = (key: emptyCursorSceneKey, atNanos: cachedAt)
         }
         return liveResponse
     }

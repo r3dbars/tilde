@@ -117,8 +117,12 @@ struct ReplyLabStoreTests {
         await store.recordServed(servedRecord())
         #expect(FileManager.default.fileExists(atPath: url.path))
         #expect(ReplyLabStore.approximateBytes(homeDirectory: home, profile: .production) > 0)
+        // Delete Learning Data removes the answer key and updates approximateBytes.
+        #expect(TildeLocalOutcomeStores.approximateBytes(homeDirectory: home, profile: .production)
+            >= ReplyLabStore.approximateBytes(homeDirectory: home, profile: .production))
         #expect(TildeLocalOutcomeStores.deleteAll(homeDirectory: home, profile: .production))
         #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(TildeLocalOutcomeStores.approximateBytes(homeDirectory: home, profile: .production) == 0)
         // Deleting again, or when nothing was ever written, is a no-op success.
         #expect(ReplyLabStore.deleteAll(homeDirectory: home, profile: .production))
     }
@@ -126,22 +130,250 @@ struct ReplyLabStoreTests {
     @Test("Reply outcome events validate their shape and round-trip on the wire")
     func replyOutcomeWire() throws {
         let replyID = UUID().uuidString
+        #expect(ReplyOutcomeEvent(replyID: replyID, kind: .shown).isValid)
         #expect(ReplyOutcomeEvent(replyID: replyID, kind: .acceptedWord, acceptedCharacters: 4).isValid)
+        #expect(ReplyOutcomeEvent(replyID: replyID, kind: .acceptedAll, acceptedCharacters: 0).isValid)
+        #expect(ReplyOutcomeEvent(replyID: replyID, kind: .acceptedAll, acceptedCharacters: 2_000).isValid)
+        #expect(ReplyOutcomeEvent(replyID: replyID, kind: .dismissed).isValid)
+        #expect(ReplyOutcomeEvent(replyID: replyID, kind: .typedPast).isValid)
+        #expect(ReplyOutcomeEvent(replyID: replyID, kind: .sent, sentText: "see you at 10").isValid)
+
+        // Invalid shapes: bad UUID, acceptedCharacters outside 0...2000 or on non-accept kinds,
+        // missing/empty sentText on .sent, or sentText on non-.sent kinds.
         #expect(!ReplyOutcomeEvent(replyID: "not-a-uuid", kind: .dismissed).isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .acceptedWord, acceptedCharacters: -1).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .acceptedAll, acceptedCharacters: 2_001).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .shown, acceptedCharacters: 4).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .dismissed, acceptedCharacters: 4).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .typedPast, acceptedCharacters: 4).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .sent, acceptedCharacters: 4, sentText: "ok").isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .sent, sentText: nil).isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .sent, sentText: "").isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .sent, sentText: "  \n ").isValid)
         #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .dismissed, sentText: "hi").isValid)
+        #expect(!ReplyOutcomeEvent(replyID: replyID, kind: .shown, sentText: "hi").isValid)
         let long = String(repeating: "a", count: ReplyOutcomeEvent.maximumSentCharacters + 50)
         #expect(ReplyOutcomeEvent(replyID: replyID, kind: .sent, sentText: long).sentText?.count
             == ReplyOutcomeEvent.maximumSentCharacters)
 
-        let request = GhostBrainRequest(replyOutcomeEvent: ReplyOutcomeEvent(replyID: replyID, kind: .typedPast))
+        let request = GhostBrainRequest(replyOutcomeEvent: ReplyOutcomeEvent(replyID: replyID, kind: .shown))
         let decoded = try JSONDecoder().decode(GhostBrainRequest.self, from: JSONEncoder().encode(request))
-        #expect(decoded.replyOutcomeEvent?.kind == .typedPast)
+        #expect(decoded.replyOutcomeEvent?.kind == .shown)
         #expect(decoded.context.isEmpty && decoded.app == nil && decoded.requestKind == nil)
         // A pre-Reply-Lab completion payload still decodes with no event.
         let legacy = #"{"v":1,"context":"hello ","app":"com.apple.MobileSMS"}"#
         let legacyDecoded = try JSONDecoder().decode(GhostBrainRequest.self, from: Data(legacy.utf8))
         #expect(legacyDecoded.replyOutcomeEvent == nil)
+    }
+
+    @Test("Server parseRequest routes valid reply outcomes and rejects mixed wire fields")
+    func serverParseRequestStrictnessAndRouting() async throws {
+        final class OutcomeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [ReplyOutcomeEvent] = []
+            func append(_ event: ReplyOutcomeEvent) { lock.withLock { items.append(event) } }
+            var all: [ReplyOutcomeEvent] { lock.withLock { items } }
+        }
+        let outcomes = OutcomeBox()
+        let runtime = LlamaServerProcessHost(port: 19_915, assetResolver: { nil })
+        let host = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            cloudPauseProvider: { _ in nil },
+            replyLabOutcomeRecorder: { outcomes.append($0) },
+            replyLabGate: { true },
+            cloudPauseGate: { true },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+
+        let replyID = UUID().uuidString
+        let validEvent = ReplyOutcomeEvent(replyID: replyID, kind: .shown)
+        let validData = try JSONEncoder().encode(GhostBrainRequest(replyOutcomeEvent: validEvent))
+        #expect(GhostBrainServerHost.parseWireRequest(validData) == .replyOutcome(validEvent))
+
+        let routed = await host.handleReplyOutcomeWireData(validData)
+        #expect(routed.outcome == .recorded)
+        #expect(routed.cloudPauseEnabled == true)
+        #expect(routed.replyLabEnabled == true)
+        #expect(outcomes.all == [validEvent])
+
+        // Mixed fields must all fail parseRequest.
+        let sessionID = UUID().uuidString
+        let mixedPayloads: [String] = [
+            // Personal History + replyOutcomeEvent
+            #"{"v":1,"context":"","personalHistoryEvents":[{"text":"hi","source":"typed","appBundleIdentifier":"com.apple.MobileSMS","sessionIdentifier":"\#(sessionID)","occurredAt":0}],"replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"shown"}}"#,
+            // Screen Memory + replyOutcomeEvent
+            #"{"v":1,"context":"","screenMemoryEvent":{"kind":"textFieldFocused","sessionIdentifier":"\#(sessionID)"},"replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"shown"}}"#,
+            // replyOutcomeEvent + opportunityID
+            #"{"v":1,"context":"","opportunityID":"\#(replyID)","replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"shown"}}"#,
+            // replyOutcomeEvent + streamResponses
+            #"{"v":1,"context":"","streamResponses":true,"replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"shown"}}"#,
+            // replyOutcomeEvent + app
+            #"{"v":1,"context":"","app":"com.apple.MobileSMS","replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"shown"}}"#,
+            // replyOutcomeEvent + invalid .sent (empty sentText)
+            #"{"v":1,"context":"","replyOutcomeEvent":{"replyID":"\#(replyID)","kind":"sent","sentText":""}}"#,
+        ]
+        for json in mixedPayloads {
+            let data = Data(json.utf8)
+            #expect(GhostBrainServerHost.parseWireRequest(data) == nil, "Expected mixed payload rejection: \(json)")
+            let resp = await host.handleReplyOutcomeWireData(data)
+            #expect(resp.outcome == .invalidRequest)
+        }
+        #expect(outcomes.all.count == 1)
+    }
+
+    @Test("Delete generation prevents an in-flight write from recreating the file after Delete Learning Data")
+    func deleteGenerationPreventsStaleWriteRecreation() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("ReplyLab/reply-lab.jsonl")
+        let store = ReplyLabStore(fileURL: url, isEnabled: { true })
+
+        let preDeleteGeneration = ReplyLabStore.currentGeneration(for: url)
+        await store.recordServed(servedRecord(), expectedGeneration: preDeleteGeneration)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+
+        // Delete through the actor (bumps generation and removes file).
+        #expect(await store.deleteAll())
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        // A late write carrying the pre-delete generation is dropped and does not recreate the file.
+        await store.recordServed(servedRecord(), expectedGeneration: preDeleteGeneration)
+        await store.recordOutcome(
+            ReplyOutcomeEvent(replyID: UUID().uuidString, kind: .shown),
+            expectedGeneration: preDeleteGeneration
+        )
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        // Fresh writes after deletion still work normally.
+        let postDeleteGeneration = ReplyLabStore.currentGeneration(for: url)
+        #expect(postDeleteGeneration != preDeleteGeneration)
+        await store.recordServed(servedRecord(), expectedGeneration: postDeleteGeneration)
+        #expect(try lines(at: url).count == 1)
+    }
+
+    @Test("Reply Lab file stops appending once the byte cap is reached and preserves existing data")
+    func fileCapStopsAppendingAndPreservesExistingData() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("ReplyLab/reply-lab.jsonl")
+        let firstID = UUID().uuidString
+        let secondID = UUID().uuidString
+        let store = ReplyLabStore(fileURL: url, isEnabled: { true }, maximumFileBytes: 600)
+
+        await store.recordServed(servedRecord(replyID: firstID))
+        let afterFirst = try lines(at: url)
+        #expect(afterFirst.count == 1)
+        let sizeAfterFirst = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        #expect(sizeAfterFirst > 0 && sizeAfterFirst <= 600)
+
+        // Second served record would push past the 600-byte cap -> dropped, existing data kept.
+        await store.recordServed(servedRecord(replyID: secondID))
+        let afterSecond = try lines(at: url)
+        #expect(afterSecond.count == 1)
+        #expect(afterSecond[0]["replyID"] as? String == firstID)
+        let sizeAfterSecond = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        #expect(sizeAfterSecond == sizeAfterFirst)
+    }
+
+    @Test("Voice-provider gate requires all three settings and Reply Lab gate stays off when Cloud Pause is off")
+    func voiceProviderAndReplyLabGatesWithInjectableSettings() async throws {
+        let keyboardSuite = "tilde.tests.voice-gate.kb.\(UUID().uuidString)"
+        let appSuite = "tilde.tests.voice-gate.app.\(UUID().uuidString)"
+        let keyboard = UserDefaults(suiteName: keyboardSuite)!
+        let app = UserDefaults(suiteName: appSuite)!
+        keyboard.removePersistentDomain(forName: keyboardSuite)
+        app.removePersistentDomain(forName: appSuite)
+        defer {
+            keyboard.removePersistentDomain(forName: keyboardSuite)
+            app.removePersistentDomain(forName: appSuite)
+        }
+        let settings = TildeSettings(keyboard: keyboard, app: app)
+
+        // Exhaustively verify all 8 combinations for the personal-voice cloud gate.
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            var current: Int { lock.withLock { value } }
+        }
+        let invocations = CounterBox()
+        let gatedProvider = AppDelegate.makeCloudPauseVoiceScaffoldProvider(
+            settingsProvider: {
+                TildeSettings(
+                    keyboard: UserDefaults(suiteName: keyboardSuite),
+                    app: UserDefaults(suiteName: appSuite)!
+                )
+            },
+            scaffold: { _, _ in
+                invocations.increment()
+                return "sounds good, see you then"
+            }
+        )
+        for sendVoice in [false, true] {
+            for cloudPause in [false, true] {
+                for personalHistory in [false, true] {
+                    settings.cloudPauseSendsPersonalVoice = sendVoice
+                    settings.cloudPauseThinkerEnabled = cloudPause
+                    settings.personalHistoryEnabled = personalHistory
+                    let result = gatedProvider(.chat, "com.apple.MobileSMS")
+                    if sendVoice && cloudPause && personalHistory {
+                        #expect(result == "sounds good, see you then")
+                    } else {
+                        #expect(result == nil)
+                    }
+                }
+            }
+        }
+        #expect(invocations.current == 1)
+
+        // Verify Reply Lab enable gate across all 4 combinations, especially Reply Lab ON + Cloud Pause OFF.
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("ReplyLab/reply-lab.jsonl")
+        let store = ReplyLabStore(
+            fileURL: url,
+            isEnabled: {
+                AppDelegate.isReplyLabCaptureEnabled(
+                    settings: TildeSettings(
+                        keyboard: UserDefaults(suiteName: keyboardSuite),
+                        app: UserDefaults(suiteName: appSuite)!
+                    )
+                )
+            }
+        )
+
+        settings.replyLabCaptureEnabled = true
+        settings.cloudPauseThinkerEnabled = false
+        #expect(!AppDelegate.isReplyLabCaptureEnabled(settings: settings))
+        await store.recordServed(servedRecord())
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        settings.replyLabCaptureEnabled = false
+        settings.cloudPauseThinkerEnabled = true
+        #expect(!AppDelegate.isReplyLabCaptureEnabled(settings: settings))
+        await store.recordServed(servedRecord())
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        settings.replyLabCaptureEnabled = true
+        settings.cloudPauseThinkerEnabled = true
+        #expect(AppDelegate.isReplyLabCaptureEnabled(settings: settings))
+        await store.recordServed(servedRecord())
+        #expect(try lines(at: url).count == 1)
+
+        // Also check GhostBrainServerHost.isReplyLabEnabled requires Cloud Pause ON too.
+        let runtime = LlamaServerProcessHost(port: 19_916, assetResolver: { nil })
+        let hostCloudOff = GhostBrainServerHost(
+            runtime: runtime,
+            personalHistory: ReplyLabStubIngester(),
+            cloudPauseProvider: { _ in nil },
+            replyLabGate: { true },
+            cloudPauseGate: { false },
+            diagnostics: .disabled,
+            productProfile: .production
+        )
+        #expect(!hostCloudOff.isReplyLabEnabled)
     }
 
     @Test("A served empty-cursor cloud reply is recorded with its scrubbed scene only when the request carried a reply id")

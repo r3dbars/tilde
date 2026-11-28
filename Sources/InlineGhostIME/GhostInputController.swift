@@ -233,12 +233,30 @@ final class GhostInputController: IMKInputController {
     /// The app's receipt for the ghost most recently handed to the reducer,
     /// read back by `recordOutcomeShown` when the `.shown` effect fires.
     private var presentedProvenance: (ticket: InlineSuggestionTicket, provenance: GhostProvenance)?
+    private struct ActiveCloudReply: Equatable {
+        let replyID: String
+        let bundleIdentifier: String
+        let shownAt: Date
+    }
+
+    private struct PendingReplyLabSend {
+        let generation: Int
+        let replyID: String
+        let bundleIdentifier: String
+        let snapshot: String
+    }
+
     /// The cloud reply currently on screen (or last shown in this field), for
     /// the owner-approved Reply Lab answer key. `replyID` is the random
     /// `opportunityID` minted for that Tier-2 request; the app joins every
     /// outcome to its served record by it and drops all of them unless Reply
     /// Lab capture is on.
-    private var activeCloudReply: (replyID: String, fieldSession: String, shownAt: Date)?
+    private var activeCloudReply: ActiveCloudReply?
+    /// Pre-Return snapshot waiting for a post-Return field clear before
+    /// reporting `.sent` to Reply Lab, so newlines in Notes/Mail never record
+    /// unsent drafts.
+    private var pendingReplyLabSend: PendingReplyLabSend?
+    private var replyLabSendGeneration = 0
     /// The eligible opportunity the keyboard has asked the app about and
     /// not yet shown or closed. Every path that ends it says why, once.
     private var openOpportunity: (ticket: InlineSuggestionTicket, id: UUID)?
@@ -263,6 +281,7 @@ final class GhostInputController: IMKInputController {
         }
         let secureInput = IsSecureEventInputEnabled()
         if secureInput {
+            clearActiveCloudReply()
             screenMemoryTypingTask?.cancel()
             screenMemoryTypingTask = nil
             notifyScreenMemory(.textFieldBlurred)
@@ -277,21 +296,31 @@ final class GhostInputController: IMKInputController {
 
         // Any key reads the field before the host applies it: exactly the
         // post-commit state a pending Return is waiting to see.
-        if GhostOutcomeLedger.hasPendingCommit {
-            GhostOutcomeLedger.resolvePendingCommit(
-                postCommitWindow: contextBeforeCaret(client),
-                final: true
-            )
+        if GhostOutcomeLedger.hasPendingCommit || pendingReplyLabSend != nil {
+            let postCommitContext = contextBeforeCaret(client)
+            if GhostOutcomeLedger.hasPendingCommit {
+                GhostOutcomeLedger.resolvePendingCommit(
+                    postCommitWindow: postCommitContext,
+                    final: true
+                )
+            }
+            if pendingReplyLabSend != nil {
+                resolvePendingReplyLabSend(
+                    client: client,
+                    postCommitContext: postCommitContext,
+                    final: true
+                )
+            }
         }
         let isCommitKey = event.keyCode == 36 || event.keyCode == 76 // Return, keypad Enter
         if isCommitKey {
-            // Shift/Option-Return inserts a newline in chat composers; only a
-            // plain Return sends, so only it closes a Reply Lab outcome.
+            // Only a plain Return sends in chat composers; modified Returns
+            // insert a newline or run a host shortcut.
             let commitModifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            noteCommitKey(
-                client,
-                sends: !commitModifiers.contains(.shift) && !commitModifiers.contains(.option)
-            )
+            let isPlainReturn = commitModifiers
+                .intersection([.shift, .option, .command, .control, .function])
+                .isEmpty
+            noteCommitKey(client, sends: isPlainReturn)
         }
 
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -346,6 +375,7 @@ final class GhostInputController: IMKInputController {
         let (insertionObservation, ownerChanged) = synchronizeFallbackDetectingOwnerChange(with: client)
         emptyCursorFocusUntouchedSince = nil
         if ownerChanged {
+            clearActiveCloudReply()
             cancelCloudPauseWork(cancelInFlight: true)
             notifyScreenMemory(.textFieldFocused)
         }
@@ -483,6 +513,7 @@ final class GhostInputController: IMKInputController {
 
     /// Client-driven composition endings must never commit an unaccepted ghost.
     override func commitComposition(_ sender: Any!) {
+        clearActiveCloudReply()
         emptyCursorFocusUntouchedSince = nil
         cancelCloudPauseWork(cancelInFlight: true)
         if let client = sender as? IMKTextInput { dismiss(client) }
@@ -492,6 +523,7 @@ final class GhostInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        clearActiveCloudReply()
         Self.cadence.breakRun()
         emptyCursorFocusUntouchedSince = nil
         cancelCloudPauseWork(cancelInFlight: true)
@@ -510,7 +542,7 @@ final class GhostInputController: IMKInputController {
     }
 
     override func deactivateServer(_ sender: Any!) {
-        activeCloudReply = nil
+        clearActiveCloudReply()
         screenMemoryTypingTask?.cancel()
         screenMemoryTypingTask = nil
         emptyCursorFocusUntouchedSince = nil
@@ -525,36 +557,143 @@ final class GhostInputController: IMKInputController {
         super.deactivateServer(sender)
     }
 
+    /// Pure clear-detection decision for Reply Lab `.sent` confirmation after a
+    /// plain Return. Returns `true` only when the post-Return field is empty or
+    /// was replaced by much shorter unrelated text (neither starts with the
+    /// other). A newline appended, additional text, or a shrink from an edit
+    /// that keeps a prefix of the snapshot returns `false`.
+    static func didFieldClearAfterCommit(
+        snapshot: String,
+        postCommitContext: String
+    ) -> Bool {
+        let trimmedSnapshot = snapshot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSnapshot.isEmpty else { return false }
+        let trimmedAfter = postCommitContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedAfter.isEmpty { return true }
+        if trimmedAfter.hasPrefix(trimmedSnapshot) { return false }
+        if trimmedSnapshot.hasPrefix(trimmedAfter) { return false }
+        return trimmedAfter.count * 2 < trimmedSnapshot.count
+    }
+
+    /// True iff the live field still matches the tracked fallback owner and
+    /// bundle of the active cloud reply, preventing a Return in another field
+    /// served by the same IMKInputController from attributing to an old reply.
+    static func matchesActiveCloudReplyField(
+        replyBundle: String,
+        expectedOwner: FallbackOwner?,
+        currentOwner: FallbackOwner?
+    ) -> Bool {
+        guard !replyBundle.isEmpty,
+              let expectedOwner,
+              let currentOwner else { return false }
+        return expectedOwner == currentOwner && currentOwner.bundle == replyBundle
+    }
+
     /// Return in a chat composer sends and clears the field. Hold the field
     /// as it stands now, before the host handles the key, and read it again
     /// shortly after (or at the next key): a cleared field closes the segment
-    /// on the pre-send text instead of scoring the sent span as deleted.
+    /// on the pre-send text instead of scoring the sent span as deleted, and
+    /// confirms a Reply Lab `.sent` outcome only when the field actually clears.
     private func noteCommitKey(_ client: IMKTextInput, sends: Bool = true) {
-        if sends,
-           let reply = activeCloudReply,
-           reply.fieldSession == suggestionSessionIdentifier,
-           Date().timeIntervalSince(reply.shownAt) < Self.cloudReplyOutcomeWindowSeconds,
-           !IsSecureEventInputEnabled(),
-           !Self.isOutcomeExcluded(bundleIdentifier: client.bundleIdentifier() ?? "") {
-            let sent = contextBeforeCaret(client)
-            if !sent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                reportCloudReplyOutcome(.sent, replyID: reply.replyID, sentText: sent)
+        var scheduledReplyLabGeneration: Int?
+        if sends, let reply = activeCloudReply {
+            let currentOwner = fallbackOwner(for: client)
+            if !Self.matchesActiveCloudReplyField(
+                replyBundle: reply.bundleIdentifier,
+                expectedOwner: fallbackOwner,
+                currentOwner: currentOwner
+            ) {
+                clearActiveCloudReply()
+            } else if ServedConfiguration.replyLabEnabled,
+                      Date().timeIntervalSince(reply.shownAt) < Self.cloudReplyOutcomeWindowSeconds,
+                      !IsSecureEventInputEnabled(),
+                      !Self.isOutcomeExcluded(bundleIdentifier: reply.bundleIdentifier) {
+                let snapshot = contextBeforeCaret(client)
+                if !snapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    replyLabSendGeneration &+= 1
+                    let generation = replyLabSendGeneration
+                    pendingReplyLabSend = PendingReplyLabSend(
+                        generation: generation,
+                        replyID: reply.replyID,
+                        bundleIdentifier: reply.bundleIdentifier,
+                        snapshot: snapshot
+                    )
+                    scheduledReplyLabGeneration = generation
+                }
             }
-            activeCloudReply = nil
         }
         refractory.reset()
-        guard let generation = GhostOutcomeLedger.noteCommitKey(readWindow: { [self] in
+        let ledgerGeneration = GhostOutcomeLedger.noteCommitKey(readWindow: { [self] in
             Self.isOutcomeExcluded(bundleIdentifier: client.bundleIdentifier() ?? "")
                 ? nil
                 : contextBeforeCaret(client)
-        }) else { return }
+        })
+        guard ledgerGeneration != nil || scheduledReplyLabGeneration != nil else { return }
         let delays = CommitClearRule.checkDelaysMilliseconds
         for (index, delay) in delays.enumerated() {
             let final = index == delays.count - 1
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) {
-                GhostOutcomeLedger.resolvePendingCommitFromLiveField(final: final, generation: generation)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+                if let ledgerGeneration {
+                    GhostOutcomeLedger.resolvePendingCommitFromLiveField(final: final, generation: ledgerGeneration)
+                }
+                if let scheduledReplyLabGeneration {
+                    self?.resolvePendingReplyLabSendFromLiveField(
+                        final: final,
+                        generation: scheduledReplyLabGeneration
+                    )
+                }
             }
         }
+    }
+
+    private func resolvePendingReplyLabSendFromLiveField(final: Bool, generation: Int) {
+        guard let pending = pendingReplyLabSend, pending.generation == generation else { return }
+        guard let liveClient = client() else {
+            pendingReplyLabSend = nil
+            return
+        }
+        resolvePendingReplyLabSend(
+            client: liveClient,
+            postCommitContext: contextBeforeCaret(liveClient),
+            final: final
+        )
+    }
+
+    private func resolvePendingReplyLabSend(
+        client: IMKTextInput,
+        postCommitContext: String,
+        final: Bool
+    ) {
+        guard let pending = pendingReplyLabSend else { return }
+        guard ServedConfiguration.replyLabEnabled,
+              !IsSecureEventInputEnabled() else {
+            pendingReplyLabSend = nil
+            return
+        }
+        let liveBundle = client.bundleIdentifier() ?? ""
+        guard liveBundle == pending.bundleIdentifier,
+              !Self.isOutcomeExcluded(bundleIdentifier: liveBundle) else {
+            pendingReplyLabSend = nil
+            return
+        }
+        if Self.didFieldClearAfterCommit(
+            snapshot: pending.snapshot,
+            postCommitContext: postCommitContext
+        ) {
+            pendingReplyLabSend = nil
+            if activeCloudReply?.replyID == pending.replyID {
+                activeCloudReply = nil
+            }
+            reportCloudReplyOutcome(.sent, replyID: pending.replyID, sentText: pending.snapshot)
+        } else if final {
+            pendingReplyLabSend = nil
+        }
+    }
+
+    private func clearActiveCloudReply() {
+        activeCloudReply = nil
+        pendingReplyLabSend = nil
+        replyLabSendGeneration &+= 1
     }
 
     private func scheduleScreenMemoryTypingPause() {
@@ -600,6 +739,7 @@ final class GhostInputController: IMKInputController {
     /// field with macOS secure event input.
     private func stopForSecureInput(_ client: IMKTextInput) -> Bool {
         guard IsSecureEventInputEnabled() else { return false }
+        clearActiveCloudReply()
         emptyCursorFocusUntouchedSince = nil
         PersonalHistoryCapture.shared.sensitiveInputBegan()
         GhostOutcomeLedger.markPrivacyExcluded()
@@ -1644,6 +1784,7 @@ final class GhostInputController: IMKInputController {
         let context = contextBeforeCaret(client, selection: field.selection)
         let contextTail = String(context.suffix(Self.contextLimit))
         if ContextResetDetector.isReset(previous: lastScheduledContextTail, current: contextTail) {
+            clearActiveCloudReply()
             cancelCloudPauseWork(cancelInFlight: true)
             notifyScreenMemory(.contentReset)
         }
@@ -2405,6 +2546,7 @@ final class GhostInputController: IMKInputController {
             guard !Task.isCancelled else { return }
             await self?.presentCloudPauseResponse(
                 result,
+                expectedReplyID: replyID,
                 kind: kind,
                 requestContext: requestContext,
                 expectedBundle: bundleIdentifier,
@@ -2419,6 +2561,7 @@ final class GhostInputController: IMKInputController {
     @MainActor
     private func presentCloudPauseResponse(
         _ result: GhostBrainResponse,
+        expectedReplyID: String,
         kind: GhostBrainRequestKind,
         requestContext: String,
         expectedBundle: String,
@@ -2537,9 +2680,25 @@ final class GhostInputController: IMKInputController {
         apply(state.reduce(.awaitSuggestion(liveTicket)), to: liveClient)
         apply(state.reduce(.present(sliced, liveTicket)), to: liveClient)
         if state.isVisible,
-           let replyID = result.opportunityID,
-           UUID(uuidString: replyID) != nil {
-            activeCloudReply = (replyID, suggestionSessionIdentifier, Date())
+           let echoedReplyID = result.opportunityID,
+           echoedReplyID == expectedReplyID,
+           UUID(uuidString: echoedReplyID) != nil {
+            if fallbackOwner == nil,
+               field.selection.location != NSNotFound,
+               field.selection.length == 0 {
+                fallbackOwner = FallbackOwner(
+                    bundle: field.bundleIdentifier,
+                    caret: field.selection.location
+                )
+            }
+            activeCloudReply = ActiveCloudReply(
+                replyID: echoedReplyID,
+                bundleIdentifier: field.bundleIdentifier,
+                shownAt: Date()
+            )
+            reportCloudReplyOutcome(.shown, replyID: echoedReplyID)
+        } else {
+            clearActiveCloudReply()
         }
     }
 
@@ -2554,12 +2713,23 @@ final class GhostInputController: IMKInputController {
             && presentedProvenance?.provenance.source == .cloudPause
     }
 
+    static func shouldReportCloudReplyOutcome(
+        replyLabEnabled: Bool,
+        isSecureInput: Bool
+    ) -> Bool {
+        replyLabEnabled && !isSecureInput
+    }
+
     private func reportCloudReplyOutcome(
         _ kind: ReplyOutcomeEvent.Kind,
         replyID: String,
         acceptedCharacters: Int? = nil,
         sentText: String? = nil
     ) {
+        guard Self.shouldReportCloudReplyOutcome(
+            replyLabEnabled: ServedConfiguration.replyLabEnabled,
+            isSecureInput: IsSecureEventInputEnabled()
+        ) else { return }
         let event = ReplyOutcomeEvent(
             replyID: replyID,
             kind: kind,

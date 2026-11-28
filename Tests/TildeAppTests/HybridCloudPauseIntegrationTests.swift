@@ -2356,10 +2356,94 @@ struct HybridCloudPauseIntegrationTests {
         #expect(await spyClient.cancelledCount == 0)
         #expect(await coordinator.hasCachedReadAheadForTesting)
 
-        // 3. Another prefetch without the previous turn still skips against the cached entry.
-        await coordinator.prefetchEmptyCursorIfNeeded(reqWithoutPrevious)
+        // 3. An identical prefetch with the previous turn still skips against the cached entry.
+        await coordinator.prefetchEmptyCursorIfNeeded(reqWithPrevious)
         #expect(await spyClient.completeCount == 1)
         #expect(await spyClient.cancelledCount == 0)
+    }
+
+    @Test("26. Focus complete() without previous turn serves live after previous-turn prefetch, and later identical prefetch is not suppressed for TTL")
+    func completeWithoutPreviousTurnServesLiveAndDoesNotSuppressLaterPrefetch() async throws {
+        let fixture = try IntegrationTempFixture()
+        defer { fixture.cleanup() }
+
+        let clock = AtomicUInt64Box(1_000_000_000)
+        let spyClient = ReadAheadSpyClient(replyText: "Yes, 2pm works for the walkthrough.")
+        let store = LocalTranscriptedMemoryStore(
+            capturesDirectory: fixture.capturesURL,
+            indexDirectory: fixture.indexURL,
+            embeddingClient: nil
+        )
+        let coordinator = CloudPauseCoordinator(
+            isEnabled: { true },
+            backendProvider: { .antigravityHydrogen },
+            memoryStore: store,
+            clientFactory: { _ in spyClient },
+            readAheadTTLNanoseconds: 180_000_000_000,
+            nowNanoseconds: { clock.current },
+            diagnostics: .disabled
+        )
+        defer { Task { await coordinator.stop() } }
+
+        let sceneWithPrevious = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Sent over the checklist."),
+                ScreenScene.ConversationTurn(speaker: .other, text: "Are we still on for the Friday walkthrough?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #infra-deploy"
+        )
+        let sceneWithoutPrevious = ScreenScene.Scene(
+            mode: .replying,
+            conversationTurns: [
+                ScreenScene.ConversationTurn(speaker: .other, text: "Are we still on for the Friday walkthrough?"),
+            ],
+            referenceSnippets: [],
+            windowTitle: "Slack - #infra-deploy"
+        )
+        let reqWithPrevious = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: sceneWithPrevious,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: nil
+        )
+        let reqWithoutPrevious = CloudPauseRequest(
+            kind: .emptyCursor,
+            scrubbedContext: "",
+            register: .chat,
+            scrubbedScene: sceneWithoutPrevious,
+            appBundleIdentifier: "com.tinyspeck.slackmacgap",
+            fieldSessionIdentifier: sessionID
+        )
+
+        // 1. Prefetch with previous turn caches the strict previous-turn signature.
+        await coordinator.prefetchEmptyCursorIfNeeded(reqWithPrevious)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await spyClient.completeCount == 1)
+        #expect(await coordinator.hasCachedReadAheadForTesting)
+
+        // 2. Focus complete() arrives without the previous turn: strict matching
+        //    misses cache and serves live instead of serving the mismatched entry.
+        clock.current += 1_000_000_000
+        let liveReply = await coordinator.complete(reqWithoutPrevious)
+        #expect(liveReply?.text == "Yes, 2pm works for the walkthrough.")
+        #expect(liveReply?.origin == .live)
+        #expect(await spyClient.completeCount == 2)
+
+        // 3. Within the same TTL window, a later identical prefetch WITH the
+        //    previous turn must NOT be suppressed forever by loose dedupe.
+        clock.current += 1_000_000_000
+        await coordinator.prefetchEmptyCursorIfNeeded(reqWithPrevious)
+        await coordinator.waitForInFlightReadAhead()
+        #expect(await spyClient.completeCount == 3)
+
+        // And now a focus complete() WITH the previous turn hits that fresh cache entry.
+        let cachedHit = await coordinator.complete(reqWithPrevious)
+        #expect(cachedHit?.origin == .readAheadHit)
+        #expect(await spyClient.completeCount == 3)
     }
 }
 

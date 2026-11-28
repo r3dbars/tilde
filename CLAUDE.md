@@ -9,8 +9,10 @@ egress check loopback-only. The owner-approved opt-in Cloud Pause Thinker
 (`CloudPauseThinkerEnabled == true`) is strictly OFF by default, with zero
 cloud subprocesses and zero user-derived network egress while OFF (matching the
 Screen Memory covenant and loopback-only release egress proof). When explicitly
-enabled by the user, only three locally scrubbed context sources may be sent
-through the user's selected local authenticated CLI subscription
+enabled by the user, only three locally scrubbed context sources — plus an
+opt-in fourth source of locally scrubbed voice examples when
+`CloudPauseSendsPersonalVoice` and Personal History are also enabled — may be
+sent through the user's selected local authenticated CLI subscription
 (`antigravity`/`agy acp` for Google Gemini 4 Hydrogen [default] / Neon /
 Gemini 3.8 Flash / Claude Sonnet 5.5, or
 `codex app-server` for OpenAI GPT-6.2 Sol) on empty-cursor / 500ms-pause
@@ -22,8 +24,11 @@ never persisted to disk, and cleared immediately on toggle-off, backend switch,
 Screen Memory off, or memory-index delete): (1) locally scrubbed text before
 cursor in
 the focused field, (2) locally scrubbed active screen scene/conversation
-context (only when Screen Memory is ON and neither sensitive nor excluded), and
-(3) top-K locally scrubbed relevant on-device Transcripted memory snippets.
+context (only when Screen Memory is ON and neither sensitive nor excluded),
+(3) top-K locally scrubbed relevant on-device Transcripted memory snippets, and
+(4) (strictly opt-in, OFF by default) a `SecretRules`- and local-path-scrubbed
+sample of the writer's own past messages as style examples when
+`CloudPauseSendsPersonalVoice` and Personal History are both ON.
 **Personal History is never sent off-device** (even when Cloud Pause Thinker is
 enabled), except as scrubbed style examples under the separate owner-approved
 `CloudPauseSendsPersonalVoice` opt-in (OFF by default); raw unscrubbed text, secrets, and local paths are never sent; macOS
@@ -47,9 +52,9 @@ instructions).
 
 The owner-approved Reply Lab answer key (`ReplyLabCaptureEnabled`, OFF by
 default, effective only while Cloud Pause Thinker is ON) keeps one local
-owner-only file of served cloud replies, their scrubbed scenes, and the
-writer's outcomes. It is never synced or sent, and Delete Learning Data wipes
-it.
+owner-only file (capped at 50 MB) of served cloud replies, their scrubbed
+scenes, and the writer's outcomes. It is never synced or sent, and Delete
+Learning Data and the Cloud Pause memory-index delete both wipe it.
 
 For Tilde Lab or autocomplete research work, also read
 [the staged research roadmap](docs/research-roadmap.md),

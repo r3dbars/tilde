@@ -83,6 +83,7 @@ enum ServedConfiguration {
     static var interaction: InteractionPolicy { served.policy }
     static var digest: String? { served.configurationDigest }
     static var cloudPauseEnabled: Bool { served.cloudPauseEnabled }
+    static var replyLabEnabled: Bool { served.replyLabEnabled }
 
     static func adopt(_ response: GhostBrainResponse) {
         served.adopt(response)

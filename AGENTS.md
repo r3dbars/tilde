@@ -31,7 +31,9 @@ safer, or simpler.
   when OFF (preserving 100% local operation and the loopback-only release
   egress proof). When explicitly enabled by the user
   (`CloudPauseThinkerEnabled == true`), only these three locally scrubbed
-  context sources may be sent through the user's selected local authenticated
+  context sources — plus an opt-in fourth source of locally scrubbed voice
+  examples when `CloudPauseSendsPersonalVoice` and Personal History are also
+  enabled — may be sent through the user's selected local authenticated
   CLI subscription (`antigravity`/`agy acp` for Google Gemini 4 Hydrogen
   [default], Gemini 4 Neon, Gemini 3.8 Flash, or Claude Sonnet 5.5, or
   `codex app-server` for OpenAI GPT-6.2 Sol) on
@@ -44,8 +46,12 @@ safer, or simpler.
   Screen Memory off, or memory-index delete):
   1. locally scrubbed text before cursor in the focused field,
   2. locally scrubbed active screen scene/conversation context (only when
-     Screen Memory is ON and neither sensitive nor excluded), and
-  3. top-K locally scrubbed relevant on-device Transcripted memory snippets.
+     Screen Memory is ON and neither sensitive nor excluded),
+  3. top-K locally scrubbed relevant on-device Transcripted memory snippets, and
+  4. (strictly opt-in, OFF by default) a `SecretRules`- and
+     local-path-scrubbed sample of the writer's own past messages as style
+     examples when `CloudPauseSendsPersonalVoice` and Personal History are
+     both ON.
   **Personal History is never sent off-device** (even when Cloud Pause Thinker
   is enabled), except as scrubbed style examples under the separate
   owner-approved `CloudPauseSendsPersonalVoice` opt-in (OFF by default). Raw unscrubbed text, secrets, and local paths are never sent;
@@ -74,13 +80,14 @@ safer, or simpler.
 - Owner-approved Reply Lab answer key (2026-11-27 owner directive):
   `ReplyLabCaptureEnabled`, strictly OFF by default and effective only while
   Cloud Pause Thinker is ON. When on, Tilde appends one local owner-only
-  (`0600`) JSON Lines file (`ReplyLabStore`) holding each served cloud reply,
-  the `SecretRules`-scrubbed scene and context it answered, and the writer's
-  outcome for it (accepted word/all, dismissed, typed past, and the scrubbed
-  text actually sent with a plain Return within 10 minutes). It exists only to
-  compare faster generators on the owner's real replies. It is never synced,
-  sent anywhere, or written to diagnostics, and Delete Learning Data and the
-  Cloud Pause memory-index delete both wipe it.
+  (`0600`) JSON Lines file (`ReplyLabStore`, capped at 50 MB) holding each
+  served cloud reply, the `SecretRules`-scrubbed scene and context it answered,
+  and the writer's outcome for it (shown, accepted word/all, dismissed, typed
+  past, and the scrubbed text actually sent when a plain Return clears the
+  field within 10 minutes). It exists only to compare faster generators on the
+  owner's real replies. It is never synced, sent anywhere, or written to
+  diagnostics, and Delete Learning Data and the Cloud Pause memory-index delete
+  both wipe it.
 - The product is the input method. Render with IMKit marked text in the focused
   app; do not add an Accessibility/overlay insertion path. Reading screen
   text through the Accessibility API is permitted under the same Screen
@@ -99,17 +106,19 @@ safer, or simpler.
   is the opt-in Cloud Pause Thinker (`CloudPauseThinkerEnabled == true`,
   strictly OFF by default) defined above: when explicitly enabled by the user,
   only locally scrubbed active screen scene/conversation context (when Screen
-  Memory is ON and neither sensitive nor excluded — never raw screen captures
-  and never Personal History) may be included alongside locally scrubbed text
-  before cursor and top-K locally scrubbed on-device Transcripted memory
-  snippets on empty-cursor / 500ms-pause fallbacks (with owner-approved 250ms
-  speculative pause prefetch behind a strict 500ms pause/reveal gate, and
+  Memory is ON and neither sensitive nor excluded — never raw screen captures,
+  and never Personal History except scrubbed style examples under the separate
+  `CloudPauseSendsPersonalVoice` opt-in) may be included alongside locally
+  scrubbed text before cursor and top-K locally scrubbed on-device Transcripted
+  memory snippets on empty-cursor / 500ms-pause fallbacks (with owner-approved
+  250ms speculative pause prefetch behind a strict 500ms pause/reveal gate, and
   empty-cursor read-ahead prefetch on actionable unanswered incoming threads,
   storing read-ahead and live empty-cursor replies in the same memory-only
   cache — never persisted to disk and cleared immediately on toggle-off,
   backend switch, Screen Memory off, or memory-index delete — strictly subject
   to Screen Memory ON and all Secure Input, excluded-app, `SecretRules`, and
-  Personal-History-never-sent gates); while
+  Personal-History gates, including the separate `CloudPauseSendsPersonalVoice`
+  opt-in); while
   Cloud Pause Thinker is
   OFF (the default, and the mode exercised by the loopback-only release egress
   proof), zero cloud subprocesses launch and zero user-derived network egress
@@ -134,7 +143,8 @@ safer, or simpler.
   line with a one-click path to grant access or open System Settings, plus a
   first-launch explanation dialog offering the same two actions. Do not add
   cloud sync, accept sounds, or hidden telemetry. Personal History must remain
-  explicit, local, and user-controlled, with no exception. Screen Memory must
+  explicit, local, and user-controlled (subject only to the separate opt-in
+  `CloudPauseSendsPersonalVoice` exception above). Screen Memory must
   remain explicit, local, and user-controlled (subject to the opt-in Cloud
   Pause Thinker exception above).
 - Show app, helper, and model status in the menu, and record input-method and

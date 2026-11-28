@@ -151,13 +151,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Owner-approved opt-in only: the writer's own past messages as style
     /// examples for Cloud Pause prompts. Returns nothing unless
-    /// `CloudPauseSendsPersonalVoice` and Personal History are both on.
-    private nonisolated static func cloudPauseVoiceScaffoldProvider(
-        for controller: PersonalHistoryController
+    /// `CloudPauseSendsPersonalVoice`, Cloud Pause Thinker, and Personal
+    /// History are all on.
+    nonisolated static func makeCloudPauseVoiceScaffoldProvider(
+        settingsProvider: @escaping @Sendable () -> TildeSettings = { TildeSettings() },
+        scaffold: @escaping @Sendable (ContinuationRegister, String?) -> String?
     ) -> @Sendable (ContinuationRegister, String?) -> String? {
-        let scaffold = personalVoiceScaffoldProvider(for: controller)
-        return { register, appBundleIdentifier in
-            let settings = TildeSettings()
+        { register, appBundleIdentifier in
+            let settings = settingsProvider()
             guard settings.cloudPauseSendsPersonalVoice,
                   settings.cloudPauseThinkerEnabled,
                   settings.personalHistoryEnabled else { return nil }
@@ -165,12 +166,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Owner-approved, local-only Reply Lab answer key. Writes nothing unless
-    /// both `ReplyLabCaptureEnabled` and Cloud Pause Thinker are on.
-    private nonisolated static let replyLabStore = ReplyLabStore(isEnabled: {
-        let settings = TildeSettings()
-        return settings.replyLabCaptureEnabled && settings.cloudPauseThinkerEnabled
-    })
+    private nonisolated static func cloudPauseVoiceScaffoldProvider(
+        for controller: PersonalHistoryController
+    ) -> @Sendable (ContinuationRegister, String?) -> String? {
+        makeCloudPauseVoiceScaffoldProvider(
+            scaffold: personalVoiceScaffoldProvider(for: controller)
+        )
+    }
+
+    nonisolated static func isReplyLabCaptureEnabled(settings: TildeSettings = TildeSettings()) -> Bool {
+        ReplyLabStore.isCaptureAllowed(settings: settings)
+    }
 
     // Phrase continuations go to the llama/Gemma engine. Mid-word completion
     // belongs only to the keyboard's system spell-checker path.
@@ -214,6 +220,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         replyLabOutcomeRecorder: launchMode == .production
             ? Self.replyLabOutcomeRecorder
             : nil,
+        replyLabGate: launchMode == .production
+            ? Self.replyLabGate
+            : nil,
         cloudPauseGate: launchMode == .production
             ? Self.cloudPauseGate
             : nil,
@@ -223,11 +232,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     )
 
     @Sendable private nonisolated static func replyLabServedRecorder(_ record: ReplyLabServedRecord) async {
-        await replyLabStore.recordServed(record)
+        await ReplyLabStore.shared.recordServed(record)
     }
 
     @Sendable private nonisolated static func replyLabOutcomeRecorder(_ event: ReplyOutcomeEvent) async {
-        await replyLabStore.recordOutcome(event)
+        await ReplyLabStore.shared.recordOutcome(event)
+    }
+
+    private nonisolated static func replyLabGate() -> Bool {
+        Self.isReplyLabCaptureEnabled()
     }
 
     private nonisolated static func cloudPauseGate() -> Bool {
@@ -238,38 +251,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         TildeSettings().cloudPauseBackend
     }
 
+    /// Maps each Antigravity backend choice to its confirmed ACP model id, or
+    /// `nil` for non-Antigravity backends (Codex).
+    nonisolated static func antigravityModelIdentifier(
+        for choice: CloudPauseBackendChoice
+    ) -> String? {
+        switch choice {
+        case .antigravityHydrogen:
+            return AntigravityCloudPauseClient.hydrogenModel
+        case .antigravityNeon:
+            return AntigravityCloudPauseClient.defaultModel
+        case .antigravityFlash:
+            return AntigravityCloudPauseClient.flashModel
+        case .antigravitySonnet:
+            return AntigravityCloudPauseClient.sonnetModel
+        case .codexSol:
+            return nil
+        }
+    }
+
     private nonisolated static func makeCloudPauseClient(
         for choice: CloudPauseBackendChoice
     ) -> any CloudPauseCompletionServing {
         let clientEnabled: @Sendable () -> Bool = {
             Self.cloudPauseGate() && Self.cloudPauseBackend() == choice
         }
-        switch choice {
-        case .antigravityNeon:
+        if let modelId = Self.antigravityModelIdentifier(for: choice) {
             return AntigravityCloudPauseClient(
-                modelId: AntigravityCloudPauseClient.defaultModel,
-                isEnabledProvider: clientEnabled
-            )
-        case .antigravityHydrogen:
-            return AntigravityCloudPauseClient(
-                modelId: AntigravityCloudPauseClient.hydrogenModel,
-                isEnabledProvider: clientEnabled
-            )
-        case .antigravityFlash:
-            return AntigravityCloudPauseClient(
-                modelId: AntigravityCloudPauseClient.flashModel,
-                isEnabledProvider: clientEnabled
-            )
-        case .antigravitySonnet:
-            return AntigravityCloudPauseClient(
-                modelId: AntigravityCloudPauseClient.sonnetModel,
-                isEnabledProvider: clientEnabled
-            )
-        case .codexSol:
-            return CodexCloudPauseClient(
+                modelId: modelId,
                 isEnabledProvider: clientEnabled
             )
         }
+        return CodexCloudPauseClient(
+            isEnabledProvider: clientEnabled
+        )
     }
 
     private nonisolated static func cloudPauseProvider(
@@ -984,7 +999,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func deleteCloudPauseMemoryIndex() async {
-        ReplyLabStore.deleteAll()
+        _ = await ReplyLabStore.shared.deleteAll()
         if hasInitializedCloudPauseCoordinator {
             await cloudPauseCoordinator.deleteAllMemoryIndex()
         } else {

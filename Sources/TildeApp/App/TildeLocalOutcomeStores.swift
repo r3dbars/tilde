@@ -31,6 +31,7 @@ enum TildeLocalOutcomeStores {
     ) -> Int64 {
         fileSize(eventURL(homeDirectory: homeDirectory, profile: profile))
             + fileSize(diaryURL(homeDirectory: homeDirectory, profile: profile))
+            + ReplyLabStore.approximateBytes(homeDirectory: homeDirectory, profile: profile)
     }
 
     @discardableResult

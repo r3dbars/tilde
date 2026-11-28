@@ -335,20 +335,33 @@ public enum CloudPausePolicy {
             .joined(separator: " ")
     }
 
-    /// Window-title normalization for `titleDigest`. Strips parenthesized or
-    /// bracketed unread badge counts (such as `"(3)"` or `"[12]"`) and drops
-    /// standalone number-only tokens so unread badge clearing does not cause a
-    /// miss while distinct channel or thread names remain distinct.
+    /// Window-title normalization for `titleDigest`. Strips only badge forms:
+    /// parenthesized counts (`"(3)"`), bracketed counts (`"[12]"`), and at
+    /// most one leading standalone number token (such as `"3 Messages"`).
+    /// Keeps every other digit so distinct channels/rooms (`"#team-1"` vs
+    /// `"#team-2"`, `"Room 101"` vs `"Room 102"`) and phone-number titles
+    /// remain distinct. When a non-empty raw title would normalize to empty
+    /// after badge stripping (or has no letters, such as a phone number),
+    /// falls back to `normalizedSignatureText` of the raw title rather than
+    /// returning empty.
     static func normalizedTitleText(_ text: String) -> String {
-        let withoutBadges = text.replacingOccurrences(
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard trimmed.contains(where: \.isLetter) else {
+            return normalizedSignatureText(trimmed)
+        }
+        let withoutBracketedBadges = trimmed.replacingOccurrences(
             of: #"\(\s*\d+\+?\s*\)|\[\s*\d+\+?\s*\]"#,
             with: " ",
             options: .regularExpression
         )
-        return withoutBadges.lowercased()
-            .split { !$0.isLetter && !$0.isNumber }
-            .filter { !$0.allSatisfy(\.isNumber) }
-            .joined(separator: " ")
+        let withoutLeadingBadge = withoutBracketedBadges.replacingOccurrences(
+            of: #"^\s*\d+\+?(?=\s)"#,
+            with: "",
+            options: .regularExpression
+        )
+        let normalized = normalizedSignatureText(withoutLeadingBadge)
+        return normalized.isEmpty ? normalizedSignatureText(trimmed) : normalized
     }
 
     private static func sha256Hex(fields: [String]) -> String {

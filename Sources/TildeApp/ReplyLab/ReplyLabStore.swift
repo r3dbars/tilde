@@ -25,12 +25,25 @@ struct ReplyLabServedRecord: Sendable, Equatable {
 /// - Strictly OFF unless `ReplyLabCaptureEnabled` is on AND Cloud Pause
 ///   Thinker is on; when off, `record` writes nothing.
 /// - One owner-only (`0600`) JSON Lines file under the app's Application
-///   Support directory; never synced, never sent anywhere.
+///   Support directory (capped at 50 MB); never synced, never sent anywhere.
 /// - Wiped by Delete Learning Data (`TildeLocalOutcomeStores.deleteAll`) and
-///   by Screen Memory's delete-everything.
+///   by the Cloud Pause memory-index delete.
 /// - Never written to diagnostics.
 actor ReplyLabStore {
     static let fileName = "reply-lab.jsonl"
+    /// Hard cap on the local answer-key file. Once appending the next line
+    /// would exceed this limit, new lines are dropped while keeping existing
+    /// data intact.
+    static let defaultMaximumFileBytes: Int64 = 50 * 1_024 * 1_024
+
+    /// Process-wide store used by the app so writes and deletes serialize cleanly.
+    static let shared = ReplyLabStore(isEnabled: {
+        ReplyLabStore.isCaptureAllowed(settings: TildeSettings())
+    })
+
+    nonisolated static func isCaptureAllowed(settings: TildeSettings) -> Bool {
+        settings.replyLabCaptureEnabled && settings.cloudPauseThinkerEnabled
+    }
 
     static func fileURL(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -43,22 +56,106 @@ actor ReplyLabStore {
             .appendingPathComponent(fileName)
     }
 
+    /// Serializes file writes against synchronous `deleteAll` calls and tracks
+    /// a monotonic delete generation per canonical file path so an in-flight
+    /// write captured before Delete Learning Data can never recreate the file.
+    private final class FileCoordinator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var generations: [String: UInt64] = [:]
+
+        private func key(for url: URL) -> String {
+            // Pure lexical normalization (no filesystem calls) so the key
+            // stays identical whether the file currently exists or was deleted.
+            let path = url.standardized.path
+            for prefix in ["/private/tmp", "/private/var", "/private/etc"] {
+                if path == prefix || path.hasPrefix(prefix + "/") {
+                    return String(path.dropFirst("/private".count))
+                }
+            }
+            return path
+        }
+
+        func currentGeneration(for url: URL) -> UInt64 {
+            lock.withLock { generations[key(for: url)] ?? 0 }
+        }
+
+        func delete(at url: URL) -> Bool {
+            lock.withLock {
+                let pathKey = key(for: url)
+                generations[pathKey] = (generations[pathKey] ?? 0) &+ 1
+                guard FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path) else {
+                    return true
+                }
+                guard FileManager.default.fileExists(atPath: url.path) else { return true }
+                return SecureLocalStorage.removeOwnerOnlyFile(at: url)
+            }
+        }
+
+        func append(
+            _ payload: Data,
+            to url: URL,
+            maximumFileBytes: Int64,
+            expectedGeneration: UInt64?
+        ) {
+            lock.withLock {
+                let pathKey = key(for: url)
+                if let expectedGeneration, expectedGeneration != (generations[pathKey] ?? 0) {
+                    return
+                }
+                let currentSize = ReplyLabStore.regularFileSize(at: url)
+                guard currentSize < maximumFileBytes,
+                      Int64(payload.count) <= maximumFileBytes - currentSize else {
+                    return
+                }
+                guard SecureLocalStorage.ensureOwnerOnlyDirectory(at: url.deletingLastPathComponent()),
+                      let handle = SecureLocalStorage.openFileForAppending(at: url) else {
+                    return
+                }
+                defer { try? handle.close() }
+                var info = stat()
+                if fstat(handle.fileDescriptor, &info) == 0 {
+                    let openSize = Int64(info.st_size)
+                    guard openSize < maximumFileBytes,
+                          Int64(payload.count) <= maximumFileBytes - openSize else {
+                        return
+                    }
+                }
+                try? handle.write(contentsOf: payload)
+            }
+        }
+    }
+
+    private static let coordinator = FileCoordinator()
+
+    nonisolated static func currentGeneration(for url: URL = ReplyLabStore.fileURL()) -> UInt64 {
+        coordinator.currentGeneration(for: url)
+    }
+
+    private static func regularFileSize(at url: URL) -> Int64 {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard values?.isRegularFile == true else { return 0 }
+        return Int64(values?.fileSize ?? 0)
+    }
+
     private let fileURL: URL
     private let isEnabled: @Sendable () -> Bool
+    private let maximumFileBytes: Int64
     private let now: @Sendable () -> Date
     private let timestampFormatter = ISO8601DateFormatter()
 
     init(
         fileURL: URL = ReplyLabStore.fileURL(),
         isEnabled: @escaping @Sendable () -> Bool,
+        maximumFileBytes: Int64 = ReplyLabStore.defaultMaximumFileBytes,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.fileURL = fileURL
         self.isEnabled = isEnabled
+        self.maximumFileBytes = max(0, maximumFileBytes)
         self.now = now
     }
 
-    func recordServed(_ record: ReplyLabServedRecord) {
+    func recordServed(_ record: ReplyLabServedRecord, expectedGeneration: UInt64? = nil) {
         var line: [String: Any] = [
             "type": "served",
             "replyID": record.replyID,
@@ -78,10 +175,10 @@ actor ReplyLabStore {
             if let title = scene.windowTitle { sceneObject["title"] = title }
             line["scene"] = sceneObject
         }
-        append(line)
+        append(line, expectedGeneration: expectedGeneration)
     }
 
-    func recordOutcome(_ event: ReplyOutcomeEvent) {
+    func recordOutcome(_ event: ReplyOutcomeEvent, expectedGeneration: UInt64? = nil) {
         guard event.isValid else { return }
         var line: [String: Any] = [
             "type": "outcome",
@@ -94,21 +191,29 @@ actor ReplyLabStore {
             // applies, so a pasted secret never reaches the answer key.
             line["sentText"] = SecretRules.scrub(sent, config: .forPersistence).clean
         }
-        append(line)
+        append(line, expectedGeneration: expectedGeneration)
     }
 
-    private func append(_ object: [String: Any]) {
+    /// Actor-serialized deletion for this store's file.
+    @discardableResult
+    func deleteAll() -> Bool {
+        Self.coordinator.delete(at: fileURL)
+    }
+
+    private func append(_ object: [String: Any], expectedGeneration: UInt64?) {
         guard isEnabled() else { return }
         var stamped = object
         stamped["ts"] = timestampFormatter.string(from: now())
         guard JSONSerialization.isValidJSONObject(stamped),
-              let data = try? JSONSerialization.data(withJSONObject: stamped, options: [.sortedKeys]),
-              SecureLocalStorage.ensureOwnerOnlyDirectory(at: fileURL.deletingLastPathComponent()),
-              let handle = SecureLocalStorage.openFileForAppending(at: fileURL) else {
+              let data = try? JSONSerialization.data(withJSONObject: stamped, options: [.sortedKeys]) else {
             return
         }
-        defer { try? handle.close() }
-        try? handle.write(contentsOf: data + Data([0x0A]))
+        Self.coordinator.append(
+            data + Data([0x0A]),
+            to: fileURL,
+            maximumFileBytes: maximumFileBytes,
+            expectedGeneration: expectedGeneration
+        )
     }
 
     /// Removes the answer key. Safe to call when nothing was ever written.
@@ -117,18 +222,13 @@ actor ReplyLabStore {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         profile: TildeProductProfile = .current
     ) -> Bool {
-        let url = fileURL(homeDirectory: homeDirectory, profile: profile)
-        guard FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path) else { return true }
-        guard FileManager.default.fileExists(atPath: url.path) else { return true }
-        return SecureLocalStorage.removeOwnerOnlyFile(at: url)
+        coordinator.delete(at: fileURL(homeDirectory: homeDirectory, profile: profile))
     }
 
     nonisolated static func approximateBytes(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         profile: TildeProductProfile = .current
     ) -> Int64 {
-        let url = fileURL(homeDirectory: homeDirectory, profile: profile)
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)??.int64Value
-        return size ?? 0
+        regularFileSize(at: fileURL(homeDirectory: homeDirectory, profile: profile))
     }
 }

@@ -232,6 +232,119 @@ struct GhostInputControllerTests {
             now: pauseStarted
         ))
     }
+
+    @Test("Reply Lab send clear-detection fires only when field clears or is replaced by much shorter unrelated text")
+    func replyLabClearDetection() {
+        let draft = "Sounds good, I can meet you at 10 tomorrow morning"
+
+        // Cleared field (empty or whitespace-only) yields send.
+        #expect(GhostInputController.didFieldClearAfterCommit(
+            snapshot: draft,
+            postCommitContext: ""
+        ))
+        #expect(GhostInputController.didFieldClearAfterCommit(
+            snapshot: draft,
+            postCommitContext: "   \n\t "
+        ))
+
+        // Unchanged, newline appended, or additional text yields no send.
+        #expect(!GhostInputController.didFieldClearAfterCommit(
+            snapshot: draft,
+            postCommitContext: draft
+        ))
+        #expect(!GhostInputController.didFieldClearAfterCommit(
+            snapshot: draft,
+            postCommitContext: draft + "\n"
+        ))
+        #expect(!GhostInputController.didFieldClearAfterCommit(
+            snapshot: draft,
+            postCommitContext: draft + "\nAlso let me check the agenda."
+        ))
+
+        // Shrink caused by an unrelated edit while keeping a prefix of the snapshot yields no send.
+        #expect(!GhostInputController.didFieldClearAfterCommit(
+            snapshot: draft,
+            postCommitContext: "Sounds good"
+        ))
+        #expect(!GhostInputController.didFieldClearAfterCommit(
+            snapshot: draft,
+            postCommitContext: "Sounds good, I can"
+        ))
+
+        // Replaced by much shorter unrelated text yields send.
+        #expect(GhostInputController.didFieldClearAfterCommit(
+            snapshot: draft,
+            postCommitContext: "ok"
+        ))
+
+        // Empty snapshot never yields send.
+        #expect(!GhostInputController.didFieldClearAfterCommit(
+            snapshot: "   ",
+            postCommitContext: ""
+        ))
+    }
+
+    @Test("Active cloud reply field matching rejects owner/caret/bundle changes on the same controller")
+    func activeCloudReplyFieldMatching() {
+        let owner = GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 24)
+        #expect(GhostInputController.matchesActiveCloudReplyField(
+            replyBundle: "com.example.chat",
+            expectedOwner: owner,
+            currentOwner: owner
+        ))
+        // Different caret in the same app (e.g. another channel or input box) fails closed.
+        #expect(!GhostInputController.matchesActiveCloudReplyField(
+            replyBundle: "com.example.chat",
+            expectedOwner: owner,
+            currentOwner: GhostInputController.FallbackOwner(bundle: "com.example.chat", caret: 0)
+        ))
+        // Different app bundle fails closed.
+        #expect(!GhostInputController.matchesActiveCloudReplyField(
+            replyBundle: "com.example.chat",
+            expectedOwner: owner,
+            currentOwner: GhostInputController.FallbackOwner(bundle: "com.apple.Notes", caret: 24)
+        ))
+        // Missing expected or current owner fails closed.
+        #expect(!GhostInputController.matchesActiveCloudReplyField(
+            replyBundle: "com.example.chat",
+            expectedOwner: nil,
+            currentOwner: owner
+        ))
+        #expect(!GhostInputController.matchesActiveCloudReplyField(
+            replyBundle: "com.example.chat",
+            expectedOwner: owner,
+            currentOwner: nil
+        ))
+        #expect(!GhostInputController.matchesActiveCloudReplyField(
+            replyBundle: "",
+            expectedOwner: GhostInputController.FallbackOwner(bundle: "", caret: 0),
+            currentOwner: GhostInputController.FallbackOwner(bundle: "", caret: 0)
+        ))
+    }
+
+    @Test("ServedInteractionPolicy adopts replyLabEnabled (defaulting off for older apps) and gates outcome reporting")
+    func replyLabEnabledAdoptionAndOutcomeGate() throws {
+        var served = ServedInteractionPolicy(default: .conservative)
+        #expect(!served.replyLabEnabled)
+
+        // Older app omitting `replyLabEnabled` keeps it off.
+        let legacyJSON = #"{"outcome":"recorded","cloudPauseEnabled":true}"#
+        let legacyResponse = try JSONDecoder().decode(GhostBrainResponse.self, from: Data(legacyJSON.utf8))
+        #expect(legacyResponse.replyLabEnabled == nil)
+        served.adopt(legacyResponse)
+        #expect(served.cloudPauseEnabled)
+        #expect(!served.replyLabEnabled)
+
+        // App explicitly advertising Reply Lab ON enables it; OFF turns it back off.
+        served.adopt(GhostBrainResponse.recorded.stamped(cloudPauseEnabled: true, replyLabEnabled: true))
+        #expect(served.replyLabEnabled)
+        served.adopt(GhostBrainResponse.recorded.stamped(cloudPauseEnabled: true, replyLabEnabled: false))
+        #expect(!served.replyLabEnabled)
+
+        #expect(GhostInputController.shouldReportCloudReplyOutcome(replyLabEnabled: true, isSecureInput: false))
+        #expect(!GhostInputController.shouldReportCloudReplyOutcome(replyLabEnabled: false, isSecureInput: false))
+        #expect(!GhostInputController.shouldReportCloudReplyOutcome(replyLabEnabled: true, isSecureInput: true))
+    }
 }
 
 private final class FakeIMKTextInputClient: NSObject, IMKTextInput {

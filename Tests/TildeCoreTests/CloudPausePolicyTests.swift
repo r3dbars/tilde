@@ -940,4 +940,63 @@ struct CloudPausePolicyTests {
         #expect(!otherApp.isSameThreadForPrefetch(signature))
         #expect(!newMessage.isSameThreadForPrefetch(signature))
     }
+
+    @Test("Title normalization strips only badge forms and preserves numbered channels, rooms, and phone numbers")
+    func titleNormalizationPreservesDigitsAndPhoneNumbers() throws {
+        let app = "com.tinyspeck.slackmacgap"
+        let turns = [
+            ScreenScene.ConversationTurn(speaker: .selfSpeaker, text: "Checking now"),
+            ScreenScene.ConversationTurn(speaker: .other, text: "Are we ready to go?"),
+        ]
+        func sig(_ title: String?, turns customTurns: [ScreenScene.ConversationTurn] = turns) throws -> CloudPausePolicy.EmptyCursorThreadSignature {
+            try #require(CloudPausePolicy.emptyCursorThreadSignature(
+                appBundleIdentifier: app,
+                scene: ScreenScene.Scene(
+                    mode: .replying,
+                    conversationTurns: customTurns,
+                    referenceSnippets: [],
+                    windowTitle: title
+                )
+            ))
+        }
+
+        // Badge forms still normalize away cleanly.
+        #expect(try sig("Slack - (3) #infra-deploy").titleDigest == sig("Slack - #infra-deploy").titleDigest)
+        #expect(try sig("Slack - [12] #infra-deploy").titleDigest == sig("Slack - #infra-deploy").titleDigest)
+        #expect(try sig("3 Messages").titleDigest == sig("Messages").titleDigest)
+
+        // Numbered channels and rooms stay distinct.
+        let team1 = try sig("Slack - #team-1")
+        let team2 = try sig("Slack - #team-2")
+        #expect(team1.titleDigest != team2.titleDigest)
+        #expect(!team1.matches(team2))
+
+        let room101 = try sig("Room 101")
+        let room102 = try sig("Room 102")
+        #expect(room101.titleDigest != room102.titleDigest)
+        #expect(!room101.matches(room102))
+
+        // Phone-number titles never normalize to nil, differ across numbers
+        // (including area-code-only differences), and never match title-less captures.
+        let singleTurn = [ScreenScene.ConversationTurn(speaker: .other, text: "Are we ready to go?")]
+        let phoneA = try sig("+1 (555) 123-4567", turns: singleTurn)
+        let phoneB = try sig("+1 (555) 987-6543", turns: singleTurn)
+        let phoneC = try sig("+1 (415) 123-4567", turns: singleTurn)
+        let noTitle = try sig(nil, turns: singleTurn)
+        #expect(phoneA.titleDigest != nil)
+        #expect(phoneB.titleDigest != nil)
+        #expect(phoneC.titleDigest != nil)
+        #expect(phoneA.titleDigest != phoneB.titleDigest)
+        #expect(phoneA.titleDigest != phoneC.titleDigest)
+        #expect(!phoneA.matches(phoneB))
+        #expect(!phoneA.matches(phoneC))
+        #expect(!phoneA.matches(noTitle))
+        #expect(!noTitle.matches(phoneA))
+
+        // A non-empty title made solely of a badge form falls back to raw
+        // signature text rather than becoming nil.
+        let badgeOnly = try sig("(3)", turns: singleTurn)
+        #expect(badgeOnly.titleDigest != nil)
+        #expect(!badgeOnly.matches(noTitle))
+    }
 }

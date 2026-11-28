@@ -119,6 +119,8 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
 /// owner-approved, local-only Reply Lab answer key; never sent off-device.
 public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
+        /// The served cloud reply actually became visible on screen.
+        case shown
         /// Tab accepted the next word.
         case acceptedWord = "accepted-word"
         /// The tilde/backtick key accepted the whole visible reply.
@@ -132,6 +134,7 @@ public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
         case sent
     }
 
+    public static let maximumAcceptedCharacters = 2_000
     public static let maximumSentCharacters = 2_000
 
     public let replyID: String
@@ -146,13 +149,27 @@ public struct ReplyOutcomeEvent: Codable, Equatable, Sendable {
         self.sentText = sentText.map { String($0.suffix(Self.maximumSentCharacters)) }
     }
 
-    /// Wire validity: a UUID reply id, a non-negative accepted count, and
-    /// sent text only on `.sent`.
+    /// Wire validity: a UUID reply id, accepted count only on accept events
+    /// (0...2_000), and non-empty sent text required on `.sent` and forbidden
+    /// everywhere else.
     public var isValid: Bool {
         guard UUID(uuidString: replyID) != nil else { return false }
-        if let acceptedCharacters, acceptedCharacters < 0 { return false }
-        if sentText != nil, kind != .sent { return false }
-        if let sentText, sentText.count > Self.maximumSentCharacters { return false }
+        if let acceptedCharacters {
+            guard kind == .acceptedWord || kind == .acceptedAll,
+                  acceptedCharacters >= 0,
+                  acceptedCharacters <= Self.maximumAcceptedCharacters else {
+                return false
+            }
+        }
+        if kind == .sent {
+            guard let sentText,
+                  !sentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  sentText.count <= Self.maximumSentCharacters else {
+                return false
+            }
+        } else if sentText != nil {
+            return false
+        }
         return true
     }
 }
@@ -225,6 +242,11 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
     /// responses so the keyboard skips speculative Tier-2 socket handshakes
     /// completely when Cloud Pause is OFF. Absent from older apps (`nil`).
     public let cloudPauseEnabled: Bool?
+    /// Whether the app currently has Reply Lab capture active (both Reply Lab
+    /// capture and Cloud Pause are on). Stamped on responses so the keyboard
+    /// sends zero reply-outcome IPC when Reply Lab is OFF. Absent from older
+    /// apps (`nil`, treated as off).
+    public let replyLabEnabled: Bool?
 
     public init(
         outcome: Outcome,
@@ -239,7 +261,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         firstStableWordMilliseconds: Int? = nil,
         configurationDigest: String? = nil,
         interaction: InteractionPolicy? = nil,
-        cloudPauseEnabled: Bool? = nil
+        cloudPauseEnabled: Bool? = nil,
+        replyLabEnabled: Bool? = nil
     ) {
         self.outcome = outcome
         self.suggestion = suggestion
@@ -254,12 +277,13 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         self.configurationDigest = configurationDigest
         self.interaction = interaction
         self.cloudPauseEnabled = cloudPauseEnabled
+        self.replyLabEnabled = replyLabEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
         case outcome, suggestion, final, register, source
         case opportunityID, reason, generated, generatorMilliseconds, firstStableWordMilliseconds
-        case configurationDigest, interaction, cloudPauseEnabled
+        case configurationDigest, interaction, cloudPauseEnabled, replyLabEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -280,13 +304,15 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         // adopt; it must never cost the writer the suggestion on the same line.
         interaction = try? container.decodeIfPresent(InteractionPolicy.self, forKey: .interaction)
         cloudPauseEnabled = try? container.decodeIfPresent(Bool.self, forKey: .cloudPauseEnabled)
+        replyLabEnabled = try? container.decodeIfPresent(Bool.self, forKey: .replyLabEnabled)
     }
 
     /// The same line naming the configuration that produced it. Applied by
     /// the app to every line it writes.
     public func stamped(
         configuration: TildeEffectiveConfiguration,
-        cloudPauseEnabled: Bool? = nil
+        cloudPauseEnabled: Bool? = nil,
+        replyLabEnabled: Bool? = nil
     ) -> Self {
         Self(
             outcome: outcome,
@@ -301,12 +327,17 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
             firstStableWordMilliseconds: firstStableWordMilliseconds,
             configurationDigest: configuration.digestSHA256,
             interaction: configuration.interaction,
-            cloudPauseEnabled: cloudPauseEnabled ?? self.cloudPauseEnabled
+            cloudPauseEnabled: cloudPauseEnabled ?? self.cloudPauseEnabled,
+            replyLabEnabled: replyLabEnabled ?? self.replyLabEnabled
         )
     }
 
-    /// The same line stamped with whether Tier-2 Cloud Pause is active.
-    public func stamped(cloudPauseEnabled: Bool) -> Self {
+    /// The same line stamped with whether Tier-2 Cloud Pause (and optionally
+    /// Reply Lab capture) is active.
+    public func stamped(
+        cloudPauseEnabled: Bool,
+        replyLabEnabled: Bool? = nil
+    ) -> Self {
         Self(
             outcome: outcome,
             suggestion: suggestion,
@@ -320,7 +351,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
             firstStableWordMilliseconds: firstStableWordMilliseconds,
             configurationDigest: configurationDigest,
             interaction: interaction,
-            cloudPauseEnabled: cloudPauseEnabled
+            cloudPauseEnabled: cloudPauseEnabled,
+            replyLabEnabled: replyLabEnabled ?? self.replyLabEnabled
         )
     }
 
@@ -346,7 +378,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
             firstStableWordMilliseconds: firstStableWordMilliseconds,
             configurationDigest: configurationDigest,
             interaction: interaction,
-            cloudPauseEnabled: cloudPauseEnabled
+            cloudPauseEnabled: cloudPauseEnabled,
+            replyLabEnabled: replyLabEnabled
         )
     }
 

@@ -277,11 +277,17 @@ public struct ServedInteractionPolicy: Equatable, Sendable {
     /// so the keyboard never opens speculative Tier-2 sockets until the app
     /// explicitly advertises it on a response line.
     public private(set) var cloudPauseEnabled: Bool
+    /// Whether the app currently has Reply Lab capture active (Reply Lab
+    /// capture and Cloud Pause both on). Starts `false` and stays `false`
+    /// when an older app omits the field, so the keyboard sends zero
+    /// reply-outcome IPC when Reply Lab is off.
+    public private(set) var replyLabEnabled: Bool
 
     public init(default policy: InteractionPolicy) {
         self.policy = policy
         configurationDigest = nil
         cloudPauseEnabled = false
+        replyLabEnabled = false
     }
 
     /// Returns true when the policy changed.
@@ -292,6 +298,9 @@ public struct ServedInteractionPolicy: Equatable, Sendable {
         }
         if let enabled = response.cloudPauseEnabled {
             cloudPauseEnabled = enabled
+        }
+        if let enabled = response.replyLabEnabled {
+            replyLabEnabled = enabled
         }
         guard let served = response.interaction, served != policy else { return false }
         policy = served

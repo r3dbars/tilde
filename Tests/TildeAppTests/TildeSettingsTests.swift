@@ -145,6 +145,21 @@ struct TildeSettingsTests {
         #expect(CloudPauseBackendChoice.antigravitySonnet.displayName == "Claude Sonnet 5.5 (via Antigravity · Fastest)")
     }
 
+    @Test("Each CloudPauseBackendChoice maps to its confirmed Antigravity model id (or nil for Codex)")
+    func cloudPauseBackendModelMapping() {
+        let expected: [CloudPauseBackendChoice: String?] = [
+            .antigravityHydrogen: "gemini-4-hydrogen",
+            .antigravityNeon: "gemini-4-neon",
+            .antigravityFlash: "gemini-3.8-flash",
+            .antigravitySonnet: "claude-sonnet-5-5",
+            .codexSol: nil,
+        ]
+        #expect(Set(expected.keys) == Set(CloudPauseBackendChoice.allCases))
+        for choice in CloudPauseBackendChoice.allCases {
+            #expect(AppDelegate.antigravityModelIdentifier(for: choice) == expected[choice]!)
+        }
+    }
+
     @Test("Incremental OCR's toggle lands in the keyboard domain, off by default, explicitly settable either way")
     func incrementalOCRToggle() {
         let (settings, keyboard) = makeSettings()
