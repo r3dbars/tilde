@@ -3159,6 +3159,7 @@ struct GhostInputControllerInstructedReplyTests {
         // Waiting steps tick on the manual clock one interval at a time; the
         // frames inside one animation (arrival, brackets, pulses) run at once
         // unless a test hands them a clock of their own.
+        controller.showsInstructedReplyLandedCheck = false
         controller.instructedReplySpinnerIntervalNanoseconds = Self.spinnerNS
         if let feelClock {
             controller.feelSleepNanosecondsForTesting = { try await feelClock.sleep(nanoseconds: $0) }
@@ -5302,9 +5303,9 @@ struct GhostInputControllerInstructedReplyTests {
 
     private var tabKey: NSEvent { key("\t", keyCode: 48) }
     private var optionTabKey: NSEvent { key("\t", keyCode: 48, modifiers: [.option]) }
-    private var backtickKey: NSEvent { key("`", keyCode: 50) }
     private var backspaceKey: NSEvent { key("\u{7F}", keyCode: 51) }
     private var leftArrowKey: NSEvent { key("\u{F702}", keyCode: 123, modifiers: [.numericPad, .function]) }
+    private var backtickKey: NSEvent { key("`", keyCode: 50) }
 
     /// Types `text` one key at a time. Synchronous, so no other suite can
     /// adopt a different served configuration in between.
@@ -5525,7 +5526,7 @@ struct GhostInputControllerInstructedReplyTests {
             // Return arrives while the composition exists: it starts the job.
             #expect(h.controller.handle(returnKey, client: h.client))
             #expect(h.controller.isInstructedReplyWritingForTesting)
-            #expect(h.client.markedText == InstructedReplyFeel.warpFrames(host: .calm)[0].text)
+            #expect(h.client.markedText == InstructedReplyFeel.launchFrames(host: .calm)[0].text)
         }
     }
 
@@ -5834,7 +5835,6 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
-    @Test("While the flip label is up, ↑ and ↓ flip the takes; without it the arrows stay the host's")
     func arrowKeysFlipWhileLabelIsUp() async throws {
         let primary = "Thursday works, but I'll be a bit late!"
         let alternate = "Thursday's fine, I'll just be a little late."
@@ -5864,7 +5864,6 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
-    @Test("On calm hosts the flip's insert runs just after the key returns, never inside it")
     func calmHostFlipInsertsAfterKeyDown() async throws {
         let primary = "Thursday works, but I'll be a bit late!"
         let alternate = "Thursday's fine, I'll just be a little late."
@@ -5897,7 +5896,6 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
-    @Test("Take 1 lands with a ticket; take 2 is fetched after landing, then the flip label appears and ⌥Tab flips to it")
     func lateAlternateEnablesFlip() async throws {
         let primary = "Thursday works, but I'll be a bit late!"
         let alternate = "Thursday's fine, I'll just be a little late."
@@ -5937,7 +5935,6 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
-    @Test("⌥Tab flips a fresh two-take reply in one verified insert, with the label, its cues, and every guard")
     func optionTabFlip() async throws {
         let primary = "Thursday works, but I'll be a bit late!"
         let alternate = "Thursday's fine, I'll just be a little late."
@@ -6058,12 +6055,12 @@ struct GhostInputControllerInstructedReplyTests {
                 ).stamped(opportunityID: id, reason: .shown, generated: true))
             }, recorder: recorder)
             #expect(h.controller.handle(returnKey, client: h.client))
-            _ = await h.stages.waitFor { $0 == "flip-label" }
+            _ = await h.stages.waitFor { $0 == "inserted" }
             readopt()
             type(" @@ shorter", h)
             #expect(h.client.text == "Hey Maya, " + primary + " @@ shorter" + h.client.markedText)
             #expect(h.controller.handle(returnKey, client: h.client))
-            #expect(h.client.markedText == InstructedReplyFeel.refineLaunchFrame(host: .native).text)
+            #expect(h.client.markedText == InstructedReplyFeel.launchFrames(host: .native, refine: true)[0].text)
             #expect(h.controller.instructedReplyPhaseForTesting == .refining)
             await eventually("refine inserted") { h.stages.stages.filter { $0 == "inserted" }.count == 2 }
             readopt()
@@ -6402,7 +6399,8 @@ struct GhostInputControllerInstructedReplyTests {
             // Return asks the app to stop and send; nothing is written yet.
             #expect(h.controller.handle(returnKey, client: h.client))
             #expect(voice.finishedSessionIDs == [sessionID])
-            #expect(h.client.markedText.contains("✦"))
+            #expect(h.client.markedText.hasPrefix("  " + InstructedReplyFeel.voiceLines([]).text))
+            #expect(!h.client.markedText.contains("⏎"))
             #expect(recorder.calls.isEmpty)
 
             let transcript = "so um he wants thursday, I can't, offer next week and say the draft is almost done"
@@ -6511,17 +6509,15 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
-    @Test("Listening frames: level bars, everything heard, a countdown only in the last 30 s, hold vs hands-free, and a calm-host underline")
+    @Test("Listening frames: three lines, everything heard, a countdown only in the last 30 s, hold vs hands-free, and a calm-host underline")
     func listeningFrames() {
-        let flat = InstructedReplyFeel.levelBars([], elapsedMilliseconds: nil).map(\.text).joined()
-        #expect(flat == ["▁", "▁", "▁", "▁", "▁"].joined(separator: "\u{2009}"))
+        let quiet = InstructedReplyFeel.voiceLines([]).text
         let early = InstructedReplyFeel.listeningFrame(tail: "", elapsedMilliseconds: 1_000, host: .native)
-        #expect(early.text.hasSuffix(" listening… talk, then ⏎  ⏎"))
-        #expect(!early.text.contains("●"))
+        #expect(early.text == "  " + quiet + " listening… talk, then ⏎  ⏎")
         let held = InstructedReplyFeel.listeningFrame(tail: "", elapsedMilliseconds: 0, host: .native, mode: .hold)
-        #expect(held.text == "  " + flat + " listening…")
+        #expect(held.text == "  " + quiet + " listening…")
         let words = InstructedReplyFeel.listeningFrame(tail: "tell him thursday", elapsedMilliseconds: 10_000, levels: [8, 4, 1], host: .native, mode: .hold)
-        #expect(words.text == "  ▁\u{2009}▄\u{2009}█\u{2009}▄\u{2009}▁ tell him thursday")
+        #expect(words.text == "  l\u{200A}|\u{200A}ı tell him thursday")
         let late = InstructedReplyFeel.listeningFrame(tail: "ok", elapsedMilliseconds: 275_500, levels: [8], host: .native)
         #expect(late.text.hasSuffix(" 0:25 ok  ⏎"))
         // Everything heard shows; nothing is cut.
@@ -6530,35 +6526,12 @@ struct GhostInputControllerInstructedReplyTests {
         #expect(long.text.hasSuffix(said.trimmingCharacters(in: .whitespaces)))
         #expect(!long.text.contains("…"))
         let calm = InstructedReplyFeel.listeningFrame(tail: "hi", elapsedMilliseconds: 0, levels: [8, 4, 1], host: .calm)
-        #expect(calm.runs.allSatisfy { $0.underline == .dotted || $0.underline == .thick })
-        // Chromium shows only underline color: each bar's thick underline
-        // carries its heat color.
-        let calmBars = calm.runs.filter { $0.underline == .thick }
-        #expect(calmBars.count == InstructedReplyFeel.levelBarCount)
-        #expect(calmBars.map(\.underlineRole) == [.success, .accent, .error, .accent, .success])
+        #expect(calm.runs.allSatisfy { $0.underline == .dotted })
         #expect(calm.text == InstructedReplyFeel.listeningFrame(tail: "hi", elapsedMilliseconds: 0, levels: [8, 4, 1], host: .native).text)
         #expect(InstructedReplyFeel.listeningStartFrame(host: .native).cue == .arm)
-        #expect(InstructedReplyFeel.listeningFinishingFrame(tail: "ok", host: .native).text.hasSuffix(" ok  ✦"))
-    }
-
-    @Test("Level bars: five mirrored bars, eight heights, warmer and brighter when louder, and a drifting bump while quiet")
-    func levelBarsShape() {
-        let bars = InstructedReplyFeel.levelBars([8, 5, 2], elapsedMilliseconds: 0)
-            .filter { $0.text != "\u{2009}" }
-        #expect(bars.map(\.text) == ["▂", "▅", "█", "▅", "▂"])
-        #expect(bars[2].alpha == 1)
-        #expect(bars[0].alpha < bars[1].alpha)
-        // Heat: each bar warms with its height, rose only at the peak.
-        #expect(bars.map(\.role) == [.spinner, .accent, .error, .accent, .spinner])
-        #expect((1...8).map(InstructedReplyFeel.heatRole) == [.success, .spinner, .spinner, .accent, .accent, .warpMagenta, .warpMagenta, .error])
-        #expect(InstructedReplyFeel.levelBars([], elapsedMilliseconds: 0).filter { $0.text != "\u{2009}" }.allSatisfy { $0.role == .success })
-        // Quiet: a baseline with one small bump that moves over time.
-        let quietA = InstructedReplyFeel.levelBars([0, 1, 0], elapsedMilliseconds: 120).map(\.text).joined()
-        let quietB = InstructedReplyFeel.levelBars([0, 1, 0], elapsedMilliseconds: 360).map(\.text).joined()
-        #expect(quietA.contains("▂"))
-        #expect(quietA != quietB)
-        #expect(!InstructedReplyFeel.levelBars([], elapsedMilliseconds: nil).map(\.text).joined().contains("▂"))
-        // The room stays at the baseline; ordinary speech reaches the top.
+        let finishing = InstructedReplyFeel.listeningFinishingFrame(tail: "ok", host: .native)
+        #expect(finishing.text == "  " + quiet + " ok")
+        // The level scale: the room stays at the baseline; ordinary speech reaches the top.
         #expect(VoiceInstructionPolicy.level(forRMS: 0) == 0)
         #expect(VoiceInstructionPolicy.level(forRMS: 0.002) == 0)
         #expect(VoiceInstructionPolicy.level(forRMS: 0.01) == 5)
@@ -6636,7 +6609,7 @@ struct GhostInputControllerInstructedReplyTests {
             clock.now += 0.03
             #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
             voice.send(.listening(tail: "tell her thursday", elapsedMilliseconds: 900, levels: [8, 4, 1]))
-            await eventually("level bars") { h.client.markedText.contains("█\u{2009}▄\u{2009}▁ tell her thursday") }
+            await eventually("voice lines") { h.client.markedText.contains("l\u{200A}|\u{200A}ı tell her thursday") }
             readoptVoice()
             #expect(!h.client.markedText.contains("⏎"))
             #expect(voice.finishedSessionIDs.isEmpty)
@@ -6646,7 +6619,8 @@ struct GhostInputControllerInstructedReplyTests {
             voice.send(.listening(tail: "tell her thursday works", elapsedMilliseconds: 1_400, levels: [2]))
             await eventually("finish") { voice.finishedSessionIDs == [sessionID] }
             readoptVoice()
-            #expect(h.client.markedText.contains("✦"))
+            #expect(h.client.markedText.hasPrefix("  " + InstructedReplyFeel.voiceLines([]).text))
+            #expect(!h.client.markedText.contains("⏎"))
 
             let transcript = "tell her thursday works but not before two"
             voice.release(with: GhostBrainResponse.voiceTranscript(transcript, elapsedMilliseconds: 3_000)
@@ -6826,6 +6800,234 @@ struct GhostInputControllerInstructedReplyTests {
             #expect(real.instructionIsSpoken == ahead.instructionIsSpoken)
             #expect(real.replyID != ahead.replyID)
         }
+    }
+
+    @Test("Chrome-like host: a typing pause in an @@ instruction never lets autocomplete replace the runway, and Return still starts the reply")
+    func calmHostPauseKeepsRunwayAndReturn() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let speculations = InstructedCallRecorder()
+            let ghostCalls = InstructedCallRecorder()
+            let h = makeHarness(text: "", bundle: "com.google.Chrome", recorder: recorder)
+            h.controller.speculationSleepForTesting = { _ in }
+            h.controller.onInstructedReplySpeculationForTesting = { speculations.record($0) }
+            h.controller.localCompletionForTesting = { context, _, _, _, _, _ in
+                ghostCalls.record(GhostInputController.InstructedReplyTestRequest(
+                    draft: context, instruction: "", refineText: nil, app: "", replyID: "", streamResponses: false
+                ))
+                return GhostBrainResponse.suggestion(" sure", register: .chat, source: .baseModel)
+            }
+            type(Self.calmPauseTyped, h)
+            readoptVoice()
+            // The writer pauses: speculation and any pending suggestion work fire.
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            readoptVoice()
+            #expect(speculations.calls.count == 1)
+            #expect(ghostCalls.calls.isEmpty)
+            let runway = InstructedReplyFeel.runwayRestFrame(host: .calm).text
+            #expect(h.client.markedText == runway)
+            // Return is caught by Tilde and starts the reply.
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await eventually("reply requested") { recorder.calls.count == 1 }
+            readoptVoice()
+            #expect(recorder.calls.first?.instruction == Self.calmPauseInstruction)
+        }
+    }
+
+    @Test("Chrome-like host: a suggestion that arrives mid-command never covers the @@ runway; Return still starts the reply")
+    func calmHostSuggestionNeverCoversRunway() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let h = makeHarness(text: "", bundle: "com.google.Chrome", recorder: recorder)
+            type("@@ tell her thursday works", h)
+            readoptVoice()
+            let runway = InstructedReplyFeel.runwayRestFrame(host: .calm).text
+            #expect(h.client.markedText == runway)
+            // A suggestion lands (as one did live) while the command is typed.
+            h.controller.presentGhostForTesting(" for me", client: h.client)
+            #expect(!h.controller.isGhostVisibleForTesting)
+            #expect(h.client.markedText == runway)
+            // Typing on keeps the runway, and Return is caught.
+            type(" but not before two", h)
+            readoptVoice()
+            #expect(h.client.markedText == runway)
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await eventually("reply requested") { recorder.calls.count == 1 }
+            readoptVoice()
+            #expect(recorder.calls.first?.instruction == "tell her thursday works but not before two")
+        }
+    }
+
+    static let calmPauseInstruction = "I am trying this right now, help me tell this system what I think of it?"
+    static let calmPauseTyped = "@@" + calmPauseInstruction
+
+    // MARK: - Space in an empty box summons @@
+
+    @Test("Space in an empty box: Tilde types the pencil; a tap arms the command, and typing + Return writes the reply")
+    func spaceSummonsTapThenType() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let voice = VoiceListenGate()
+            let h = makeHarness(text: "", recorder: recorder)
+            attachVoice(h, voice)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect((h.client.text ?? "").hasPrefix("✎"))
+            #expect(h.stages.stages.contains("summon"))
+            #expect(h.client.markedText == InstructedReplyFeel.armedHintFrame(host: .native, cloudPauseEnabled: true, voiceEnabled: true).text)
+            // Letting go quickly is a tap: command mode.
+            #expect(h.controller.handle(spaceEvent(.keyUp), client: h.client))
+            #expect((h.client.text ?? "").hasPrefix("✎ "))
+            type("tell her thursday works", h)
+            readoptVoice()
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await eventually("reply requested") { recorder.calls.count == 1 }
+            readoptVoice()
+            let call = try #require(recorder.calls.first)
+            #expect(call.instruction == "tell her thursday works")
+            #expect(call.draft == "")
+            #expect(voice.listenCount == 0)
+        }
+    }
+
+    @Test("Space held in an empty box: Tilde types the pencil and listens")
+    func spaceSummonsHoldTalks() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let h = makeHarness(text: "")
+            attachVoice(h, voice)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            #expect(h.controller.isVoiceListeningForTesting)
+            #expect(h.stages.stages.contains("listening-hold"))
+            #expect((h.client.text ?? "").hasPrefix("✎"))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            await voice.waitForCancel()
+            readoptVoice()
+        }
+    }
+
+    @Test("Space in an empty box with Talk to @@ off arms the command at once; one Backspace takes it all back")
+    func spaceSummonsWithoutVoiceAndBackspaceUndoes() async throws {
+        try await withCloudPause {
+            let h = makeHarness(text: "")
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect((h.client.text ?? "").hasPrefix("✎ "))
+            #expect(h.client.markedText == InstructedReplyFeel.armedHintFrame(host: .native, cloudPauseEnabled: true).text)
+            #expect(h.controller.handle(backspaceKey, client: h.client))
+            #expect(h.client.text == "")
+            #expect(h.client.markedText.isEmpty)
+            #expect(h.stages.stages.contains("summon-removed"))
+            // A second Backspace is the host's own.
+            #expect(!h.controller.handle(backspaceKey, client: h.client))
+        }
+    }
+
+    @Test("Space never summons in a box with text, with Cloud Pause off, or in code editors and terminals")
+    func spaceSummonsOnlyWhereItShould() async throws {
+        try await withCloudPause {
+            let typed = makeHarness(text: "")
+            type("Hey", typed)
+            _ = typed.controller.handle(spaceEvent(.keyDown), client: typed.client)
+            #expect(!(typed.client.text ?? "").contains("@@"))
+            #expect(!typed.stages.stages.contains("summon"))
+
+            let editor = makeHarness(text: "", bundle: "com.apple.dt.Xcode")
+            _ = editor.controller.handle(spaceEvent(.keyDown), client: editor.client)
+            #expect(!(editor.client.text ?? "").contains("@@"))
+            #expect(!editor.stages.stages.contains("summon"))
+        }
+        try await withCloudPause(false) {
+            let off = makeHarness(text: "")
+            _ = off.controller.handle(spaceEvent(.keyDown), client: off.client)
+            #expect(!(off.client.text ?? "").contains("@@"))
+        }
+        #expect(InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: "com.apple.MobileSMS"))
+        #expect(InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: "com.tinyspeck.slackmacgap"))
+        #expect(!InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: "com.jetbrains.intellij"))
+        #expect(!InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: "com.apple.Terminal"))
+        #expect(!InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: ""))
+    }
+
+    @Test("Chrome-like host: Space in an empty box summons, the runway follows the typing, and Return starts the reply")
+    func spaceSummonsOnCalmHost() async throws {
+        try await withCloudPause {
+            let recorder = InstructedCallRecorder()
+            let h = makeHarness(text: "", bundle: "com.google.Chrome", recorder: recorder)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect((h.client.text ?? "").hasPrefix("✎ "))
+            type("say thursday works for me", h)
+            #expect(h.client.markedText == InstructedReplyFeel.runwayRestFrame(host: .calm).text)
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await eventually("reply requested") { recorder.calls.count == 1 }
+            #expect(recorder.calls.first?.instruction == "say thursday works for me")
+        }
+    }
+
+    @Test("After a reply lands, a check follows it, fades, and removes itself; it is never part of the message")
+    func landedCheckFadesAndClears() async throws {
+        try await withCloudPause {
+            let feel = ManualSleepClock()
+            let h = makeHarness(feelClock: feel)
+            h.controller.showsInstructedReplyLandedCheck = true
+            #expect(h.controller.handle(returnKey, client: h.client))
+            // The tinted arrival frame holds for a beat, then the reply lands.
+            await feel.waitForSleeps(count: 1)
+            readopt()
+            #expect(h.client.markedText.hasSuffix("Thursday works, but I'll be a bit late!"))
+            #expect(feel.fireNext() != nil)
+            _ = await h.stages.waitFor { $0 == "landed-check" }
+            readopt()
+            #expect(h.client.markedText == " ✓")
+            #expect(h.client.text == "Hey Maya, Thursday works, but I'll be a bit late! ✓")
+            // It dims twice and then clears itself.
+            for _ in 0..<3 {
+                await feel.waitForSleeps(count: 1)
+                readopt()
+                #expect(feel.fireNext() != nil)
+            }
+            await eventually("check cleared") { h.client.markedText.isEmpty }
+            #expect(h.client.text == "Hey Maya, Thursday works, but I'll be a bit late!")
+            #expect(!h.client.insertTextCalls.contains { $0.contains("✓") })
+        }
+    }
+
+    @Test("A key pressed while the check is up clears it first; the check is never typed into the box")
+    func landedCheckClearsOnKey() async throws {
+        try await withCloudPause {
+            let feel = ManualSleepClock()
+            let h = makeHarness(feelClock: feel)
+            h.controller.showsInstructedReplyLandedCheck = true
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await feel.waitForSleeps(count: 1)
+            readopt()
+            #expect(feel.fireNext() != nil)
+            _ = await h.stages.waitFor { $0 == "landed-check" }
+            readopt()
+            _ = h.controller.handle(key("!", keyCode: 18), client: h.client)
+            #expect(!h.client.markedText.contains("✓"))
+            #expect(!(h.client.text ?? "").contains("✓"))
+        }
+    }
+
+    @Test("The pencil is a command marker: text after it is the instruction, and the reply replaces the whole command")
+    func pencilCommandParses() throws {
+        let command = try #require(GhostInputController.instructedReplyCommand(
+            textBeforeCaret: "✎ tell her thursday works",
+            caretLocation: 25
+        ))
+        #expect(command.instruction == "tell her thursday works")
+        #expect(command.draft == "")
+        #expect(command.commandRange == NSRange(location: 0, length: 25))
+        let pending = try #require(GhostInputController.pendingInstructedReplyCommand(textBeforeCaret: "✎", caretLocation: 1))
+        #expect(pending.instruction.isEmpty && pending.commandLocation == 0)
+        #expect(GhostInputController.pendingInstructedReplyCommandSuffix("✎ say") == "✎ say")
+        // A pencil mid-word is not a command; the typed @@ still works as a fallback.
+        #expect(GhostInputController.instructedReplyCommand(textBeforeCaret: "a✎ say yes", caretLocation: 10) == nil)
+        #expect(GhostInputController.instructedReplyCommand(textBeforeCaret: "@@ say yes", caretLocation: 10)?.instruction == "say yes")
+        #expect(GhostInputController.instructedReplyBody(ofCommand: "✎ say yes") == " say yes")
+        #expect(GhostInputController.instructedReplyBody(ofCommand: "@@ say yes") == " say yes")
     }
 
     @Test("Speculative @@: short instructions never speculate")

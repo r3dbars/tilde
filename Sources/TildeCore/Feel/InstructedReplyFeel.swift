@@ -10,8 +10,8 @@ public enum WritingPhase: String, Sendable, CaseIterable {
         case .starting: ""
         case .reading: "reading the thread"
         case .notes: "checking your notes"
-        case .drafting: "drafting"
-        case .stillDrafting: "still drafting"
+        case .drafting: "writing"
+        case .stillDrafting: "still writing"
         case .refining: "refining"
         }
     }
@@ -108,17 +108,11 @@ public enum InstructedReplyFeel {
         case handsFree
     }
 
-    /// Bars in the level meter, mirrored around the middle one.
-    public static let levelBarCount = 5
-    /// Thin space between bars so they read as separate bars.
-    static let levelBarGap = "\u{2009}"
-
-    /// One frame of the listening line shown after a bare `@@` while the
-    /// writer talks: the level meter (five bars, the voice's bands mirrored
-    /// out from the middle, rising with loudness), a countdown in the last 30
-    /// seconds, everything heard so far (it grows and wraps with the field
-    /// as the writer talks), and (hands-free) the Return glyph that sends
-    /// it. `tick` is unused and kept for callers.
+    /// One frame of the listening line shown after the pencil while the
+    /// writer talks: three small lines that bounce with the voice, a
+    /// countdown in the last 30 seconds, everything heard so far (it grows
+    /// and wraps with the field), and (hands-free) the Return glyph that
+    /// sends it. `tick` is unused and kept for callers.
     public static func listeningFrame(
         tail: String,
         elapsedMilliseconds: Int,
@@ -127,8 +121,7 @@ public enum InstructedReplyFeel {
         host: FeelHost,
         mode: ListeningMode = .handsFree
     ) -> FeelFrame {
-        var runs: [FeelRun] = [.plain("  ", .ghost)]
-        let bars = levelBars(levels, elapsedMilliseconds: elapsedMilliseconds)
+        var runs: [FeelRun] = [.plain("  ", .ghost), voiceLines(levels)]
         let remaining = VoiceInstructionPolicy.maximumListeningMilliseconds - max(0, elapsedMilliseconds)
         if remaining <= VoiceInstructionPolicy.countdownMilliseconds {
             let seconds = max(0, (remaining + 999) / 1_000)
@@ -146,20 +139,7 @@ public enum InstructedReplyFeel {
         if host == .calm {
             runs = runs.map { $0.underlined(.dotted) }
         }
-        runs.insert(contentsOf: calmable(bars, host), at: 1)
         return FeelFrame(runs: runs)
-    }
-
-    /// Chromium/Electron hosts ignore text color in a composition and show
-    /// only its underline color, so on calm hosts each bar carries a thick
-    /// underline in its own heat color (the gaps a quiet dotted one).
-    static func calmable(_ bars: [FeelRun], _ host: FeelHost) -> [FeelRun] {
-        guard host == .calm else { return bars }
-        return bars.map { run in
-            run.role == .ghost
-                ? run.underlined(.dotted)
-                : run.underlined(.thick, role: run.role, alpha: max(0.6, run.alpha))
-        }
     }
 
     /// The first listening frame, with the arm cue.
@@ -170,73 +150,35 @@ public enum InstructedReplyFeel {
     }
 
     /// Shown between the send (Return, or letting go of Space) and the
-    /// transcript arriving: the bars settle flat and dim, and a spark
-    /// takes the Return glyph's place.
+    /// transcript arriving: the lines settle short and dim.
     public static func listeningFinishingFrame(tail: String, host: FeelHost) -> FeelFrame {
         let heard = tail.trimmingCharacters(in: .whitespacesAndNewlines)
-        var runs: [FeelRun] = [.plain("  ", .ghost)]
-        runs += levelBars([], elapsedMilliseconds: nil).map { run in
-            var flat = run
-            flat.alpha = 0.3
-            return flat
-        }
+        var lines = voiceLines([])
+        lines.alpha = 0.3
+        var runs: [FeelRun] = [.plain("  ", .ghost), lines]
         if !heard.isEmpty {
             runs.append(.plain(" " + listeningDisplayText(heard), .ghost))
         }
-        runs.append(.plain("  ✦", .accent))
         if host == .calm {
             runs = runs.map { $0.underlined(.dotted) }
         }
         return FeelFrame(runs: runs)
     }
 
-    /// The level meter: five block-element bars (▁ through █, eight
-    /// heights each, full text height), the voice's bands mirrored out from
-    /// the middle (lowest tones in the center bar, higher ones outward), so
-    /// it swells symmetrically as the writer talks. Each bar warms with its
-    /// height ("heat": teal, sky, indigo, pink, rose at the peak), and quiet
-    /// bars are dim, loud ones bright. While nothing is heard, a small bump
-    /// drifts across a teal baseline so the meter never looks frozen
-    /// (`elapsedMilliseconds == nil` draws it flat). Every color stays in
-    /// `FeelPalette`'s luminance band, readable on light and dark hosts.
-    public static func levelBars(_ levels: [Int], elapsedMilliseconds: Int?) -> [FeelRun] {
-        let blocks = Array("▁▂▃▄▅▆▇█")
-        let maximum = VoiceInstructionPolicy.maximumLevel
-        func level(_ band: Int) -> Int {
-            levels.indices.contains(band) ? min(maximum, max(0, levels[band])) : 0
-        }
-        // Bar -> band, mirrored: 2 1 0 1 2.
-        let center = levelBarCount / 2
-        let bars = (0..<levelBarCount).map { level(abs($0 - center)) }
-        let quiet = bars.allSatisfy { $0 <= 1 }
-        var bump: Int?
-        if quiet, let elapsedMilliseconds {
-            bump = (max(0, elapsedMilliseconds) / 120) % (levelBarCount + 3) - 1
-        }
-        var runs: [FeelRun] = []
-        for (index, value) in bars.enumerated() {
-            if index > 0 { runs.append(.plain(levelBarGap, .ghost)) }
-            let glyph: Character
-            let alpha: Double
-            if quiet {
-                glyph = blocks[index == bump ? 1 : 0]
-                alpha = 0.45
-            } else {
-                glyph = blocks[max(0, value - 1)]
-                alpha = ((0.55 + 0.45 * Double(value) / Double(maximum)) * 100).rounded() / 100
-            }
-            runs.append(.plain(String(glyph), heatRole(quiet ? 0 : value), alpha: alpha))
-        }
-        return runs
-    }
+    static let voiceLineGlyphs: [Character] = ["ı", "l", "|"]
+    /// Each line follows its own speech band, so the three move differently.
+    static let voiceLineBands = [1, 0, 2]
 
-    /// A level bar's color by height: the nearest of five stops from teal
-    /// (quiet) through sky, indigo, and pink to rose (the loudest).
-    public static func heatRole(_ level: Int) -> FeelRole {
-        let heat: [FeelRole] = [.success, .spinner, .accent, .warpMagenta, .error]
-        let clamped = min(VoiceInstructionPolicy.maximumLevel, max(1, level))
-        let position = Double(clamped - 1) / Double(VoiceInstructionPolicy.maximumLevel - 1) * Double(heat.count - 1)
-        return heat[Int(position.rounded())]
+    /// Three small lines that bounce in place with the voice: short, medium,
+    /// or tall by each line's band level (0...8). One color; dim while quiet.
+    public static func voiceLines(_ levels: [Int]) -> FeelRun {
+        let maximum = VoiceInstructionPolicy.maximumLevel
+        let heights = voiceLineBands.map { band -> Int in
+            let level = levels.indices.contains(band) ? min(maximum, max(0, levels[band])) : 0
+            return min(voiceLineGlyphs.count - 1, level * voiceLineGlyphs.count / (maximum + 1))
+        }
+        let text = heights.map { String(voiceLineGlyphs[$0]) }.joined(separator: "\u{200A}")
+        return .plain(text, .accent, alpha: heights.allSatisfy { $0 == 0 } ? 0.5 : 0.9)
     }
 
     /// What was heard, as one paragraph.
@@ -244,104 +186,77 @@ public enum InstructedReplyFeel {
         heard.replacingOccurrences(of: "\n", with: " ")
     }
 
-    // MARK: Warp launch
+    // MARK: Launch and waiting (the real step, shimmering)
 
-    static let warpPatterns = ["█▓▒░", "░█▓▒", "░░█▓", "░░░█"]
-    static let warpColors: [FeelRole] = [.warpCyan, .warpMagenta, .warpLime]
-
-    /// The beam that fires when the writer presses Return.
-    public static func warpFrames(host: FeelHost) -> [FeelFrame] {
-        guard host == .native else {
-            return [
-                FeelFrame(
-                    runs: [.plain(" ", .ghost), FeelRun.plain(warpPatterns[0], .warpCyan).underlined(.thick)],
-                    cue: .launch,
-                    haptic: true
-                ),
-                FeelFrame(
-                    runs: [.plain(" ", .ghost), FeelRun.plain(warpPatterns[2], .warpMagenta).underlined(.thick)],
-                    delayMilliseconds: 120
-                )
-            ]
-        }
-        return warpPatterns.enumerated().map { k, pattern in
-            let blocks = pattern.enumerated().map { offset, char in
-                let index = min(max(offset + k / 2, 0), warpColors.count - 1)
-                return FeelRun.plain(String(char), warpColors[index], alpha: char == "░" ? 0.55 : 1)
-            }
-            return FeelFrame(
-                runs: [.plain(" ", .ghost)] + blocks,
-                delayMilliseconds: k == 0 ? 0 : 45,
-                cue: k == 0 ? .launch : nil,
-                haptic: k == 0
-            )
-        }
-    }
-
-    // MARK: Waiting loom
-
-    static let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-    /// Fixed verb width, so the frame never changes width within a phase.
-    static let verbWidth = 19
-    static let flashMilliseconds = 80
     static let shimmerCycleMilliseconds = 900
+
+    /// The first waiting frame, with the launch cue and haptic.
+    public static func launchFrames(host: FeelHost, refine: Bool = false) -> [FeelFrame] {
+        var frame = loomFrame(tick: 0, phase: refine ? .refining : .starting, phaseAgeMilliseconds: 0, host: host)
+        frame.cue = .launch
+        frame.haptic = true
+        return [frame]
+    }
 
     /// Milliseconds between loom ticks.
     public static func loomStepMilliseconds(host: FeelHost) -> Int {
         host == .native ? 80 : 120
     }
 
-    /// One tick of the waiting animation. `phaseAgeMilliseconds` is the time
-    /// since `phase` began; a fresh phase briefly flashes `✦✦✦` on native
-    /// hosts.
+    /// One tick of the waiting line: the step the app is really on ("reading
+    /// the thread", "checking your notes", "writing"), with a highlight
+    /// sweeping across it. Before any step is known it shows only "…": the
+    /// words come from real progress lines, never a guess.
+    /// `phaseAgeMilliseconds` is kept for callers.
     public static func loomFrame(
         tick: Int,
         phase: WritingPhase,
         phaseAgeMilliseconds: Int,
         host: FeelHost
     ) -> FeelFrame {
-        let i = max(tick, 0)
-        var runs: [FeelRun] = []
-        if phase == .refining {
-            runs.append(.plain(" ↻", .accent))
-        }
-
-        let flashing = host == .native && phase != .starting && phaseAgeMilliseconds < flashMilliseconds
-        if flashing {
-            runs.append(.plain(" ✦✦✦", .accent))
+        let verb = phase.verb.isEmpty ? "…" : phase.verb
+        var runs: [FeelRun] = [.plain("  ", .ghost)]
+        if host == .native {
+            runs += shimmer(verb, tick: max(tick, 0))
         } else {
-            let cells = " " + spin[i % 10] + spin[(i + 1) % 10] + spin[(i + 2) % 10]
-            let role: FeelRole = [.starting, .reading, .notes].contains(phase) ? .accent : .spinner
-            let run = FeelRun.plain(cells, role)
-            runs.append(host == .native ? run : run.underlined(.single, role: .spinner, alpha: 1))
+            runs.append(.plain(verb, .accent))
+            runs = runs.map { $0.underlined(.dotted) }
         }
-
-        let verb = phase.verb
-        let padding = String(repeating: " ", count: max(verbWidth - verb.count, 0))
-        if host == .native, !verb.isEmpty {
-            runs.append(.plain(" ", .ghost))
-            runs += shimmer(verb, tick: i)
-            runs.append(.plain(padding, .ghost))
-        } else {
-            runs.append(.plain(" " + verb + padding, .ghost))
-        }
-
         return FeelFrame(runs: runs, delayMilliseconds: tick == 0 ? 0 : loomStepMilliseconds(host: host))
     }
 
     /// A highlight that sweeps across `verb` once per shimmer cycle, entering
-    /// and leaving one position past each end.
+    /// and leaving a few positions past each end.
     static func shimmer(_ verb: String, tick: Int) -> [FeelRun] {
         let letters = Array(verb)
         let elapsed = (tick * loomStepMilliseconds(host: .native)) % shimmerCycleMilliseconds
-        let positions = letters.count + 2
-        let highlight = elapsed * positions / shimmerCycleMilliseconds - 1
+        let positions = letters.count + 6
+        let highlight = elapsed * positions / shimmerCycleMilliseconds - 3
         return letters.enumerated().map { index, letter in
-            switch abs(index - highlight) {
-            case 0: .plain(String(letter), .accent)
-            case 1: .plain(String(letter), .ghost, alpha: 0.65)
-            default: .plain(String(letter), .ghost, alpha: 0.35)
+            let alpha: Double = switch abs(index - highlight) {
+            case 0: 1
+            case 1: 0.8
+            case 2: 0.6
+            default: 0.4
             }
+            return .plain(String(letter), .accent, alpha: alpha)
+        }
+    }
+
+    // MARK: Arrival
+
+    /// How long the finished reply shows tinted before it lands as real
+    /// text ("ink dries").
+    public static let arrivalTintMilliseconds = 160
+
+    /// The check that follows a landed reply and fades (it never delays the
+    /// landing: the reply is already real text).
+    public static func landedCheckFrames(host: FeelHost) -> [FeelFrame] {
+        [1.0, 0.6, 0.3].enumerated().map { index, alpha in
+            FeelFrame(
+                runs: [calmable(.plain(" ✓", .accent, alpha: alpha), host, .dotted)],
+                delayMilliseconds: index == 0 ? 0 : 230
+            )
         }
     }
 

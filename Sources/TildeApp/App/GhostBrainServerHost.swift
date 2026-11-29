@@ -2222,11 +2222,11 @@ final class GhostBrainServerHost: @unchecked Sendable {
            let landed = landTakeOne(early) {
             return landed
         }
-        let providerResponse = await withTaskCancellationHandler(
+        var providerResponse = await withTaskCancellationHandler(
             operation: { await providerTask.value },
             onCancel: { providerTask.cancel() }
         )
-        let generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
+        var generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
         providerEndedAt = ProcessInfo.processInfo.systemUptime
         timing.set("providerMilliseconds", milliseconds: generatorMilliseconds)
         trace.turn = providerResponse?.turn ?? attemptSink.turn
@@ -2261,31 +2261,66 @@ final class GhostBrainServerHost: @unchecked Sendable {
             return silence(.emptyOutput, false)
         }
 
-        let additionalGroundingSources = groundingSources(providerResponse?.groundingSnippets ?? [])
-        // A fresh request asked for two takes, a steering request for one.
-        // Output without the delimiter is one take; an output that splits
-        // into nothing is still judged whole, exactly as before.
-        let splitTakes = CloudPausePromptBuilder.splitInstructedReplyTakes(rawCandidate)
-        let rawTakes = splitTakes.isEmpty ? [rawCandidate] : splitTakes
-        let wantedTakes = isRefine ? 1 : 1 + GhostBrainResponse.maximumAlternates
-        var servedTakes: [String] = []
-        var firstRejection: (skip: CloudPauseSkipReason, reason: SuggestionDecisionReason)?
-        for rawTake in rawTakes {
-            switch servedTake(rawTake, sources: additionalGroundingSources) {
-            case let .served(text):
-                guard !servedTakes.contains(where: { Self.isSameTake($0, text) }) else { continue }
-                servedTakes.append(text)
-            case let .rejected(skip, reason):
-                if firstRejection == nil { firstRejection = (skip, reason) }
+        /// The one message served from a raw output, through every filter.
+        /// Should a model still write several versions, the first that
+        /// passes is used.
+        func evaluate(
+            _ raw: String,
+            snippets: [String]
+        ) -> (served: String?, rejection: (skip: CloudPauseSkipReason, reason: SuggestionDecisionReason)?) {
+            let sources = groundingSources(snippets)
+            let splitTakes = CloudPausePromptBuilder.splitInstructedReplyTakes(raw)
+            var firstRejection: (skip: CloudPauseSkipReason, reason: SuggestionDecisionReason)?
+            for rawTake in splitTakes.isEmpty ? [raw] : splitTakes {
+                switch servedTake(rawTake, sources: sources) {
+                case let .served(text):
+                    return (text, nil)
+                case let .rejected(skip, reason):
+                    if firstRejection == nil { firstRejection = (skip, reason) }
+                }
             }
-            if servedTakes.count == wantedTakes { break }
+            return (nil, firstRejection)
         }
-        guard let served = servedTakes.first else {
-            let rejection = firstRejection ?? (.cleanedEmpty, .emptyOutput)
+
+        var evaluation = evaluate(rawCandidate, snippets: providerResponse?.groundingSnippets ?? [])
+        if evaluation.served == nil {
+            // One version only, so no second take can stand in for a
+            // rejected one: ask once more before giving up.
+            timing.set("retries", count: 1)
+            let retry = await InstructedReplyTimingTrace.$current.withValue(timing) {
+                await CloudPauseAttemptSink.$current.withValue(attemptSink) {
+                    await cloudPauseProvider(cloudRequest)
+                }
+            }
+            guard !Task.isCancelled else {
+                trace.stage = "cancelled"
+                return silence(.noSuggestion, true)
+            }
+            if let blocked = instructedReplyBlockedReason(
+                appBundle: appBundle,
+                expectedTarget: expectedTarget,
+                targetIsCurrent: targetIsCurrent
+            ) {
+                recordCloudPauseSkipped(kind: kind, reason: blocked, trace: trace)
+                return silence(Self.silenceReason(for: blocked), true)
+            }
+            if let raw = retry?.text, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                providerResponse = retry
+                generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
+                providerEndedAt = ProcessInfo.processInfo.systemUptime
+                timing.set("providerMilliseconds", milliseconds: generatorMilliseconds)
+                trace.turn = retry?.turn ?? attemptSink.turn
+                trace.generatorMilliseconds = generatorMilliseconds
+                evaluation = evaluate(raw, snippets: retry?.groundingSnippets ?? [])
+            }
+        }
+        guard let served = evaluation.served else {
+            let rejection = evaluation.rejection ?? (.cleanedEmpty, .emptyOutput)
             recordCloudPauseSkipped(kind: kind, reason: rejection.skip, trace: trace)
             return silence(rejection.reason, true)
         }
-        let alternates = servedTakes.count > 1 ? Array(servedTakes.dropFirst()) : nil
+        let servedResponse = providerResponse
+        let servedMilliseconds = generatorMilliseconds
 
         trace.stage = "served"
         let writeReplyLab: @Sendable (String?) -> Void = { [weak self] replyID in
@@ -2294,9 +2329,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 replyID: replyID,
                 trace: trace,
                 appBundle: appBundle,
-                origin: providerResponse?.origin ?? .live,
-                turn: providerResponse?.turn,
-                generatorMilliseconds: generatorMilliseconds,
+                origin: servedResponse?.origin ?? .live,
+                turn: servedResponse?.turn,
+                generatorMilliseconds: servedMilliseconds,
                 scene: scrubbedScene,
                 context: scrubbedContext,
                 served: served,
@@ -2317,12 +2352,12 @@ final class GhostBrainServerHost: @unchecked Sendable {
             served,
             register: register,
             source: .cloudPause,
-            alternates: alternates
+            alternates: nil
         ).stamped(
             opportunityID: opportunityID,
             reason: .shown,
             generated: true,
-            generatorMilliseconds: generatorMilliseconds
+            generatorMilliseconds: servedMilliseconds
         )
     }
 

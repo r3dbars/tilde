@@ -56,10 +56,14 @@ timeout shows a distinct brief gray note (`"unreachable-note"`), cleared on
 key, click, blur, or timeout; never read ahead or cached. The owner-approved
 `@@` feel animates only marked text:
 - an armed hint and runway while typing the command;
-- spinner words from real app progress lines;
-- the finished reply shown in one frame after the untouched command, landing
-  on the next tick through the single verified insert (no typewriter);
-- an ⌥Tab flip to one alternate take;
+- the real step from app progress lines, in words with a sweeping highlight;
+- the finished reply shown tinted for 160 ms after the untouched command,
+  then landing through the single verified insert, followed by a small check
+  that fades and is never inserted;
+- one version only (no alternate take, no flip; one automatic retry when the
+  filters reject a reply);
+- the command marker is a pencil, `✎`, typed by the keyboard when Space
+  summons it in an empty box (a typed `@@` remains an unadvertised fallback);
 - `@@ <instruction>` right after a fresh reply rewrites it (`refineText`);
 - text-free sent/failed events for the menu bar;
 - the only allowed sounds: `@@` cues behind `InstructedReplySoundsEnabled`

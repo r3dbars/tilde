@@ -621,7 +621,16 @@ final class StatusMenuHost: NSObject {
         }
     }
 
+    /// The menu bar mark: a pencil, matching the mark Tilde types in a text
+    /// box (owner decision, 2026-11-29). Falls back to the drawn tilde if
+    /// the system symbol is unavailable.
     private static func menuBarMark() -> NSImage {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        if let pencil = NSImage(systemSymbolName: "pencil", accessibilityDescription: "Tilde")?
+            .withSymbolConfiguration(configuration) {
+            pencil.isTemplate = true
+            return pencil
+        }
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             let path = NSBezierPath()

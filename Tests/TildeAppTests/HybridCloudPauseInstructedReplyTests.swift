@@ -289,6 +289,30 @@ struct HybridCloudPauseInstructedReplyTests {
         #expect(rejected.outcome != .suggestion)
     }
 
+    @Test("A rejected reply is asked for once more; a second rejection gives up after exactly two tries")
+    func rejectedReplyRetriesOnce() async {
+        let recorder = RequestRecorder()
+        let recovers = makeHost(cloudPauseProvider: { request in
+            recorder.record(request)
+            return CloudPauseProviderResponse(text: recorder.requests.count == 1
+                ? "Thursday works, and Marisol agrees."
+                : "Thursday works, but I'll be a little late.")
+        })
+        let served = await recovers.handleInstructedReply(request())
+        #expect(served.outcome == .suggestion)
+        #expect(served.suggestion == "Thursday works, but I'll be a little late.")
+        #expect(recorder.requests.count == 2)
+
+        let again = RequestRecorder()
+        let givesUp = makeHost(cloudPauseProvider: { request in
+            again.record(request)
+            return CloudPauseProviderResponse(text: "Thursday works, and Marisol agrees.")
+        })
+        let rejected = await givesUp.handleInstructedReply(request())
+        #expect(rejected.outcome != .suggestion)
+        #expect(again.requests.count == 2)
+    }
+
     @Test("A non-actionable composing scene still gets a message")
     func composingSceneAllowed() async {
         let host = makeHost(
@@ -742,7 +766,7 @@ struct HybridCloudPauseInstructedReplyFeelTests {
 
     // MARK: - Two takes
 
-    @Test("Two valid, distinct takes: the first is the suggestion and the second rides in alternates")
+    @Test("One version only: if a model still writes two, the first that passes is served and nothing rides along")
     func twoTakes() async {
         let host = makeHost(cloudPauseProvider: reply(
             "Thursday works, but I'll be a little late.\n===\nYes to Thursday! I'm running a bit behind though."
@@ -750,8 +774,9 @@ struct HybridCloudPauseInstructedReplyFeelTests {
         let response = await host.handleInstructedReply(request())
         #expect(response.outcome == .suggestion)
         #expect(response.suggestion == "Thursday works, but I'll be a little late.")
-        #expect(response.alternates == ["Yes to Thursday! I'm running a bit behind though."])
-        #expect(response.usableAlternate == "Yes to Thursday! I'm running a bit behind though.")
+        #expect(response.alternates == nil)
+        #expect(response.usableAlternate == nil)
+        #expect(response.alternateTicket == nil)
         #expect(response.reason == SuggestionDecisionReason.shown.rawValue)
     }
 
@@ -823,7 +848,7 @@ struct HybridCloudPauseInstructedReplyFeelTests {
             replyLabServedRecorder: { record, _ in served.record(record) }
         )
         let response = await host.handleInstructedReply(request())
-        #expect(response.alternates == ["Yes to Thursday, running behind."])
+        #expect(response.alternates == nil)
         let record = await served.waitForFirst()
         #expect(record.reply == "Thursday works, I'll be late.")
         #expect(record.rawOutput == raw)
@@ -1054,7 +1079,7 @@ struct HybridCloudPauseInstructedReplyFeelTests {
         let response = await coordinator.complete(instructed())
         #expect(response?.text == "Staging moves Thursday.\n===\nYep, the proxy moves Thursday.")
         let prompt = try #require(spy.recordedPrompts.first)
-        #expect(prompt.contains("Write TWO clearly different versions of the message"))
+        #expect(prompt.contains("Output ONLY the one message text"))
         #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(response?.text ?? "")
             == ["Staging moves Thursday.", "Yep, the proxy moves Thursday."])
     }

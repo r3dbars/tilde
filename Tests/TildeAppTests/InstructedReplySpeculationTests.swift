@@ -116,7 +116,7 @@ struct InstructedReplySpeculationTests {
         let counter = Counter()
         let served = ServedRecords()
         let host = makeHost(counter: counter, served: served)
-        #expect(host.startInstructedReplySpeculation(request("say yes to the dinner plan", speculative: true)))
+        #expect(host.startInstructedReplySpeculation(request("tell her thursday works but I'll be late", speculative: true)))
         await settle()
         #expect(counter.calls.count == 1)
         #expect(served.records.isEmpty)
