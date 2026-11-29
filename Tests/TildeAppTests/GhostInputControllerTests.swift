@@ -6620,6 +6620,31 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
+    @Test("Talk to @@: letting go sends the moment the repeat gap ends, without waiting for the app's next listening line")
+    func holdReleaseTimerSends() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let clock = UptimeBox()
+            let waits = UptimeBox()
+            let h = await holdHarness("@@", voice: voice)
+            h.controller.voiceUptimeForTesting = { clock.now }
+            // The timer's sleep moves the fake clock by what it asked for.
+            h.controller.voiceReleaseSleepForTesting = { nanoseconds in
+                let seconds = Double(nanoseconds) / 1_000_000_000
+                waits.now = seconds
+                clock.now += seconds
+            }
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            let sessionID = await voice.waitForListen()
+            readoptVoice()
+            // No listening line ever arrives: the timer alone notices.
+            await eventually("finish") { voice.finishedSessionIDs == [sessionID] }
+            readoptVoice()
+            #expect(abs(waits.now - (GhostInputController.voiceHoldReleaseGap + 0.002)) < 0.001)
+        }
+    }
+
     @Test("Talk to @@: where a host does deliver Space's key up, letting go sends at once")
     func holdKeyUpSends() async throws {
         try await withVoice {

@@ -386,6 +386,9 @@ final class GhostInputController: IMKInputController {
     var onInstructedReplySpeculationForTesting: ((InstructedReplyTestRequest) -> Void)?
     /// Test seam: waits out the typing pause before a typed speculation.
     var speculationSleepForTesting: (@Sendable (UInt64) async -> Void)?
+    /// Tests: the release timer's wait. Without it the timer runs only
+    /// on the real clock (never alongside `voiceUptimeForTesting`).
+    var voiceReleaseSleepForTesting: (@Sendable (UInt64) async -> Void)?
     /// The draft and field the last listen asked the app to write ahead.
     var voiceListenRequestForTesting: (replyDraft: String?, fieldSessionIdentifier: String?)?
     /// Test seam: answers `@@` instructed-reply requests instead of the
@@ -892,6 +895,7 @@ final class GhostInputController: IMKInputController {
                     // The held Space repeating: still held.
                     if event.isARepeat {
                         voiceListening?.lastSpaceRepeatUptime = voiceUptime()
+                        scheduleVoiceReleaseCheck()
                     }
                     return true
                 default:
@@ -7264,6 +7268,47 @@ final class GhostInputController: IMKInputController {
         }
         if byRepeat {
             voiceListening?.lastSpaceRepeatUptime = voiceUptime()
+            scheduleVoiceReleaseCheck()
+        }
+    }
+
+    /// The pending release check of a hold, at most one: it wakes when the
+    /// repeats would have stopped for `voiceHoldReleaseGap` and sends then,
+    /// instead of waiting for the app's next listening line (up to 50 ms
+    /// more, plus that line's trip).
+    private var voiceReleaseCheck: Task<Void, Never>?
+
+    private func scheduleVoiceReleaseCheck() {
+        guard voiceReleaseCheck == nil,
+              let listening = voiceListening, listening.mode == .hold, !listening.finishing,
+              let last = listening.lastSpaceRepeatUptime else { return }
+        let sleep: @Sendable (UInt64) async -> Void
+        if let hook = voiceReleaseSleepForTesting {
+            sleep = hook
+        } else if voiceUptimeForTesting == nil {
+            sleep = { try? await Task.sleep(nanoseconds: $0) }
+        } else {
+            return
+        }
+        let id = listening.id
+        // Just past the deadline, so the gap has really elapsed. Where the
+        // window server reports Space as down, its let-go is read every
+        // 10 ms as well.
+        var wait = max(0, last + Self.voiceHoldReleaseGap - voiceUptime()) + 0.002
+        if listening.pollsSpaceKey { wait = min(wait, 0.01) }
+        voiceReleaseCheck = Task { @MainActor [weak self] in
+            await sleep(UInt64(wait * 1_000_000_000))
+            guard let self else { return }
+            self.voiceReleaseCheck = nil
+            guard !Task.isCancelled,
+                  let listening = self.voiceListening, listening.id == id,
+                  listening.mode == .hold, !listening.finishing else { return }
+            if self.isHeldSpaceReleased(listening), let client = self.activeClient() {
+                self.finishVoiceListening(client)
+            } else {
+                // A repeat arrived meanwhile: wait for the new deadline.
+                self.scheduleVoiceReleaseCheck()
+            }
         }
     }
 
