@@ -57,15 +57,18 @@ final class ParakeetRecognizer: @unchecked Sendable {
     }
 
     private func decode(_ samples: [Float], count: Int) throws -> [Int] {
-        // Pad to the model's fixed 15 s window; declare the real length,
-        // rounded up to a whole encoder frame.
+        // The preprocessor takes any length: give it only the real audio,
+        // rounded up to a whole encoder frame (zero-padded), and pad its
+        // mel to the encoder's fixed 15 s window. Bit-identical to padding
+        // the audio to 15 s first (masked frames are zero either way), and
+        // the preprocessor no longer runs over seconds of silence.
         let frameAligned = min(
             Self.maximumSamples,
             (count + Self.samplesPerEncoderFrame - 1) / Self.samplesPerEncoderFrame * Self.samplesPerEncoderFrame
         )
-        let audio = try MLMultiArray(shape: [1, NSNumber(value: Self.maximumSamples)], dataType: .float32)
-        let audioPointer = audio.dataPointer.bindMemory(to: Float.self, capacity: Self.maximumSamples)
-        audioPointer.initialize(repeating: 0, count: Self.maximumSamples)
+        let audio = try MLMultiArray(shape: [1, NSNumber(value: frameAligned)], dataType: .float32)
+        let audioPointer = audio.dataPointer.bindMemory(to: Float.self, capacity: frameAligned)
+        audioPointer.initialize(repeating: 0, count: frameAligned)
         samples.withUnsafeBufferPointer { source in
             audioPointer.update(from: source.baseAddress!, count: count)
         }
@@ -74,10 +77,11 @@ final class ParakeetRecognizer: @unchecked Sendable {
             "audio_signal": audio,
             "audio_length": audioLength
         ]))
-        guard let melValue = mel.featureValue(for: "mel")?.multiArrayValue,
+        guard let melOutput = mel.featureValue(for: "mel")?.multiArrayValue,
               let melLength = mel.featureValue(for: "mel_length")?.multiArrayValue else {
             throw ParakeetError.unexpectedOutput
         }
+        let melValue = try Self.encoderWindow(melOutput)
         let encoded = try encoder.prediction(from: MLDictionaryFeatureProvider(dictionary: [
             "mel": melValue,
             "mel_length": melLength
@@ -96,6 +100,41 @@ final class ParakeetRecognizer: @unchecked Sendable {
         )
         let network = try CoreMLTransducer(decoder: decoder, joint: joint, frames: frames)
         return try ParakeetTDT.greedyDecode(frameCount: frameCount, network: network)
+    }
+
+    /// Mel bins and frames of the encoder's fixed 15 s input.
+    static let melBins = 128
+    static let encoderMelFrames = 1_501
+
+    /// `mel` ([1, 128, T], T ≤ 1501) copied into a zeroed [1, 128, 1501]
+    /// window, as the encoder's fixed input expects.
+    static func encoderWindow(_ mel: MLMultiArray) throws -> MLMultiArray {
+        guard mel.shape.count == 3, mel.shape[1].intValue == melBins, mel.dataType == .float32 else {
+            throw ParakeetError.unexpectedOutput
+        }
+        let frames = min(mel.shape[2].intValue, encoderMelFrames)
+        if frames == encoderMelFrames { return mel }
+        let window = try MLMultiArray(
+            shape: [1, NSNumber(value: melBins), NSNumber(value: encoderMelFrames)],
+            dataType: .float32
+        )
+        let destination = window.dataPointer.bindMemory(to: Float.self, capacity: window.count)
+        destination.initialize(repeating: 0, count: window.count)
+        let source = mel.dataPointer.bindMemory(to: Float.self, capacity: mel.count)
+        let sourceBin = mel.strides[1].intValue
+        let sourceTime = mel.strides[2].intValue
+        let destinationBin = window.strides[1].intValue
+        let destinationTime = window.strides[2].intValue
+        for bin in 0..<melBins {
+            if sourceTime == 1, destinationTime == 1 {
+                (destination + bin * destinationBin).update(from: source + bin * sourceBin, count: frames)
+            } else {
+                for frame in 0..<frames {
+                    destination[bin * destinationBin + frame * destinationTime] = source[bin * sourceBin + frame * sourceTime]
+                }
+            }
+        }
+        return window
     }
 
     static func int32Array(_ shape: [NSNumber], value: Int32) throws -> MLMultiArray {

@@ -697,6 +697,33 @@ struct ParakeetTests {
         }
     }
 
+    /// Gated on `TILDE_PARAKEET_BENCH` too: prints the median time of one
+    /// recognizer pass over short, medium, and long speech (numbers only).
+    @Test("Real model: pass timing", .enabled(if: ProcessInfo.processInfo.environment["TILDE_PARAKEET_MODEL_DIR"] != nil
+        && ProcessInfo.processInfo.environment["TILDE_PARAKEET_BENCH"] != nil))
+    func realModelPassTiming() throws {
+        let directory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TILDE_PARAKEET_MODEL_DIR"]!)
+        let recognizer = try ParakeetRecognizer(directory: directory)
+        let clips = [
+            "Tell them yes, Monday works.",
+            "Thanks for the quick turnaround, let's sign the contract on Monday morning if that works.",
+            "First, thank them for the quick turnaround on the contract. Second, the numbers look right to me, including the delivery dates. Third, say we should plan to sign on Monday morning, and ask about the invoice.",
+        ]
+        for clip in clips {
+            let samples = try Self.speech(clip)
+            _ = try recognizer.transcribe(samples)
+            var times: [Double] = []
+            for _ in 0..<9 {
+                let began = ProcessInfo.processInfo.systemUptime
+                _ = try recognizer.transcribe(samples)
+                times.append((ProcessInfo.processInfo.systemUptime - began) * 1_000)
+            }
+            times.sort()
+            print(String(format: "parakeet-pass audio %.1f s: median %.1f ms, min %.1f, max %.1f",
+                         Double(samples.count) / 16_000, times[4], times[0], times[8]))
+        }
+    }
+
     private static func speech(_ sentence: String) throws -> [Float] {
         let audio = FileManager.default.temporaryDirectory.appendingPathComponent("parakeet-\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: audio) }
