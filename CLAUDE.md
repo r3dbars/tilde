@@ -57,8 +57,8 @@ key, click, blur, or timeout; never read ahead or cached. The owner-approved
 `@@` feel animates only marked text:
 - an armed hint and runway while typing the command;
 - spinner words from real app progress lines;
-- a ≤0.7 s typewriter reveal after the untouched command, before the single
-  verified insert;
+- the finished reply shown in one frame after the untouched command, landing
+  on the next tick through the single verified insert (no typewriter);
 - an ⌥Tab flip to one alternate take;
 - `@@ <instruction>` right after a fresh reply rewrites it (`refineText`);
 - text-free sent/failed events for the menu bar;

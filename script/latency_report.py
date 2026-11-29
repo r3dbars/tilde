@@ -94,6 +94,9 @@ TIMING_FIELDS = (
     "cloudMilliseconds",
     "cleanMilliseconds",
     "providerMilliseconds",
+    "takeOneMilliseconds",
+    "promptSentMilliseconds",
+    "lastTokenMilliseconds",
     "postMilliseconds",
     # voice-timing / voice-transcribe-timing: Talk to @@.
     "startMilliseconds",

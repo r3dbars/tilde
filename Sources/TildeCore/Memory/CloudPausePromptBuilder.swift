@@ -429,6 +429,20 @@ public enum CloudPausePromptBuilder {
     /// are skipped, at most `maxInstructedReplyTakeSegments` are returned,
     /// and output without a delimiter is exactly one take, so a missing
     /// delimiter never costs the writer the message.
+    /// The first take of an instructed reply that is still streaming, once
+    /// a whole delimiter line has arrived after it; `nil` before that (or
+    /// when nothing came before the delimiter). Callers run it through every
+    /// serving filter exactly like a take from `splitInstructedReplyTakes`.
+    public static func completedFirstTake(inStreamed streamed: String) -> String? {
+        let lines = streamed.components(separatedBy: "\n")
+        // The last element has no newline after it yet: it may still grow.
+        for (index, line) in lines.dropLast().enumerated() where isTakeDelimiterLine(line) {
+            let take = lines[..<index].joined(separator: "\n")
+            return take.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : take
+        }
+        return nil
+    }
+
     public static func splitInstructedReplyTakes(_ raw: String) -> [String] {
         var working = strippingReplyEndMarker(raw)
             .replacingOccurrences(of: #"(?is)<think>[\s\S]*?</think>"#, with: "", options: .regularExpression)

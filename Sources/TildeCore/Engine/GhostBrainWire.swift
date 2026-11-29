@@ -89,6 +89,10 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     /// The `@@` voice option's listen/finish control message. Local IPC only;
     /// carries no audio and no text. `nil` for every other request.
     public let voiceInstruction: VoiceInstructionCommand?
+    /// Asks for the second take of an `@@` reply that landed with its first
+    /// take while the second was still being written (`GhostBrainResponse
+    /// .alternateTicket`). Local IPC only; every other field is empty.
+    public let alternateTicket: String?
 
     public var supportsStreamingResponses: Bool { streamResponses == true }
     public var effectiveKind: GhostBrainRequestKind { requestKind ?? .standard }
@@ -127,6 +131,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instructionIsSpoken = instructionIsSpoken
         self.speculative = speculative
         self.voiceInstruction = nil
+        self.alternateTicket = nil
     }
 
     /// The instruction bound for this request: spoken instructions get room
@@ -257,6 +262,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instructionIsSpoken = nil
         self.speculative = nil
         self.voiceInstruction = nil
+        self.alternateTicket = nil
     }
 
     public init(replyOutcomeEvent: ReplyOutcomeEvent) {
@@ -277,6 +283,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instructionIsSpoken = nil
         self.speculative = nil
         self.voiceInstruction = nil
+        self.alternateTicket = nil
     }
 
     public init(instructedReplyEvent: InstructedReplyEvent) {
@@ -297,6 +304,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instructionIsSpoken = nil
         self.speculative = nil
         self.voiceInstruction = nil
+        self.alternateTicket = nil
     }
 
     public init(screenMemoryEvent: ScreenMemoryInputEvent) {
@@ -317,6 +325,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instructionIsSpoken = nil
         self.speculative = nil
         self.voiceInstruction = nil
+        self.alternateTicket = nil
     }
 
     /// The `@@` voice option's control message. `app` is the host the
@@ -340,6 +349,29 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instructionIsSpoken = nil
         self.speculative = nil
         self.voiceInstruction = voiceInstruction
+        self.alternateTicket = nil
+    }
+
+    /// The second take of a landed `@@` reply, by its ticket.
+    public init(alternateTicket: String) {
+        self.v = Self.version
+        self.context = ""
+        self.app = nil
+        self.personalHistoryEvents = nil
+        self.screenMemoryEvent = nil
+        self.streamResponses = nil
+        self.fieldSessionIdentifier = nil
+        self.experimentArm = nil
+        self.opportunityID = nil
+        self.requestKind = nil
+        self.replyOutcomeEvent = nil
+        self.instruction = nil
+        self.refineText = nil
+        self.instructedReplyEvent = nil
+        self.instructionIsSpoken = nil
+        self.speculative = nil
+        self.voiceInstruction = nil
+        self.alternateTicket = alternateTicket
     }
 }
 
@@ -837,6 +869,10 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
     /// speech band (`VoiceInstructionPolicy.levelBands`, low to high, each
     /// 0...8). Never text or audio. Absent otherwise.
     public let listeningLevels: [Int]?
+    /// Terminal `@@` lines only: the first take landed before the second
+    /// was finished; the keyboard asks for the second with this ticket
+    /// (`GhostBrainRequest(alternateTicket:)`). A random token, never text.
+    public let alternateTicket: String?
 
     /// At most one alternate take rides on a terminal instructed reply.
     public static let maximumAlternates = 1
@@ -864,7 +900,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         instructedReplySounds: Bool? = nil,
         listeningMilliseconds: Int? = nil,
         instructedReplyVoice: Bool? = nil,
-        listeningLevels: [Int]? = nil
+        listeningLevels: [Int]? = nil,
+        alternateTicket: String? = nil
     ) {
         self.outcome = outcome
         self.suggestion = suggestion
@@ -886,6 +923,7 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         self.listeningMilliseconds = listeningMilliseconds
         self.instructedReplyVoice = instructedReplyVoice
         self.listeningLevels = listeningLevels
+        self.alternateTicket = alternateTicket
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -893,7 +931,7 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         case opportunityID, reason, generated, generatorMilliseconds, firstStableWordMilliseconds
         case configurationDigest, interaction, cloudPauseEnabled, replyLabEnabled
         case alternates, progress, instructedReplySounds, listeningMilliseconds
-        case instructedReplyVoice, listeningLevels
+        case instructedReplyVoice, listeningLevels, alternateTicket
     }
 
     public init(from decoder: Decoder) throws {
@@ -923,6 +961,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         listeningLevels = VoiceInstructionPolicy.validLevels(
             try? container.decodeIfPresent([Int].self, forKey: .listeningLevels)
         )
+        alternateTicket = (try? container.decodeIfPresent(String.self, forKey: .alternateTicket))
+            .flatMap { $0.flatMap { UUID(uuidString: $0) == nil ? nil : $0 } }
     }
 
     /// A live `@@` listening line: everything heard so far (empty before
@@ -970,7 +1010,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         replyLabEnabled: Bool?? = nil,
         alternates: [String]?? = nil,
         instructedReplySounds: Bool?? = nil,
-        instructedReplyVoice: Bool?? = nil
+        instructedReplyVoice: Bool?? = nil,
+        alternateTicket: String?? = nil
     ) -> Self {
         Self(
             outcome: outcome,
@@ -992,7 +1033,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
             instructedReplySounds: instructedReplySounds ?? self.instructedReplySounds,
             listeningMilliseconds: listeningMilliseconds,
             instructedReplyVoice: instructedReplyVoice ?? self.instructedReplyVoice,
-            listeningLevels: listeningLevels
+            listeningLevels: listeningLevels,
+            alternateTicket: alternateTicket ?? self.alternateTicket
         )
     }
 
@@ -1035,6 +1077,11 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
     /// reply served to the real request carries that request's ID.
     public func withOpportunityID(_ opportunityID: String?) -> Self {
         with(opportunityID: .some(opportunityID))
+    }
+
+    /// The same terminal line promising a second take by `ticket`.
+    public func withAlternateTicket(_ ticket: String?) -> Self {
+        with(alternateTicket: .some(ticket))
     }
 
     /// The same line with the decision receipt attached. Terminal lines

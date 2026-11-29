@@ -281,6 +281,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
     let voiceSessions = VoiceInstructionSessions()
     /// `@@` replies written ahead of the writer's send (memory only).
     let instructedReplySpeculations = InstructedReplySpeculations()
+    /// Second takes still being written after their first take landed.
+    let instructedReplyAlternates = InstructedReplyAlternates()
     /// Receives each validated text-free `@@` lifecycle event while Cloud
     /// Pause is on (the menu bar check and failure explainer). Never given
     /// any text and never persisted. `nil` drops events.
@@ -584,6 +586,16 @@ final class GhostBrainServerHost: @unchecked Sendable {
             }
             if case let .instructedReplyEvent(event) = request {
                 _ = Self.write(self.recordInstructedReplyEvent(event), to: connection)
+                return
+            }
+            if case let .alternate(ticket) = request {
+                // Waits for a second take still being written; text the
+                // app produced for this keyboard only.
+                let alternate = await self.instructedReplyAlternates.take(ticket)
+                let line: GhostBrainResponse = alternate.map {
+                    GhostBrainResponse.suggestion($0, register: .chat, source: .cloudPause, alternates: nil)
+                } ?? .silence(reason: .noSuggestion, opportunityID: nil)
+                _ = self.writeStamped(line, to: connection)
                 return
             }
             if case let .voiceInstruction(command, app) = request {
@@ -2045,72 +2057,25 @@ final class GhostBrainServerHost: @unchecked Sendable {
             progress?.emit(.reading)
         }
 
-        let providerStartedAt = ProcessInfo.processInfo.systemUptime
-        timing.set("prepMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: requestStartedAt))
-        let attemptSink = CloudPauseAttemptSink()
-        let providerResponse = await InstructedReplyTimingTrace.$current.withValue(timing) {
-            await InstructedReplyProgressSink.$current.withValue(progress) {
-                await CloudPauseAttemptSink.$current.withValue(attemptSink) {
-                    await cloudPauseProvider(cloudRequest)
-                }
-            }
-        }
-        let generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
-        providerEndedAt = ProcessInfo.processInfo.systemUptime
-        timing.set("providerMilliseconds", milliseconds: generatorMilliseconds)
-        trace.turn = providerResponse?.turn ?? attemptSink.turn
-        trace.generatorMilliseconds = generatorMilliseconds
-        trace.origin = providerResponse?.origin.rawValue ?? "none"
-        let rawCandidate = providerResponse?.text
-        let silence: (SuggestionDecisionReason, Bool) -> GhostBrainResponse = { reason, generated in
-            .silence(
-                reason: reason,
-                opportunityID: opportunityID,
-                register: register,
-                generated: generated,
-                generatorMilliseconds: generatorMilliseconds
-            )
-        }
-
-        guard !Task.isCancelled else {
-            trace.stage = "cancelled"
-            return silence(.noSuggestion, rawCandidate?.isEmpty == false)
-        }
-        if let blocked = instructedReplyBlockedReason(
-            appBundle: appBundle,
-            expectedTarget: expectedTarget,
-            targetIsCurrent: targetIsCurrent
-        ) {
-            recordCloudPauseSkipped(kind: kind, reason: blocked, trace: trace)
-            return silence(Self.silenceReason(for: blocked), rawCandidate?.isEmpty == false)
-        }
-        guard let rawCandidate,
-              !rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            recordCloudPauseSkipped(kind: kind, reason: .providerEmpty, trace: trace)
-            return silence(.emptyOutput, false)
-        }
-
         // Names, dates, and numbers must come from the instruction, the
         // draft, the previous reply being steered, the scene, or the
         // retrieved memories.
         let groundingMode: FactualGroundingPolicy.Mode = productProfile.decisionPolicy.factualGrounding == .off
             ? .numbersAndNames
             : productProfile.decisionPolicy.factualGrounding
-        let groundingSnippets = Self.sanitizeGroundingSnippets(
-            providerResponse?.groundingSnippets ?? [],
-            config: scrubConfig
-        )
         // The prompt shows the model the window title (often the other
         // person's name in a chat header), so a reply that uses it is
         // grounded; without it the fact check rejected those replies.
-        let additionalGroundingSources = groundingSnippets + [scrubbedInstruction]
-            + (scrubbedRefineText.map { [$0] } ?? [])
-            + (scrubbedScene?.windowTitle.map { [$0] } ?? [])
+        func groundingSources(_ snippets: [String]) -> [String] {
+            Self.sanitizeGroundingSnippets(snippets, config: scrubConfig) + [scrubbedInstruction]
+                + (scrubbedRefineText.map { [$0] } ?? [])
+                + (scrubbedScene?.windowTitle.map { [$0] } ?? [])
+        }
         let draft = completionRequest.context
 
         /// One take through exactly the filters a single reply always
         /// passed, in the same order.
-        func servedTake(_ rawTake: String) -> InstructedReplyTakeResult {
+        func servedTake(_ rawTake: String, sources additionalGroundingSources: [String]) -> InstructedReplyTakeResult {
             guard !CloudPausePolicy.containsRedactionLeak(rawTake) else {
                 return .rejected(.redactionLeak, .unsafeCharacter)
             }
@@ -2160,6 +2125,143 @@ final class GhostBrainServerHost: @unchecked Sendable {
             return .served(served)
         }
 
+        let providerStartedAt = ProcessInfo.processInfo.systemUptime
+        timing.set("prepMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: requestStartedAt))
+        let attemptSink = CloudPauseAttemptSink()
+        // A fresh request may land with its first take while the second is
+        // still being written (never a refine: it asks for one take).
+        let takeOneSink = isRefine ? nil : InstructedReplyTakeOneSink()
+        let providerTask = Task {
+            await InstructedReplyTakeOneSink.$current.withValue(takeOneSink) {
+                await InstructedReplyTimingTrace.$current.withValue(timing) {
+                    await InstructedReplyProgressSink.$current.withValue(progress) {
+                        await CloudPauseAttemptSink.$current.withValue(attemptSink) {
+                            await cloudPauseProvider(cloudRequest)
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The first take passed every serving filter (with the memories the
+        /// prompt used) before the second finished: answer with it now and
+        /// promise the second by ticket. The second goes through the same
+        /// filters when it arrives; Reply Lab is written then, with the
+        /// whole turn. `nil` means wait for the whole reply as before (a
+        /// rejected first take can still be rescued by the second).
+        func landTakeOne(_ early: InstructedReplyTakeOneSink.TakeOne) -> GhostBrainResponse? {
+            guard !Task.isCancelled,
+                  instructedReplyBlockedReason(
+                      appBundle: appBundle,
+                      expectedTarget: expectedTarget,
+                      targetIsCurrent: targetIsCurrent
+                  ) == nil,
+                  case let .served(first) = servedTake(early.raw, sources: groundingSources(early.groundingSnippets)) else {
+                return nil
+            }
+            let takeOneMilliseconds = Self.milliseconds(since: providerStartedAt)
+            timing.set("takeOneMilliseconds", milliseconds: takeOneMilliseconds)
+            trace.stage = "served"
+            trace.generatorMilliseconds = takeOneMilliseconds
+            trace.origin = CloudPauseProviderResponse.Origin.live.rawValue
+            let writesReplyLab = recordsToReplyLab
+            let earlySnippets = early.groundingSnippets
+            let second = Task { [weak self] () -> String? in
+                let full = await providerTask.value
+                guard let self else { return nil }
+                trace.turn = full?.turn ?? attemptSink.turn
+                if writesReplyLab {
+                    let write: @Sendable (String?) -> Void = { [weak self] replyID in
+                        self?.recordInstructedReplyServed(
+                            replyID: replyID,
+                            trace: trace,
+                            appBundle: appBundle,
+                            origin: full?.origin ?? .live,
+                            turn: full?.turn,
+                            generatorMilliseconds: takeOneMilliseconds,
+                            scene: scrubbedScene,
+                            context: scrubbedContext,
+                            served: first,
+                            register: register,
+                            instruction: scrubbedInstruction,
+                            richContext: richContext
+                        )
+                    }
+                    if let speculation {
+                        speculation.add(write)
+                    } else {
+                        write(opportunityID)
+                    }
+                }
+                guard let raw = full?.text else { return nil }
+                let sources = groundingSources(full?.groundingSnippets ?? earlySnippets)
+                for take in CloudPausePromptBuilder.splitInstructedReplyTakes(raw).dropFirst() {
+                    if case let .served(text) = servedTake(take, sources: sources), !Self.isSameTake(text, first) {
+                        return text
+                    }
+                }
+                return nil
+            }
+            let ticket = UUID().uuidString
+            instructedReplyAlternates.store(ticket, task: second)
+            return GhostBrainResponse.suggestion(first, register: register, source: .cloudPause, alternates: nil)
+                .withAlternateTicket(ticket)
+                .stamped(
+                    opportunityID: opportunityID,
+                    reason: .shown,
+                    generated: true,
+                    generatorMilliseconds: takeOneMilliseconds
+                )
+        }
+
+        if let takeOneSink,
+           let early = await withTaskCancellationHandler(
+               operation: { await takeOneSink.firstTake(orEndOf: providerTask) },
+               onCancel: { providerTask.cancel() }
+           ),
+           let landed = landTakeOne(early) {
+            return landed
+        }
+        let providerResponse = await withTaskCancellationHandler(
+            operation: { await providerTask.value },
+            onCancel: { providerTask.cancel() }
+        )
+        let generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
+        providerEndedAt = ProcessInfo.processInfo.systemUptime
+        timing.set("providerMilliseconds", milliseconds: generatorMilliseconds)
+        trace.turn = providerResponse?.turn ?? attemptSink.turn
+        trace.generatorMilliseconds = generatorMilliseconds
+        trace.origin = providerResponse?.origin.rawValue ?? "none"
+        let rawCandidate = providerResponse?.text
+        let silence: (SuggestionDecisionReason, Bool) -> GhostBrainResponse = { reason, generated in
+            .silence(
+                reason: reason,
+                opportunityID: opportunityID,
+                register: register,
+                generated: generated,
+                generatorMilliseconds: generatorMilliseconds
+            )
+        }
+
+        guard !Task.isCancelled else {
+            trace.stage = "cancelled"
+            return silence(.noSuggestion, rawCandidate?.isEmpty == false)
+        }
+        if let blocked = instructedReplyBlockedReason(
+            appBundle: appBundle,
+            expectedTarget: expectedTarget,
+            targetIsCurrent: targetIsCurrent
+        ) {
+            recordCloudPauseSkipped(kind: kind, reason: blocked, trace: trace)
+            return silence(Self.silenceReason(for: blocked), rawCandidate?.isEmpty == false)
+        }
+        guard let rawCandidate,
+              !rawCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            recordCloudPauseSkipped(kind: kind, reason: .providerEmpty, trace: trace)
+            return silence(.emptyOutput, false)
+        }
+
+        let additionalGroundingSources = groundingSources(providerResponse?.groundingSnippets ?? [])
         // A fresh request asked for two takes, a steering request for one.
         // Output without the delimiter is one take; an output that splits
         // into nothing is still judged whole, exactly as before.
@@ -2169,7 +2271,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
         var servedTakes: [String] = []
         var firstRejection: (skip: CloudPauseSkipReason, reason: SuggestionDecisionReason)?
         for rawTake in rawTakes {
-            switch servedTake(rawTake) {
+            switch servedTake(rawTake, sources: additionalGroundingSources) {
             case let .served(text):
                 guard !servedTakes.contains(where: { Self.isSameTake($0, text) }) else { continue }
                 servedTakes.append(text)
@@ -2480,6 +2582,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
         case replyOutcome(ReplyOutcomeEvent)
         case instructedReplyEvent(InstructedReplyEvent)
         case voiceInstruction(VoiceInstructionCommand, app: String?)
+        /// The second take of a landed `@@` reply, by ticket.
+        case alternate(String)
     }
 
     /// Why the `@@` voice option may not listen right now, or `nil`.
@@ -2917,6 +3021,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.voiceInstruction == nil,
                   request.instructionIsSpoken == nil,
                   request.speculative == nil,
+                  request.alternateTicket == nil,
                   PersonalHistoryEvent.validBatch(events) else {
                 return .failure(WireError.invalid)
             }
@@ -2937,6 +3042,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.voiceInstruction == nil,
                   request.instructionIsSpoken == nil,
                   request.speculative == nil,
+                  request.alternateTicket == nil,
                   event.isValid else {
                 return .failure(WireError.invalid)
             }
@@ -2957,10 +3063,32 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.voiceInstruction == nil,
                   request.instructionIsSpoken == nil,
                   request.speculative == nil,
+                  request.alternateTicket == nil,
                   event.isValid else {
                 return .failure(WireError.invalid)
             }
             return .success(.instructedReplyEvent(event))
+        }
+        if let ticket = request.alternateTicket {
+            guard UUID(uuidString: ticket) != nil,
+                  request.context.isEmpty, request.app == nil,
+                  request.personalHistoryEvents == nil,
+                  request.screenMemoryEvent == nil,
+                  request.replyOutcomeEvent == nil,
+                  request.fieldSessionIdentifier == nil,
+                  request.experimentArm == nil,
+                  request.opportunityID == nil,
+                  request.streamResponses == nil,
+                  request.requestKind == nil,
+                  request.instruction == nil,
+                  request.refineText == nil,
+                  request.instructedReplyEvent == nil,
+                  request.instructionIsSpoken == nil,
+                  request.speculative == nil,
+                  request.voiceInstruction == nil else {
+                return .failure(WireError.invalid)
+            }
+            return .success(.alternate(ticket))
         }
         if let command = request.voiceInstruction {
             let isListen = command.action == .listen
@@ -2979,6 +3107,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.instructedReplyEvent == nil,
                   request.instructionIsSpoken == nil,
                   request.speculative == nil,
+                  request.alternateTicket == nil,
                   command.isValid else {
                 return .failure(WireError.invalid)
             }
@@ -2999,6 +3128,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.voiceInstruction == nil,
                   request.instructionIsSpoken == nil,
                   request.speculative == nil,
+                  request.alternateTicket == nil,
                   UUID(uuidString: event.sessionIdentifier) != nil else {
                 return .failure(WireError.invalid)
             }
@@ -3020,6 +3150,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
               request.screenMemoryEvent == nil,
               request.instructedReplyEvent == nil,
               request.voiceInstruction == nil,
+              request.alternateTicket == nil,
               Self.acceptsCompletionContext(
                   request.context,
                   kind: effectiveKind,

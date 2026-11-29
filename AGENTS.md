@@ -101,15 +101,23 @@ safer, or simpler.
     - `notes`: only when memories are
     - `drafting`: when the cloud call starts
 
-    The finished reply types out in at most 0.7 s as marked text after the
-    still-untouched command, before the same single verified `insertText`.
-    Escape, a click, focus loss, or Secure Input during that reveal restores
-    exactly as above.
+    The finished reply shows in one marked frame after the still-untouched
+    command and lands on the next tick through the same single verified
+    `insertText` (owner asked for maximum speed, 2026-11-29: the reply is
+    already written and checked, so no typewriter). Escape, a click, focus
+    loss, or Secure Input in that instant restores exactly as above.
 
     A fresh reply may carry one alternate take. The prompt asks for two takes
     separated by a `===` line, and each take passes every filter on its own.
-    ⌥Tab swaps the other take in place with the same replacement
-    verification. Typing `@@ <instruction>` right after a fresh, unedited
+    The first take lands as soon as its delimiter line has streamed in and it
+    has passed every serving filter (with the memories the prompt used); the
+    second keeps writing in the same turn and is fetched by a random ticket
+    over the local socket (memory only, 60 s), passes the same filters, and
+    then offers the flip. Nothing unfiltered is ever shown. A rejected first
+    take waits for the whole reply so the second can still serve, and a
+    refine never lands early. Reply Lab is written when the turn ends, with
+    the whole turn. ⌥Tab swaps the other take in place with the same
+    replacement verification. Typing `@@ <instruction>` right after a fresh, unedited
     reply rewrites that reply: `refineText` is scrubbed like the instruction
     and counts as grounding, and the reply plus command are replaced in one
     verified insert.

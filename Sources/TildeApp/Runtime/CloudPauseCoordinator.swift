@@ -762,6 +762,11 @@ actor CloudPauseCoordinator {
         }
         timing?.set("memoryMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: memoryStartedAt))
         timing?.set("memories", count: memories.count)
+        // A fresh @@ reply may land with its first take while the second is
+        // still being written; the host's fact check needs the memories now.
+        let takeOne = promptKind == .instructedReply && request.refineText == nil
+            ? InstructedReplyTakeOneSink.current : nil
+        takeOne?.setGroundingSnippets(memories.map(\.text))
 
         guard isEnabled(), !Task.isCancelled else {
             if !isEnabled() { await stop() }
@@ -874,12 +879,21 @@ actor CloudPauseCoordinator {
         }
         timing?.set("clientMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: clientStartedAt))
         let cloudStartedAt = ProcessInfo.processInfo.systemUptime
+        var onText: (@Sendable (String) -> Void)?
+        if let sink = takeOne {
+            onText = { @Sendable (streamed: String) -> Void in
+                if let first = CloudPausePromptBuilder.completedFirstTake(inStreamed: streamed) {
+                    sink.offer(first)
+                }
+            }
+        }
         let result = await client.complete(
             prompt: prompt,
             timeoutNanoseconds: promptKind == .instructedReply
                 ? instructedReplyTurnTimeoutNanoseconds
                 : turnTimeoutNanoseconds,
-            scopeKey: scopeKey
+            scopeKey: scopeKey,
+            onText: onText
         )
         timing?.set("cloudMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: cloudStartedAt))
         if let firstToken = result.firstTokenMilliseconds {

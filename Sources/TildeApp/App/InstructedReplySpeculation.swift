@@ -8,14 +8,23 @@ import TildeCore
 final class SpeculativeReplyLabWrites: @unchecked Sendable {
     private let lock = NSLock()
     private var writes: [@Sendable (String?) -> Void] = []
+    /// Set once the speculation is used; a write that arrives later (a
+    /// first take that landed early writes Reply Lab when the whole turn
+    /// ends) runs under it at once.
+    private var usedReplyID: String??
 
     func add(_ write: @escaping @Sendable (String?) -> Void) {
-        lock.withLock { writes.append(write) }
+        let replyID = lock.withLock { () -> String?? in
+            if usedReplyID == nil { writes.append(write) }
+            return usedReplyID
+        }
+        if let replyID { write(replyID) }
     }
 
     /// Runs every held write under `replyID`, once.
     func flush(replyID: String?) {
         let pending = lock.withLock { () -> [@Sendable (String?) -> Void] in
+            usedReplyID = .some(replyID)
             defer { writes = [] }
             return writes
         }
