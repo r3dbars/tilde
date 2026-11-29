@@ -216,6 +216,17 @@ safer, or simpler.
     Speculation outcomes and every stage timing are logged as numbers and
     fixed tokens only (`instructed-reply-speculation`,
     `instructed-reply-timing`, `instructed-reply-latency`).
+  - **Space in an empty box summons `@@` (owner-approved, 2026-11-29):**
+    with Cloud Pause ON, plain Space in a completely empty, eligible text
+    box (caret at 0, nothing marked, length 0) makes the keyboard type
+    `@@` itself and arm the command. With Talk to `@@` on, that same Space
+    then decides tap (`@@ `, command mode) or hold (listen) exactly as
+    after a typed `@@`; with it off, the Space is the command's space. One
+    Backspace on a summoned command that is still just `@@` or `@@ `
+    removes all of it. Never in a box with any text, under Secure Input, in
+    excluded apps, or in code editors and terminals
+    (`InstructedReplySummonPolicy`). Nothing is sent by summoning; a typed
+    `@@` keeps working everywhere.
   - **The command owns the caret:** while an `@@` hint or runway, a reply
     being written, a listening line, or a tap-or-hold Space is up, no ghost
     suggestion may be shown (a suggestion that arrives is dismissed, stage

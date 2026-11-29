@@ -5302,9 +5302,9 @@ struct GhostInputControllerInstructedReplyTests {
 
     private var tabKey: NSEvent { key("\t", keyCode: 48) }
     private var optionTabKey: NSEvent { key("\t", keyCode: 48, modifiers: [.option]) }
-    private var backtickKey: NSEvent { key("`", keyCode: 50) }
     private var backspaceKey: NSEvent { key("\u{7F}", keyCode: 51) }
     private var leftArrowKey: NSEvent { key("\u{F702}", keyCode: 123, modifiers: [.numericPad, .function]) }
+    private var backtickKey: NSEvent { key("`", keyCode: 50) }
 
     /// Types `text` one key at a time. Synchronous, so no other suite can
     /// adopt a different served configuration in between.
@@ -6906,6 +6906,110 @@ struct GhostInputControllerInstructedReplyTests {
 
     static let calmPauseInstruction = "I am trying this right now, help me tell this system what I think of it?"
     static let calmPauseTyped = "@@" + calmPauseInstruction
+
+    // MARK: - Space in an empty box summons @@
+
+    @Test("Space in an empty box: Tilde types @@; a tap arms the command, and typing + Return writes the reply")
+    func spaceSummonsTapThenType() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let voice = VoiceListenGate()
+            let h = makeHarness(text: "", recorder: recorder)
+            attachVoice(h, voice)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect((h.client.text ?? "").hasPrefix("@@"))
+            #expect(h.stages.stages.contains("summon"))
+            #expect(h.client.markedText == InstructedReplyFeel.armedHintFrame(host: .native, cloudPauseEnabled: true, voiceEnabled: true).text)
+            // Letting go quickly is a tap: command mode.
+            #expect(h.controller.handle(spaceEvent(.keyUp), client: h.client))
+            #expect((h.client.text ?? "").hasPrefix("@@ "))
+            type("tell her thursday works", h)
+            readoptVoice()
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await eventually("reply requested") { recorder.calls.count == 1 }
+            readoptVoice()
+            let call = try #require(recorder.calls.first)
+            #expect(call.instruction == "tell her thursday works")
+            #expect(call.draft == "")
+            #expect(voice.listenCount == 0)
+        }
+    }
+
+    @Test("Space held in an empty box: Tilde types @@ and listens")
+    func spaceSummonsHoldTalks() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let h = makeHarness(text: "")
+            attachVoice(h, voice)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            #expect(h.controller.isVoiceListeningForTesting)
+            #expect(h.stages.stages.contains("listening-hold"))
+            #expect((h.client.text ?? "").hasPrefix("@@"))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            await voice.waitForCancel()
+            readoptVoice()
+        }
+    }
+
+    @Test("Space in an empty box with Talk to @@ off arms the command at once; one Backspace takes it all back")
+    func spaceSummonsWithoutVoiceAndBackspaceUndoes() async throws {
+        try await withCloudPause {
+            let h = makeHarness(text: "")
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect((h.client.text ?? "").hasPrefix("@@ "))
+            #expect(h.client.markedText == InstructedReplyFeel.armedHintFrame(host: .native, cloudPauseEnabled: true).text)
+            #expect(h.controller.handle(backspaceKey, client: h.client))
+            #expect(h.client.text == "")
+            #expect(h.client.markedText.isEmpty)
+            #expect(h.stages.stages.contains("summon-removed"))
+            // A second Backspace is the host's own.
+            #expect(!h.controller.handle(backspaceKey, client: h.client))
+        }
+    }
+
+    @Test("Space never summons in a box with text, with Cloud Pause off, or in code editors and terminals")
+    func spaceSummonsOnlyWhereItShould() async throws {
+        try await withCloudPause {
+            let typed = makeHarness(text: "")
+            type("Hey", typed)
+            _ = typed.controller.handle(spaceEvent(.keyDown), client: typed.client)
+            #expect(!(typed.client.text ?? "").contains("@@"))
+            #expect(!typed.stages.stages.contains("summon"))
+
+            let editor = makeHarness(text: "", bundle: "com.apple.dt.Xcode")
+            _ = editor.controller.handle(spaceEvent(.keyDown), client: editor.client)
+            #expect(!(editor.client.text ?? "").contains("@@"))
+            #expect(!editor.stages.stages.contains("summon"))
+        }
+        try await withCloudPause(false) {
+            let off = makeHarness(text: "")
+            _ = off.controller.handle(spaceEvent(.keyDown), client: off.client)
+            #expect(!(off.client.text ?? "").contains("@@"))
+        }
+        #expect(InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: "com.apple.MobileSMS"))
+        #expect(InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: "com.tinyspeck.slackmacgap"))
+        #expect(!InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: "com.jetbrains.intellij"))
+        #expect(!InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: "com.apple.Terminal"))
+        #expect(!InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: ""))
+    }
+
+    @Test("Chrome-like host: Space in an empty box summons, the runway follows the typing, and Return starts the reply")
+    func spaceSummonsOnCalmHost() async throws {
+        try await withCloudPause {
+            let recorder = InstructedCallRecorder()
+            let h = makeHarness(text: "", bundle: "com.google.Chrome", recorder: recorder)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect((h.client.text ?? "").hasPrefix("@@ "))
+            type("say thursday works for me", h)
+            #expect(h.client.markedText == InstructedReplyFeel.runwayRestFrame(host: .calm).text)
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await eventually("reply requested") { recorder.calls.count == 1 }
+            #expect(recorder.calls.first?.instruction == "say thursday works for me")
+        }
+    }
 
     @Test("Speculative @@: short instructions never speculate")
     func shortInstructionDoesNotSpeculate() async throws {

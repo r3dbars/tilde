@@ -472,6 +472,9 @@ final class GhostInputController: IMKInputController {
     /// Speculative `@@`: the pending typing-pause timer, the last
     /// instruction sent ahead, and how many were sent for the current
     /// command (at most `maximumSpeculationsPerCommand`).
+    /// Set when Space in an empty box typed the `@@` for the writer: one
+    /// Backspace on the still-empty command takes all of it back.
+    private var summonedCommand: (bundle: String, fieldGeneration: Int)?
     private var speculationTimer: Task<Void, Never>?
     private var lastSpeculationKey: String?
     private var speculationCount: (command: String, count: Int)?
@@ -1012,6 +1015,12 @@ final class GhostInputController: IMKInputController {
            beginVoiceHoldIfArmed(hint, client: client) {
             return true
         }
+        // Space in an empty box summons `@@`: Tilde types the `@@` itself;
+        // a tap arms the command, a hold talks.
+        if event.keyCode == 49, chordModifiers.isEmpty, !event.isARepeat, suspendedHint == nil,
+           summonInstructedReplyInEmptyField(client) {
+            return true
+        }
         // ⌥Tab flips a fresh reply's takes; while the `1/2 ⇅` label is up,
         // plain ↑/↓ flip too (arrow keys always carry `.function`). Without
         // the label, arrows stay the host's caret keys.
@@ -1237,6 +1246,9 @@ final class GhostInputController: IMKInputController {
             return wasVisible || dismissedInstructedReplyOverlay
 
         case 51: // The host owns deletion; wait for the next typed character.
+            if removeSummonedCommand(client) {
+                return true
+            }
             breakHistorySegment()
             dismiss(client, reason: .delete)
             resetFallback()
@@ -7165,6 +7177,84 @@ final class GhostInputController: IMKInputController {
                 instructionIsSpoken: spoken
             )
         }
+    }
+
+    // MARK: Space in an empty box summons @@
+
+    /// Space pressed in a completely empty, eligible text box: Tilde types
+    /// `@@` itself and arms the command. With Talk to `@@` on, the same
+    /// Space then decides tap (command mode, `@@ `) or hold (listen),
+    /// exactly as it does after a typed `@@`. Returns `false` (and changes
+    /// nothing) anywhere else, so Space types a space as always.
+    private func summonInstructedReplyInEmptyField(_ client: IMKTextInput) -> Bool {
+        guard instructedReplyJob == nil, voiceListening == nil, voiceHoldPending == nil,
+              instructedReplyFlipLabel == nil, pendingInstructedReplyFlip == nil,
+              !isSecureEventInputEnabled() else { return false }
+        let bundle = client.bundleIdentifier() ?? ""
+        guard Self.isInstructedReplyEligible(
+            cloudPauseEnabled: ServedConfiguration.cloudPauseEnabled,
+            suggestionsActive: Self.suggestionsActiveInDefaults(),
+            isSecureInput: false,
+            bundleIdentifier: bundle
+        ), InstructedReplySummonPolicy.allowsSummon(bundleIdentifier: bundle) else { return false }
+        // A drafted reply ghost in the empty box gives way to the summon.
+        if state.isVisible { dismiss(client, reason: .replaced) }
+        let selection = client.selectedRange()
+        guard selection.location == 0, selection.length == 0,
+              client.markedRange().location == NSNotFound,
+              client.length() == 0 else { return false }
+        cancelPendingWork()
+        cancelCloudPauseWork(cancelInFlight: true)
+        client.insertText("@@", replacementRange: Self.unset)
+        typedFallback = ""
+        fallbackOwner = FallbackOwner(bundle: bundle, caret: 0)
+        appendFallback("@@", for: client)
+        summonedCommand = (bundle, replyLabFieldGeneration)
+        prewarmFeelSoundsIfNeeded()
+        recordInstructedReplyStage("summon")
+        let style = ghostStyle(client)
+        cachedGhostStyle = nil
+        let hint = InstructedReplyHint(
+            id: UUID(),
+            kind: .armed,
+            bundleIdentifier: bundle,
+            commandLocation: 0,
+            commandText: "@@",
+            fieldGeneration: replyLabFieldGeneration,
+            style: style,
+            isCalmHost: usesCalmReveal(for: bundle),
+            frameText: ""
+        )
+        if beginVoiceHoldIfArmed(hint, client: client) {
+            playFeelCue(.arm)
+            return true
+        }
+        // Talk to `@@` is off: the Space is the command's space.
+        client.insertText(" ", replacementRange: Self.unset)
+        appendFallback(" ", for: client)
+        showArmedHint(for: hint, commandText: "@@ ", client: client)
+        playFeelCue(.arm)
+        return true
+    }
+
+    /// Backspace on a summoned command that is still just `@@` or `@@ `
+    /// removes all of it, so a stray Space in an empty box costs one key.
+    private func removeSummonedCommand(_ client: IMKTextInput) -> Bool {
+        guard let summoned = summonedCommand else { return false }
+        summonedCommand = nil
+        guard summoned.bundle == (client.bundleIdentifier() ?? ""),
+              summoned.fieldGeneration == replyLabFieldGeneration,
+              instructedReplyJob == nil, voiceListening == nil else { return false }
+        dropVoiceHold()
+        let length = client.length()
+        guard length == 2 || length == 3,
+              let text = client.attributedSubstring(from: NSRange(location: 0, length: length))?.string,
+              text == "@@" || text == "@@ " else { return false }
+        client.insertText("", replacementRange: NSRange(location: 0, length: length))
+        resetFallback()
+        seedFallbackOwnerOnFocus(client: client)
+        recordInstructedReplyStage("summon-removed")
+        return true
     }
 
     // MARK: Hold Space to talk
