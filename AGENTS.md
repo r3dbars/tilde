@@ -109,8 +109,15 @@ safer, or simpler.
 
     A fresh reply may carry one alternate take. The prompt asks for two takes
     separated by a `===` line, and each take passes every filter on its own.
-    ⌥Tab swaps the other take in place with the same replacement
-    verification. Typing `@@ <instruction>` right after a fresh, unedited
+    The first take lands as soon as its delimiter line has streamed in and it
+    has passed every serving filter (with the memories the prompt used); the
+    second keeps writing in the same turn and is fetched by a random ticket
+    over the local socket (memory only, 60 s), passes the same filters, and
+    then offers the flip. Nothing unfiltered is ever shown. A rejected first
+    take waits for the whole reply so the second can still serve, and a
+    refine never lands early. Reply Lab is written when the turn ends, with
+    the whole turn. ⌥Tab swaps the other take in place with the same
+    replacement verification. Typing `@@ <instruction>` right after a fresh, unedited
     reply rewrites that reply: `refineText` is scrubbed like the instruction
     and counts as grounding, and the reply plus command are replaced in one
     verified insert.

@@ -31,12 +31,29 @@ struct CloudPauseResult: Equatable, Sendable {
 
 protocol CloudPauseCompletionServing: AnyObject, Sendable {
     func complete(prompt: String, timeoutNanoseconds: UInt64, scopeKey: String?) async -> CloudPauseResult
+    /// The same turn, also handing `onText` the whole streamed text so far
+    /// each time a chunk arrives (clients that cannot stream ignore it).
+    func complete(
+        prompt: String,
+        timeoutNanoseconds: UInt64,
+        scopeKey: String?,
+        onText: (@Sendable (String) -> Void)?
+    ) async -> CloudPauseResult
     func prewarm() async
     func stop() async
     func availabilityStatus() async -> CloudPauseClientStatus
 }
 
 extension CloudPauseCompletionServing {
+    func complete(
+        prompt: String,
+        timeoutNanoseconds: UInt64,
+        scopeKey: String?,
+        onText: (@Sendable (String) -> Void)?
+    ) async -> CloudPauseResult {
+        await complete(prompt: prompt, timeoutNanoseconds: timeoutNanoseconds, scopeKey: scopeKey)
+    }
+
     func complete(prompt: String, timeoutNanoseconds: UInt64) async -> CloudPauseResult {
         await complete(prompt: prompt, timeoutNanoseconds: timeoutNanoseconds, scopeKey: nil)
     }

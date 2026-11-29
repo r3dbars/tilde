@@ -382,6 +382,8 @@ final class GhostInputController: IMKInputController {
     var voiceHoldSleepForTesting: (@Sendable (UInt64) async -> Void)?
     /// Test seam: the clock that times the held Space's repeats.
     var voiceUptimeForTesting: (() -> TimeInterval)?
+    /// Test seam: answers a late take-2 fetch instead of the socket.
+    var instructedReplyAlternateForTesting: (@Sendable (String) async -> String?)?
     /// Test seam: observes speculative `@@` requests instead of the socket.
     var onInstructedReplySpeculationForTesting: ((InstructedReplyTestRequest) -> Void)?
     /// Test seam: waits out the typing pause before a typed speculation.
@@ -4818,6 +4820,9 @@ final class GhostInputController: IMKInputController {
         var requestedAt: Date?
         var isSpoken = false
         var firstVisibleAt: Date?
+        /// The app landed take 1 before take 2 was finished; take 2 is
+        /// fetched with this ticket after the reply lands.
+        var alternateTicket: String?
         var requestTask: Task<Void, Never>?
         var spinnerTask: Task<Void, Never>?
         var timeoutTask: Task<Void, Never>?
@@ -5765,6 +5770,9 @@ final class GhostInputController: IMKInputController {
         // A steering follow-up is one rewrite; only a fresh `@@` offers a
         // second take.
         let alternate = job.isRefine ? nil : Self.instructedReplyAlternate(response, primary: text)
+        if !job.isRefine, alternate == nil, let ticket = response.alternateTicket {
+            instructedReplyJob?.alternateTicket = ticket
+        }
         if beginInstructedReplyReveal(jobID: jobID, client: client, text: text, alternate: alternate) {
             return
         }
@@ -7839,6 +7847,43 @@ final class GhostInputController: IMKInputController {
             fieldGeneration: replyLabFieldGeneration,
             insertedAt: currentTime()
         )
+        if alternate == nil, let ticket = job.alternateTicket {
+            fetchLateAlternate(ticket: ticket, replyID: job.replyID)
+        }
+    }
+
+    /// Take 1 landed while take 2 was still being written: fetch take 2
+    /// and offer the ⌥Tab flip when it arrives, if the reply is still the
+    /// fresh, untouched one.
+    private func fetchLateAlternate(ticket: String, replyID: String) {
+        let fetch = instructedReplyAlternateForTesting
+        Task { [weak self] in
+            let alternate: String?
+            if let fetch {
+                alternate = await fetch(ticket)
+            } else {
+                alternate = await GhostBrainClient.fetchInstructedReplyAlternate(ticket: ticket)
+            }
+            guard let alternate else { return }
+            await self?.attachLateAlternate(alternate, replyID: replyID)
+        }
+    }
+
+    @MainActor
+    private func attachLateAlternate(_ alternate: String, replyID: String) {
+        guard var fresh = freshInstructedReply,
+              fresh.replyID == replyID,
+              fresh.takes.count == 1,
+              fresh.index == 0 else { return }
+        let trimmed = alternate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != fresh.current else { return }
+        fresh.takes.append(trimmed)
+        freshInstructedReply = fresh
+        recordInstructedReplyStage("late-alternate")
+        guard let client = activeClient(),
+              (client.bundleIdentifier() ?? "") == fresh.bundleIdentifier,
+              instructedReplyFlipLabel == nil else { return }
+        showInstructedReplyFlipLabel(client, justFlipped: false)
     }
 
     /// The fresh reply, while it still belongs to this exact field.

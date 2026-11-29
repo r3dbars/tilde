@@ -248,6 +248,8 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
         let promptRequestId: Int64
         var firstTokenAtNanos: UInt64?
         var streamedText = ""
+        /// Hands the caller the whole streamed text after each chunk.
+        var onText: (@Sendable (String) -> Void)?
         var continuation: CheckedContinuation<TurnOutcome, Never>?
         var timeoutTask: Task<Void, Never>?
     }
@@ -261,6 +263,9 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
     /// Whether this turn finished on the reply's end marker instead of the
     /// CLI's own (slower) "turn done".
     private var turnEndedAtMarker = false
+    /// Per-turn text observers, by generation, so a superseded turn never
+    /// receives a newer turn's observer.
+    private var textObservers: [UInt64: @Sendable (String) -> Void] = [:]
     private let transport: any CodexProcessTransport
     private let executablePathProvider: @Sendable () -> String?
     private let isEnabledProvider: @Sendable () -> Bool
@@ -405,7 +410,23 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
         await tearDownProcess(clearBackoff: true)
     }
 
+    func complete(
+        prompt: String,
+        timeoutNanoseconds: UInt64,
+        scopeKey: String?,
+        onText: (@Sendable (String) -> Void)?
+    ) async -> CloudPauseResult {
+        pendingTextObserver = onText
+        return await complete(prompt: prompt, timeoutNanoseconds: timeoutNanoseconds, scopeKey: scopeKey)
+    }
+
+    /// Set by the observing `complete` just before it calls through; taken
+    /// by the turn's generation the moment it is allocated.
+    private var pendingTextObserver: (@Sendable (String) -> Void)?
+
     func complete(prompt: String, timeoutNanoseconds: UInt64, scopeKey: String?) async -> CloudPauseResult {
+        let observer = pendingTextObserver
+        pendingTextObserver = nil
         let startedAtNanos = nowNanoseconds()
         guard isEnabledProvider() else {
             await stop()
@@ -467,6 +488,9 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
         nextGeneration &+= 1
         latestGeneration = generation
         trimAbortedGenerations()
+        textObservers = [:]
+        if let observer { textObservers[generation] = observer }
+        defer { textObservers.removeValue(forKey: generation) }
 
         // User completions always take immediate priority over any in-flight
         // background standby prime or earlier user turn.
@@ -1491,6 +1515,7 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
             acpSessionId: acpSessionId,
             promptRequestId: requestId
         )
+        turn.onText = textObservers[generation]
 
         let payload: [String: Any] = [
             "jsonrpc": "2.0",
@@ -1849,6 +1874,7 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
         }
         turn.streamedText += text
         activeTurn = turn
+        turn.onText?(turn.streamedText)
         if let body = Self.bodyBeforeReplyEndMarker(turn.streamedText) {
             endTurnAtMarker(turn, body: body)
         }

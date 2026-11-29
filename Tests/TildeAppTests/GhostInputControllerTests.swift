@@ -5897,6 +5897,46 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
+    @Test("Take 1 lands with a ticket; take 2 is fetched after landing, then the flip label appears and ⌥Tab flips to it")
+    func lateAlternateEnablesFlip() async throws {
+        let primary = "Thursday works, but I'll be a bit late!"
+        let alternate = "Thursday's fine, I'll just be a little late."
+        let ticket = UUID().uuidString
+        let firstTake: @Sendable (String) -> GhostBrainResponse = { id in
+            Self.stamped(GhostBrainResponse.suggestion(primary, register: .chat, source: .cloudPause, alternates: nil)
+                .withAlternateTicket(ticket)
+                .stamped(opportunityID: id, reason: .shown, generated: true))
+        }
+        try await withSounds {
+            let feel = ManualSleepClock()
+            let h = makeHarness(reply: firstTake, feelClock: feel)
+            let fetched = InstructedCallRecorder()
+            h.controller.instructedReplyAlternateForTesting = { asked in
+                fetched.record(GhostInputController.InstructedReplyTestRequest(
+                    draft: "", instruction: asked, refineText: nil, app: "", replyID: asked, streamResponses: false
+                ))
+                return alternate
+            }
+            #expect(h.controller.handle(returnKey, client: h.client))
+            for _ in GhostInputController.instructedReplyRevealFrames(reply: primary, host: .native).indices {
+                await feel.waitForSleeps(count: 1)
+                adoptSounds()
+                #expect(feel.fireNext() != nil)
+            }
+            _ = await h.stages.waitFor { $0 == "inserted" }
+            _ = await h.stages.waitFor { $0 == "late-alternate" }
+            adoptSounds()
+            #expect(fetched.calls.map(\.instruction) == [ticket])
+            await eventually("flip label") {
+                h.client.markedText == InstructedReplyFeel.flipLabel(index: 0, count: 2, justFlipped: false, host: .native).text
+            }
+            adoptSounds()
+            #expect(h.controller.handle(optionTabKey, client: h.client))
+            #expect(h.client.insertTextCalls.last == alternate)
+            #expect(h.controller.freshInstructedReplyTakeForTesting == alternate)
+        }
+    }
+
     @Test("⌥Tab flips a fresh two-take reply in one verified insert, with the label, its cues, and every guard")
     func optionTabFlip() async throws {
         let primary = "Thursday works, but I'll be a bit late!"

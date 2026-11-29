@@ -162,7 +162,7 @@ public enum DiagnosticsMetadataRedactor {
              // after the cloud) and its sizes. Whole numbers only.
              "sceneMilliseconds", "prepMilliseconds", "providerMilliseconds", "postMilliseconds",
              "memoryMilliseconds", "promptBuildMilliseconds", "clientMilliseconds",
-             "cloudMilliseconds", "cleanMilliseconds", "sessionMilliseconds",
+             "cloudMilliseconds", "cleanMilliseconds", "sessionMilliseconds", "takeOneMilliseconds",
              "memories", "promptChars", "outputChars",
              // `voice-timing` / `voice-transcribe-timing` (Talk to `@@`): mic
              // start, talk length, final transcript after release, model load,

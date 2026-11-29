@@ -107,6 +107,19 @@ enum GhostBrainClient {
         )
     }
 
+    /// The second take of an `@@` reply that landed with its first take,
+    /// by ticket; the app holds the request until take 2 is written.
+    static func fetchInstructedReplyAlternate(ticket: String) async -> String? {
+        let response = await send(
+            GhostBrainRequest(alternateTicket: ticket),
+            timeoutNanoseconds: 9_000_000_000
+        )
+        guard response.final, response.outcome == .suggestion,
+              let text = response.suggestion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        return text
+    }
+
     /// Asks the app to start writing an `@@` reply ahead of the writer's
     /// send (a pause while typing the instruction, or while talking). The
     /// request is built exactly like the real one, so the app can serve the
