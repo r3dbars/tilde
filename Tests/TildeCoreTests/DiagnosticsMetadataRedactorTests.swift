@@ -90,6 +90,34 @@ struct DiagnosticsMetadataRedactorTests {
         // Nothing free-text ever gets through the "mode"/"turns"/"refs" keys.
         #expect(field("mode", "hey are you around") == "mode=String(18 chars)")
         #expect(field("turns", "3 (Slack)") == "turns=String(9 chars)")
+        // Attribution shape added for empty-cursor click diagnostics.
+        #expect(field("capture", "window") == "capture=window")
+        #expect(field("capture", "display") == "capture=display")
+        #expect(field("newest", "other") == "newest=other")
+        #expect(field("newest", "self") == "newest=self")
+        #expect(field("newest", "none") == "newest=none")
+        #expect(field("appBlocks", "12") == "appBlocks=12")
+        #expect(field("windowBlocks", "0") == "windowBlocks=0")
+        #expect(field("ageMilliseconds", "840") == "ageMilliseconds=840")
+        #expect(field("targetWindow", "true") == "targetWindow=true")
+        #expect(field("newest", "Can we meet?") == "newest=String(12 chars)")
+        #expect(field("capture", "Messages") == "capture=String(8 chars)")
+    }
+
+    @Test("Cloud pause funnel and read-ahead drop reasons survive as fixed tokens")
+    func keepsCloudPauseFunnelFields() {
+        #expect(field("stage", "served") == "stage=served")
+        #expect(field("stage", "scene-not-actionable") == "stage=scene-not-actionable")
+        #expect(field("origin", "hit") == "origin=hit")
+        #expect(field("origin", "joined") == "origin=joined")
+        #expect(field("origin", "live") == "origin=live")
+        #expect(field("reason", "declined") == "reason=declined")
+        #expect(field("reason", "filtered") == "reason=filtered")
+        #expect(field("reason", "stale") == "reason=stale")
+        #expect(field("sceneWaitMilliseconds", "173") == "sceneWaitMilliseconds=173")
+        #expect(field("app", "com.apple.MobileSMS") == "app=com.apple.MobileSMS")
+        #expect(field("stage", "Thursday works") == "stage=String(14 chars)")
+        #expect(field("stage", "scene-waited") == "stage=String(12 chars)")
     }
 
     @Test("The screen-capture-completed/-failed kind field survives as its literal enum case")
@@ -114,6 +142,14 @@ struct DiagnosticsMetadataRedactorTests {
         // Accept-to-parsed handshake on its own timing event: the peer
         // code-signature verification plus the wire read.
         #expect(field("handshakeMilliseconds", "12") == "handshakeMilliseconds=12")
+        // Pre-inference overhead, settled time, and prompt/cache token counts.
+        #expect(field("preInferenceMilliseconds", "3") == "preInferenceMilliseconds=3")
+        #expect(field("settledMilliseconds", "43") == "settledMilliseconds=43")
+        #expect(field("promptTokens", "18") == "promptTokens=18")
+        #expect(field("cachedTokens", "512") == "cachedTokens=512")
+        #expect(field("predictedTokens", "6") == "predictedTokens=6")
+        #expect(field("kind", "scaffold") == "kind=scaffold")
+        #expect(field("kind", "scene") == "kind=scene")
         // Nothing free-text ever gets through any of these keys either.
         #expect(field("milliseconds", "private") == "milliseconds=String(7 chars)")
         #expect(field("waitedMilliseconds", "-5") == "waitedMilliseconds=String(2 chars)")
@@ -127,6 +163,51 @@ struct DiagnosticsMetadataRedactorTests {
         #expect(field("outcome", "disabled") == "outcome=disabled")
         // Nothing free-text ever gets through the "outcome" key either.
         #expect(field("outcome", "maybe") == "outcome=String(5 chars)")
+    }
+
+    @Test("Cloud pause timing fields survive as fixed vocabulary, booleans, and milliseconds")
+    func keepsCloudPauseTimingFields() {
+        #expect(field("firstTokenMilliseconds", "1180") == "firstTokenMilliseconds=1180")
+        #expect(field("firstTokenMilliseconds", "none") == "firstTokenMilliseconds=none")
+        #expect(field("totalMilliseconds", "1420") == "totalMilliseconds=1420")
+        #expect(field("rotatedThread", "true") == "rotatedThread=true")
+        #expect(field("rotatedThread", "false") == "rotatedThread=false")
+        #expect(field("rotatedThread", "secret") == "rotatedThread=String(6 chars)")
+        for outcome in ["completed", "empty", "timeout", "cancelled", "superseded", "cli-missing", "unavailable", "off"] {
+            #expect(field("outcome", outcome) == "outcome=\(outcome)")
+        }
+    }
+
+    @Test("Cloud pause skip event and fixed reason vocabulary survive while freeform text is redacted")
+    func keepsCloudPauseSkipReasonsAndRedactsFreeform() {
+        #expect(DiagnosticsMetadataRedactor.logSafeEvent("cloud-pause-skipped") == "cloud-pause-skipped")
+        #expect(field("kind", "empty-cursor") == "kind=empty-cursor")
+        #expect(field("kind", "pause-escalation") == "kind=pause-escalation")
+
+        let allowlistedReasons = [
+            "off", "paused", "excluded-app", "secure-input", "target-missing",
+            "scene-missing", "scene-sensitive", "scene-not-actionable", "scene-suppressed",
+            "empty-context", "provider-empty", "redaction-leak", "cleaned-empty",
+            "scene-echo", "unsupported-fact", "target-changed",
+        ]
+        for reason in allowlistedReasons {
+            #expect(field("reason", reason) == "reason=\(reason)")
+        }
+
+        // Freeform text MUST still be redacted even under reason/kind.
+        #expect(field("reason", "Running 5 mins late") == "reason=String(19 chars)")
+        #expect(field("reason", "user-secret-reason") == "reason=String(18 chars)")
+        #expect(field("kind", "custom-freeform") == "kind=String(15 chars)")
+    }
+
+    @Test("Cloud pause read-ahead event and fixed outcome vocabulary survive while freeform text is redacted")
+    func keepsCloudPauseReadAheadOutcomesAndRedactsFreeform() {
+        #expect(DiagnosticsMetadataRedactor.logSafeEvent("cloud-pause-readahead") == "cloud-pause-readahead")
+        for outcome in ["started", "hit", "joined", "skipped"] {
+            #expect(field("outcome", outcome) == "outcome=\(outcome)")
+        }
+        #expect(field("outcome", "Staging Redis moved to port 6380") == "outcome=String(32 chars)")
+        #expect(field("outcome", "scene-key-deadbeef") == "outcome=String(18 chars)")
     }
 
     @Test("Unknown and text-like fields expose shape only")
@@ -156,5 +237,20 @@ struct DiagnosticsMetadataRedactorTests {
 
     private func field(_ key: String, _ value: String) -> String {
         DiagnosticsMetadataRedactor.logSafeField(forKey: key, value: value)
+    }
+}
+
+extension DiagnosticsMetadataRedactorTests {
+    @Test("The instructed-reply funnel event keeps its kind, stage, app, and duration but never text")
+    func instructedReplyFunnel() {
+        #expect(DiagnosticsMetadataRedactor.logSafeEvent("instructed-reply") == "instructed-reply")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "kind", value: "instructed-reply") == "kind=instructed-reply")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "served") == "stage=served")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "unsupported-fact") == "stage=unsupported-fact")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "declined-note") == "stage=declined-note")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "unreachable-note") == "stage=unreachable-note")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "totalMilliseconds", value: "1840") == "totalMilliseconds=1840")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "tell her thursday") == "stage=String(17 chars)")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "instruction", value: "tell her") == "metadata=String(8 chars)")
     }
 }

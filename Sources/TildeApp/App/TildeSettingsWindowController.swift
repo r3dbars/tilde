@@ -12,7 +12,13 @@ final class TildeSettingsWindowController: NSWindowController, NSWindowDelegate 
     init(appDelegate: AppDelegate, personalHistory: PersonalHistoryController) {
         settingsModel = TildeSettingsViewModel(
             appDelegate: appDelegate,
-            personalHistory: personalHistory
+            personalHistory: personalHistory,
+            onCloudPauseThinkerEnabledChanged: { [weak appDelegate] enabled in
+                appDelegate?.setCloudPauseThinkerEnabled(enabled)
+            },
+            onCloudPauseBackendChanged: { [weak appDelegate] backend in
+                appDelegate?.setCloudPauseBackend(backend)
+            }
         )
         progressModel = YourTildeViewModel(personalHistory: personalHistory)
         let rootView = TildeSettingsView(
@@ -162,6 +168,8 @@ private struct TildeSettingsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+
+                CloudPauseThinkerToggleRow(model: model)
             }
 
             Section {

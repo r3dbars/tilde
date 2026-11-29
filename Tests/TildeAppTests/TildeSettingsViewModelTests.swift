@@ -21,7 +21,8 @@ struct TildeSettingsViewModelTests {
                 store: EmptyPersonalHistoryStore(),
                 settings: settings
             ),
-            settings: settings
+            settings: settings,
+            deleteLocalOutcomeStores: {}
         )
         return (model, settings, defaults)
     }
@@ -57,7 +58,8 @@ struct TildeSettingsViewModelTests {
                     store: EmptyPersonalHistoryStore(),
                     settings: settings
                 ),
-                settings: settings
+                settings: settings,
+                deleteLocalOutcomeStores: {}
             )
         }
 
@@ -110,6 +112,108 @@ struct TildeSettingsViewModelTests {
         #expect(TildeAcceptKeys.summary.contains("accepts the whole suggestion"))
         #expect(TildeAcceptKeys.wholeSuggestionKeyDescription.contains("above Tab"))
         #expect(TildeAcceptKeys.readySummary.contains(TildeAcceptKeys.summary))
+    }
+
+    @Test("Cloud Pause Thinker starts off, persists, notifies hooks, and uses honest copy")
+    func cloudPauseThinkerToggleLifecycle() {
+        let keyboardName = "tilde.tests.settings-vm-kb.\(UUID().uuidString)"
+        let appName = "tilde.tests.settings-vm-app.\(UUID().uuidString)"
+        let keyboard = UserDefaults(suiteName: keyboardName)!
+        let app = UserDefaults(suiteName: appName)!
+        keyboard.removePersistentDomain(forName: keyboardName)
+        app.removePersistentDomain(forName: appName)
+        let settings = TildeSettings(keyboard: keyboard, app: app)
+
+        var observedCallbacks: [Bool] = []
+        var observedNotifications: [Bool] = []
+        var observedBackends: [CloudPauseBackendChoice] = []
+        var observedBackendNotifications: [String] = []
+        let observer = NotificationCenter.default.addObserver(
+            forName: .tildeCloudPauseThinkerEnabledDidChange,
+            object: nil,
+            queue: nil
+        ) { notification in
+            if let enabled = notification.userInfo?["enabled"] as? Bool {
+                observedNotifications.append(enabled)
+            }
+        }
+        let backendObserver = NotificationCenter.default.addObserver(
+            forName: .tildeCloudPauseBackendDidChange,
+            object: nil,
+            queue: nil
+        ) { notification in
+            if let backend = notification.userInfo?["backend"] as? String {
+                observedBackendNotifications.append(backend)
+            }
+        }
+        defer {
+            NotificationCenter.default.removeObserver(observer)
+            NotificationCenter.default.removeObserver(backendObserver)
+        }
+
+        let model = TildeSettingsViewModel(
+            appDelegate: nil,
+            personalHistory: PersonalHistoryController(
+                store: EmptyPersonalHistoryStore(),
+                settings: settings
+            ),
+            settings: settings,
+            onCloudPauseThinkerEnabledChanged: { observedCallbacks.append($0) },
+            onCloudPauseBackendChanged: { observedBackends.append($0) }
+        )
+
+        #expect(!model.cloudPauseThinkerEnabled)
+        #expect(model.cloudPauseBackend == .antigravityHydrogen)
+        #expect(model.privacySummaryText.contains("stay on this Mac"))
+        #expect(model.cloudPauseThinkerExplanation.contains("100% local"))
+        #expect(model.cloudPauseThinkerExplanation.contains("Antigravity"))
+        #expect(model.cloudPauseThinkerExplanation.contains("Codex"))
+        #expect(model.cloudPauseThinkerExplanation.contains("Transcripted"))
+        #expect(model.cloudPauseThinkerExplanation.contains("500 ms"))
+        #expect(model.cloudPauseThinkerExplanation.contains("background reply preparation"))
+        #expect(model.cloudPauseThinkerExplanation.contains("unanswered incoming message"))
+        #expect(model.cloudPauseThinkerExplanation.contains("Secure Input"))
+
+        model.setCloudPauseThinkerEnabled(true)
+        #expect(model.cloudPauseThinkerEnabled)
+        #expect(settings.cloudPauseThinkerEnabled)
+        #expect(model.privacySummaryText.contains("Cloud Pause Thinker"))
+        #expect(model.privacySummaryText.contains("Gemini 4 Hydrogen"))
+        #expect(model.privacySummaryText.contains("background reply preparation"))
+        #expect(model.privacySummaryText.contains("unanswered incoming message"))
+        #expect(observedCallbacks == [true])
+        #expect(observedNotifications == [true])
+
+        model.setCloudPauseBackend(.antigravityNeon)
+        #expect(model.cloudPauseBackend == .antigravityNeon)
+        #expect(settings.cloudPauseBackend == .antigravityNeon)
+        #expect(model.privacySummaryText.contains("Gemini 4 Neon"))
+        #expect(observedBackends == [.antigravityNeon])
+        #expect(observedBackendNotifications == ["antigravity-neon"])
+
+        model.setCloudPauseBackend(.codexSol)
+        #expect(model.cloudPauseBackend == .codexSol)
+        #expect(settings.cloudPauseBackend == .codexSol)
+        #expect(model.privacySummaryText.contains("GPT-6.2 Sol"))
+        #expect(observedBackends == [.antigravityNeon, .codexSol])
+        #expect(observedBackendNotifications == ["antigravity-neon", "codex-sol"])
+
+        let reopened = TildeSettingsViewModel(
+            appDelegate: nil,
+            personalHistory: PersonalHistoryController(
+                store: EmptyPersonalHistoryStore(),
+                settings: settings
+            ),
+            settings: settings
+        )
+        #expect(reopened.cloudPauseThinkerEnabled)
+        #expect(reopened.cloudPauseBackend == .codexSol)
+
+        model.setCloudPauseThinkerEnabled(false)
+        #expect(!model.cloudPauseThinkerEnabled)
+        #expect(!settings.cloudPauseThinkerEnabled)
+        #expect(observedCallbacks == [true, false])
+        #expect(observedNotifications == [true, false])
     }
 }
 

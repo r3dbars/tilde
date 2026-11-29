@@ -1,5 +1,64 @@
 import SwiftUI
 
+struct CloudPauseThinkerToggleRow: View {
+    @ObservedObject var model: TildeSettingsViewModel
+    @State private var confirmEnableCloudPause = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("Cloud Pause Thinker", isOn: Binding(
+                get: { model.cloudPauseThinkerEnabled },
+                set: { enabled in
+                    if enabled {
+                        confirmEnableCloudPause = true
+                    } else {
+                        model.setCloudPauseThinkerEnabled(false)
+                    }
+                }
+            ))
+
+            if model.cloudPauseThinkerEnabled {
+                Picker("Cloud model", selection: Binding(
+                    get: { model.cloudPauseBackend },
+                    set: { model.setCloudPauseBackend($0) }
+                )) {
+                    ForEach(CloudPauseBackendChoice.allCases) { choice in
+                        Text(choice.displayName).tag(choice)
+                    }
+                }
+
+                Toggle("Sounds for @@", isOn: Binding(
+                    get: { model.instructedReplySoundsEnabled },
+                    set: { model.setInstructedReplySoundsEnabled($0) }
+                ))
+
+                Toggle("Talk to @@", isOn: Binding(
+                    get: { model.instructedReplyVoiceEnabled },
+                    set: { model.setInstructedReplyVoiceEnabled($0) }
+                ))
+                Text(model.instructedReplyVoiceStatus ?? model.instructedReplyVoiceExplanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text(model.cloudPauseThinkerExplanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .confirmationDialog(
+            "Turn on Cloud Pause Thinker?",
+            isPresented: $confirmEnableCloudPause
+        ) {
+            Button("Turn On") { model.setCloudPauseThinkerEnabled(true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("When on, Tilde uses your selected local Antigravity (Google Gemini 4 Hydrogen / Neon) or Codex (OpenAI) subscription with local Transcripted embeddings on empty actionable replies, 500 ms silent pauses, and background reply preparation when an unanswered incoming message is on screen. Secrets are scrubbed locally, Personal History is never sent off-device, and Secure Input and ignored apps are always honored.")
+        }
+    }
+}
+
 struct PrivacyAndDataView: View {
     @ObservedObject var model: TildeSettingsViewModel
     @Environment(\.dismiss) private var dismiss
@@ -9,7 +68,8 @@ struct PrivacyAndDataView: View {
     var body: some View {
         Form {
             Section("Privacy & Data") {
-                Text("Your screen, writing, and learning stay on this Mac.")
+                Text(model.privacySummaryText)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 // The Screen Memory covenant's mandatory master toggle. It
                 // is bound exactly like the suggestions and personalization
@@ -26,6 +86,13 @@ struct PrivacyAndDataView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+
+                LabeledContent(
+                    "Cloud Pause Thinker",
+                    value: model.cloudPauseThinkerEnabled
+                        ? "On (\(model.cloudPauseBackend.displayName))"
+                        : "Off (100% local)"
+                )
 
                 LabeledContent("Exact Screen Text", value: model.exactScreenTextGranted ? "On" : "Off")
                 if !model.exactScreenTextGranted {

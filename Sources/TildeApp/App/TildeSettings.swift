@@ -1,6 +1,41 @@
 import TildeCore
 import Foundation
 
+enum CloudPauseBackendChoice: String, CaseIterable, Identifiable, Sendable {
+    case antigravityHydrogen = "antigravity-hydrogen"
+    case antigravityNeon = "antigravity-neon"
+    /// Gemini 3.8 Flash through the same isolated Antigravity ACP client.
+    case antigravityFlash = "antigravity-flash"
+    /// Claude Sonnet 5.5 through the same isolated Antigravity ACP client
+    /// (measured 2026-11-27: ~0.7 s first word, ~1.6 s full reply on a
+    /// synthetic empty-cursor prompt vs ~2.9 s / ~3.2 s for Hydrogen).
+    case antigravitySonnet = "antigravity-sonnet"
+    case codexSol = "codex-sol"
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .antigravityHydrogen: "Gemini 4 Hydrogen (Google · Fast)"
+        case .antigravityNeon: "Gemini 4 Neon (Google · Writer)"
+        case .antigravityFlash: "Gemini 3.8 Flash (Google · Quick)"
+        case .antigravitySonnet: "Claude Sonnet 5.5 (via Antigravity · Fastest)"
+        case .codexSol: "GPT-6.2 Sol (OpenAI Codex)"
+        }
+    }
+
+    /// The model alone, for one-line menu text where `displayName`'s own
+    /// parenthetical would nest inside another.
+    var shortName: String {
+        switch self {
+        case .antigravityHydrogen: "Gemini 4 Hydrogen"
+        case .antigravityNeon: "Gemini 4 Neon"
+        case .antigravityFlash: "Gemini 3.8 Flash"
+        case .antigravitySonnet: "Claude Sonnet 5.5"
+        case .codexSol: "GPT-6.2 Sol"
+        }
+    }
+}
+
 /// Every menu setting, the process that owns it, and its default.
 ///
 /// The keyboard is a separate process, so its settings must be written to the
@@ -12,6 +47,13 @@ struct TildeSettings {
         case screenRecordingRequested = "ScreenRecordingRequested"
         case accessibilityRequested = "AccessibilityRequested"
         case localOCREvaluation = "LocalOCREvaluationEnabled"
+        case cloudPauseThinkerEnabled = "CloudPauseThinkerEnabled"
+        case cloudPauseBackend = "CloudPauseBackend"
+        case replyLabCaptureEnabled = "ReplyLabCaptureEnabled"
+        case cloudPauseSendsPersonalVoice = "CloudPauseSendsPersonalVoice"
+        case cloudPauseSendsRichContext = "CloudPauseSendsRichContext"
+        case instructedReplySoundsEnabled = "InstructedReplySoundsEnabled"
+        case instructedReplyVoiceEnabled = "InstructedReplyVoiceEnabled"
     }
 
     static let currentSetupVersion = 2
@@ -70,6 +112,80 @@ struct TildeSettings {
     var localOCREvaluationEnabled: Bool {
         get { app.bool(forKey: AppKey.localOCREvaluation.rawValue) }
         nonmutating set { app.set(newValue, forKey: AppKey.localOCREvaluation.rawValue) }
+    }
+
+    /// Opt-in Cloud Pause Thinker (selected local Antigravity ACP or Codex CLI
+    /// subscription + local Transcripted embeddings on empty actionable replies
+    /// and 500 ms silent pauses). Strictly OFF by default so fresh installs
+    /// remain 100% local with zero external network egress.
+    var cloudPauseThinkerEnabled: Bool {
+        get { app.object(forKey: AppKey.cloudPauseThinkerEnabled.rawValue) as? Bool ?? false }
+        nonmutating set { app.set(newValue, forKey: AppKey.cloudPauseThinkerEnabled.rawValue) }
+    }
+
+    /// Owner-approved Reply Lab answer key: when on, every served reply
+    /// (cloud or local), every cloud attempt that showed nothing, what the
+    /// writer did with each, and every message the writer sent are saved,
+    /// scrubbed, to one local owner-only file (`ReplyLabStore`). Independent
+    /// of Cloud Pause Thinker. Strictly OFF by default.
+    var replyLabCaptureEnabled: Bool {
+        get { app.object(forKey: AppKey.replyLabCaptureEnabled.rawValue) as? Bool ?? false }
+        nonmutating set { app.set(newValue, forKey: AppKey.replyLabCaptureEnabled.rawValue) }
+    }
+
+    /// Owner-approved opt-in: include the writer's own past messages
+    /// (Personal History voice examples, scrubbed) in Cloud Pause prompts.
+    /// Strictly OFF by default; has no effect unless Cloud Pause Thinker and
+    /// Personal History are both on.
+    var cloudPauseSendsPersonalVoice: Bool {
+        get { app.object(forKey: AppKey.cloudPauseSendsPersonalVoice.rawValue) as? Bool ?? false }
+        nonmutating set { app.set(newValue, forKey: AppKey.cloudPauseSendsPersonalVoice.rawValue) }
+    }
+
+    /// Owner-approved opt-in: scrub every Cloud Pause prompt surface with
+    /// `SecretRules.ScrubConfig.forPromptContext` instead of `.forPersistence`
+    /// and stop stripping local file paths. Structured secrets (card numbers,
+    /// IBANs, SSNs, API-key shapes, JWTs, and PEM keys) are still removed;
+    /// emails, phone numbers, names, window titles, and local paths may be
+    /// sent. Strictly OFF by default; has no effect unless Cloud Pause Thinker
+    /// is on.
+    var cloudPauseSendsRichContext: Bool {
+        get { app.object(forKey: AppKey.cloudPauseSendsRichContext.rawValue) as? Bool ?? false }
+        nonmutating set { app.set(newValue, forKey: AppKey.cloudPauseSendsRichContext.rawValue) }
+    }
+
+    /// Owner-requested sound effects for the `@@` instructed-reply workflow
+    /// (played by the keyboard). ON by default, but stamped to the keyboard
+    /// as on only while Cloud Pause Thinker is also on. Ghost-suggestion
+    /// accept sounds remain banned; this covers only `@@`.
+    var instructedReplySoundsEnabled: Bool {
+        get { app.object(forKey: AppKey.instructedReplySoundsEnabled.rawValue) as? Bool ?? true }
+        nonmutating set { app.set(newValue, forKey: AppKey.instructedReplySoundsEnabled.rawValue) }
+    }
+
+    /// The `@@` voice option ("Talk to @@"): a bare `@@` + Return listens
+    /// through the microphone and an on-device transcript becomes the
+    /// instruction. Strictly OFF by default, and effective only while Cloud
+    /// Pause Thinker is on. Audio never leaves the Mac and is never saved.
+    var instructedReplyVoiceEnabled: Bool {
+        get { app.object(forKey: AppKey.instructedReplyVoiceEnabled.rawValue) as? Bool ?? false }
+        nonmutating set { app.set(newValue, forKey: AppKey.instructedReplyVoiceEnabled.rawValue) }
+    }
+
+    /// Selected Tier-2 Cloud Pause Thinker backend when opt-in Cloud Pause
+    /// Thinker is enabled. Defaults to Google Gemini 4 Hydrogen via local
+    /// Antigravity ACP. Has zero effect while `cloudPauseThinkerEnabled == false`.
+    var cloudPauseBackend: CloudPauseBackendChoice {
+        get {
+            guard let raw = app.string(forKey: AppKey.cloudPauseBackend.rawValue),
+                  let choice = CloudPauseBackendChoice(rawValue: raw) else {
+                return .antigravityHydrogen
+            }
+            return choice
+        }
+        nonmutating set {
+            app.set(newValue.rawValue, forKey: AppKey.cloudPauseBackend.rawValue)
+        }
     }
 
     var suggestionsEnabled: Bool {

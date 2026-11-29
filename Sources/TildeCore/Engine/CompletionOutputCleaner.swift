@@ -87,14 +87,27 @@ public struct CompletionOutputCleaner: Sendable {
 
     private let maxVisibleWords: Int
     private let maxVisibleCharacters: Int?
+    private let maxSentences: Int?
     private let policy: CompletionCleaningPolicy
 
     public init(
         maxVisibleWords: Int = CompletionSuggestion.defaultMaxVisibleWords,
         maxVisibleCharacters: Int? = nil,
+        maxSentences: Int? = nil,
+        allowsLongForm: Bool = false,
         policy: CompletionCleaningPolicy = .production
     ) {
-        self.maxVisibleWords = CompletionSuggestion.clampedVisibleWords(maxVisibleWords)
+        let normalizedMaxSentences = maxSentences.map { max(1, $0) }
+        self.maxSentences = normalizedMaxSentences
+        if allowsLongForm {
+            // A whole message the writer explicitly asked for (instructed
+            // replies), never a ghost.
+            self.maxVisibleWords = min(CompletionSuggestion.longFormMaximumVisibleWords, max(1, maxVisibleWords))
+        } else if let normalizedMaxSentences, normalizedMaxSentences > 1 {
+            self.maxVisibleWords = min(CompletionSuggestion.extendedMaximumVisibleWords, max(1, maxVisibleWords))
+        } else {
+            self.maxVisibleWords = CompletionSuggestion.clampedVisibleWords(maxVisibleWords)
+        }
         self.maxVisibleCharacters = maxVisibleCharacters.map { max(1, $0) }
         self.policy = policy
     }
@@ -170,13 +183,31 @@ public struct CompletionOutputCleaner: Sendable {
         guard !continuation.trimmingCharacters(in: .whitespaces).isEmpty else {
             return .unsettled(.rejected(.emptyAfterPrefixTrimming))
         }
-        if policy.rejectsContextReplay,
-           context.isPresent,
-           replaysContext(continuation, contextWords: context.words) {
-            return CompletionCleanOutcome(
-                result: .rejected(.replaysContext),
-                visibleTextIsSettled: true
-            )
+        var trimmedContextReplay = false
+        if policy.rejectsContextReplay, context.isPresent {
+            switch contextReplayHandling(continuation, contextWords: context.words) {
+            case .none:
+                break
+            case .reject:
+                return CompletionCleanOutcome(
+                    result: .rejected(.replaysContext),
+                    visibleTextIsSettled: true
+                )
+            case let .trimBefore(cutIndex):
+                var trimmed = String(continuation[..<cutIndex])
+                while let last = trimmed.last,
+                      last.isWhitespace || last == "," || last == ";" || last == ":" {
+                    trimmed.removeLast()
+                }
+                guard trimmed.contains(where: { $0.isLetter || $0.isNumber }) else {
+                    return CompletionCleanOutcome(
+                        result: .rejected(.replaysContext),
+                        visibleTextIsSettled: true
+                    )
+                }
+                continuation = trimmed
+                trimmedContextReplay = true
+            }
         }
 
         if policy.trimsSelfRepetition {
@@ -189,6 +220,25 @@ public struct CompletionOutputCleaner: Sendable {
             }
         }
 
+        var truncatedBySentenceCap = false
+        if let maxSentences {
+            let sentenceBounded = truncatingToMaxSentences(continuation, limit: maxSentences)
+            if sentenceBounded != continuation {
+                continuation = sentenceBounded
+                truncatedBySentenceCap = true
+            }
+            if maxSentences == 2,
+               capHasBitten(continuation) {
+                let firstSentence = truncatingToMaxSentences(continuation, limit: 1)
+                if firstSentence != continuation,
+                   !firstSentence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   !capHasBitten(firstSentence) {
+                    continuation = firstSentence
+                    truncatedBySentenceCap = true
+                }
+            }
+        }
+
         return CompletionCleanOutcome(
             result: .accepted(CompletionSuggestion(
                 text: continuation,
@@ -196,8 +246,93 @@ public struct CompletionOutputCleaner: Sendable {
                 maxVisibleCharacters: maxVisibleCharacters,
                 repairsDanglingTail: policy.repairsDanglingTail
             )),
-            visibleTextIsSettled: capHasBitten(continuation)
+            visibleTextIsSettled: trimmedContextReplay || truncatedBySentenceCap || capHasBitten(continuation)
         )
+    }
+
+    private static let sentenceAbbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
+        "e.g", "i.e", "approx", "est", "inc", "ltd", "fig", "a.m", "p.m", "u.s", "u.k",
+    ]
+    private static let sentenceClosers: Set<Character> = [
+        "\"", "'", "\u{201D}", "\u{2019}", ")", "]",
+    ]
+
+    /// Truncates `text` cleanly after `limit` complete sentences while sparing
+    /// decimals, URLs, initials, and common English abbreviations.
+    private func truncatingToMaxSentences(_ text: String, limit: Int) -> String {
+        guard limit > 0, !text.isEmpty else { return text }
+
+        var sentenceCount = 0
+        var hasContentInSentence = false
+        var idx = text.startIndex
+
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch.isLetter || ch.isNumber {
+                hasContentInSentence = true
+                idx = text.index(after: idx)
+                continue
+            }
+
+            guard ch == "." || ch == "!" || ch == "?" else {
+                idx = text.index(after: idx)
+                continue
+            }
+
+            let punctStart = idx
+            var runEnd = text.index(after: idx)
+            while runEnd < text.endIndex,
+                  text[runEnd] == "." || text[runEnd] == "!" || text[runEnd] == "?" {
+                runEnd = text.index(after: runEnd)
+            }
+            var closingEnd = runEnd
+            while closingEnd < text.endIndex, Self.sentenceClosers.contains(text[closingEnd]) {
+                closingEnd = text.index(after: closingEnd)
+            }
+
+            let followedByBoundary = closingEnd == text.endIndex || text[closingEnd].isWhitespace
+            let isSinglePeriod = ch == "." && text.index(after: punctStart) == runEnd
+            let isAbbreviation = isSinglePeriod && isPrecededByAbbreviation(in: text, before: punctStart)
+
+            if hasContentInSentence && followedByBoundary && !isAbbreviation {
+                sentenceCount += 1
+                hasContentInSentence = false
+                if sentenceCount >= limit {
+                    if text[closingEnd...].contains(where: { !$0.isWhitespace }) {
+                        return String(text[..<closingEnd])
+                    }
+                    return text
+                }
+            }
+
+            idx = closingEnd
+        }
+
+        return text
+    }
+
+    private func isPrecededByAbbreviation(in text: String, before periodIndex: String.Index) -> Bool {
+        var tokenStart = periodIndex
+        while tokenStart > text.startIndex {
+            let prev = text.index(before: tokenStart)
+            let ch = text[prev]
+            if ch.isLetter || ch == "." {
+                tokenStart = prev
+            } else {
+                break
+            }
+        }
+        guard tokenStart < periodIndex else { return false }
+        let token = String(text[tokenStart..<periodIndex]).lowercased()
+        if Self.sentenceAbbreviations.contains(token) {
+            return true
+        }
+        // Single-letter initial like "J. Smith" when preceded by start or whitespace.
+        if token.count == 1, token.allSatisfy(\.isLetter) {
+            return tokenStart == text.startIndex || text[text.index(before: tokenStart)].isWhitespace
+        }
+        return false
     }
 
     /// True once the display cap has cut `continuation` somewhere later
@@ -333,17 +468,46 @@ public struct CompletionOutputCleaner: Sendable {
         return suggestion
     }
 
-    private func replaysContext(_ suggestion: String, contextWords typed: [String]) -> Bool {
-        let offered = CompletionContextWords.normalizedWords(in: suggestion)
-        guard offered.count >= 3, typed.count >= 3 else { return false }
+    private enum ContextReplayHandling {
+        case none
+        case reject
+        case trimBefore(String.Index)
+    }
+
+    /// Detects whether `suggestion` replays an n-gram from the typed context.
+    ///
+    /// Opening 3–4 word replays (index 0) and single-filler-word + 4-gram
+    /// replays (index 1) reject the entire candidate. When a clean opening of
+    /// 2+ words is followed by an inner 4-gram replay later in the raw
+    /// 28-token stream (e.g. a rambling tail loop past the visible cap or
+    /// confidence truncation point), trim right before the replayed tail
+    /// instead of discarding the clean opening.
+    private func contextReplayHandling(
+        _ suggestion: String,
+        contextWords typed: [String]
+    ) -> ContextReplayHandling {
+        guard typed.count >= 3 else { return .none }
+        var offered: [String] = []
+        var wordStarts: [String.Index] = []
+        for range in CompletionContextWords.wordRanges(in: suggestion) {
+            let word = CompletionContextWords.normalized(String(suggestion[range]))
+            if !word.isEmpty {
+                offered.append(word)
+                wordStarts.append(range.lowerBound)
+            }
+        }
+        guard offered.count >= 3 else { return .none }
 
         for size in stride(from: min(4, offered.count), through: 3, by: -1) {
-            if contains(Array(offered.prefix(size)), in: typed) { return true }
+            if contains(Array(offered.prefix(size)), in: typed) { return .reject }
         }
-        guard offered.count >= 4 else { return false }
-        return offered.indices.dropLast(3).contains { index in
-            contains(Array(offered[index..<offered.index(index, offsetBy: 4)]), in: typed)
+        guard offered.count >= 5 else { return .none }
+        for index in 1...(offered.count - 4) {
+            if contains(Array(offered[index..<(index + 4)]), in: typed) {
+                return index < 2 ? .reject : .trimBefore(wordStarts[index])
+            }
         }
+        return .none
     }
 
     /// Live dogfood regression (build 2705, rapid-fire chat): typed

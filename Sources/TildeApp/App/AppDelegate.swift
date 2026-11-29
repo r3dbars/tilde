@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox.Events
 import TildeCore
 import CoreGraphics
 import ServiceManagement
@@ -68,10 +69,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let effectiveConfiguration: TildeEffectiveConfiguration
     private let modelManager: ModelManager
     private let llamaServerHost: LlamaServerProcessHost
-    /// Keeps the frontmost app's register scaffold in the helper's prompt
-    /// cache so the first suggestion after launch, a helper restart, or an
-    /// app switch pays only for the scene block and field text.
-    private lazy var scaffoldPrewarmer = ScaffoldPrewarmer(baseURL: llamaServerHost.baseURL)
+    /// Keeps the frontmost app's register scaffold — and focused window's
+    /// classified scene block — warm in the helper's prompt cache so the first
+    /// suggestion after launch, a helper restart, or a thread switch pays only
+    /// for the field text.
+    private lazy var scaffoldPrewarmer = ScaffoldPrewarmer(
+        baseURL: llamaServerHost.baseURL,
+        apiKey: llamaServerHost.apiKey,
+        verifyHelperReady: { [llamaServerHost] in await llamaServerHost.isReadyForCompletion() },
+        scenePrewarmGate: Self.suggestionsGate,
+        customScaffoldProvider: Self.personalVoiceScaffoldProvider(for: personalHistoryController)
+    )
     private lazy var personalHistoryController = PersonalHistoryController()
     private lazy var statusMenuHost = StatusMenuHost(
         appDelegate: self,
@@ -114,6 +122,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowIdentityPollTimer: Timer?
     private var lastFrontWindowIdentity: FrontWindowIdentity?
 
+    private var hasInitializedCloudPauseCoordinator = false
+    /// Strictly lazy Tier-2 Cloud Pause coordinator. Never instantiated while
+    /// `CloudPauseThinkerEnabled == false` (the default) or in release-proof mode.
+    /// Uses `manageSubprocess: false` so Tilde.app never spawns an unsigned
+    /// embedding binary outside the signed bundle (opportunistically uses an
+    /// existing loopback embedding server if present, otherwise <5 ms BM25).
+    private lazy var cloudPauseCoordinator: CloudPauseCoordinator = {
+        hasInitializedCloudPauseCoordinator = true
+        return CloudPauseCoordinator(
+            isEnabled: Self.cloudPauseGate,
+            screenMemoryEnabled: Self.screenMemoryToggleGate,
+            backendProvider: Self.cloudPauseBackend,
+            memoryStore: LocalTranscriptedMemoryStore(
+                embeddingClient: LocalLlamaEmbeddingClient(
+                    configuration: LocalLlamaEmbeddingConfiguration(
+                        enabled: true,
+                        manageSubprocess: false
+                    )
+                )
+            ),
+            clientFactory: { choice in
+                Self.makeCloudPauseClient(for: choice)
+            },
+            voiceScaffoldProvider: Self.cloudPauseVoiceScaffoldProvider(for: personalHistoryController)
+        )
+    }()
+
+    /// Owner-approved opt-in only: the writer's own past messages as style
+    /// examples for Cloud Pause prompts. Returns nothing unless
+    /// `CloudPauseSendsPersonalVoice`, Cloud Pause Thinker, and Personal
+    /// History are all on.
+    nonisolated static func makeCloudPauseVoiceScaffoldProvider(
+        settingsProvider: @escaping @Sendable () -> TildeSettings = { TildeSettings() },
+        scaffold: @escaping @Sendable (ContinuationRegister, String?) -> String?
+    ) -> @Sendable (ContinuationRegister, String?) -> String? {
+        { register, appBundleIdentifier in
+            let settings = settingsProvider()
+            guard settings.cloudPauseSendsPersonalVoice,
+                  settings.cloudPauseThinkerEnabled,
+                  settings.personalHistoryEnabled else { return nil }
+            return scaffold(register, appBundleIdentifier)
+        }
+    }
+
+    private nonisolated static func cloudPauseVoiceScaffoldProvider(
+        for controller: PersonalHistoryController
+    ) -> @Sendable (ContinuationRegister, String?) -> String? {
+        makeCloudPauseVoiceScaffoldProvider(
+            scaffold: personalVoiceScaffoldProvider(for: controller)
+        )
+    }
+
+    nonisolated static func isReplyLabCaptureEnabled(settings: TildeSettings = TildeSettings()) -> Bool {
+        ReplyLabStore.isCaptureAllowed(settings: settings)
+    }
+
     // Phrase continuations go to the llama/Gemma engine. Mid-word completion
     // belongs only to the keyboard's system spell-checker path.
     private lazy var ghostBrainServerHost = GhostBrainServerHost(
@@ -126,13 +190,331 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for: screenCaptureService,
             prewarmer: scaffoldPrewarmer
         ),
-        onScreenMemoryEvent: Self.screenMemoryEventHandler(for: screenCaptureService),
+        onScreenMemoryEvent: Self.screenMemoryEventHandler(
+            for: screenCaptureService,
+            prewarmer: scaffoldPrewarmer,
+            includesWindowTitle: completionProductProfile.includesWindowTitleInScene,
+            readAheadHandler: launchMode == .production
+                ? Self.cloudPauseReadAheadHandler(
+                    for: self,
+                    sceneSuggestionOptions: completionProductProfile.sceneSuggestionOptions
+                )
+                : nil
+        ),
         suggestionsGate: Self.suggestionsGate,
+        screenMemoryToggleGate: Self.screenMemoryToggleGate,
         personalSuggestionsGate: Self.personalSuggestionsGate,
         personalNextWordProvider: Self.personalNextWordProvider(for: personalHistoryController),
+        personalBiasTermsProvider: Self.personalBiasTermsProvider(for: personalHistoryController),
+        personalVoiceScaffoldProvider: Self.personalVoiceScaffoldProvider(for: personalHistoryController),
+        personalPhraseMatchProvider: Self.personalPhraseMatchProvider(for: personalHistoryController),
+        cloudPauseProvider: launchMode == .production
+            ? Self.cloudPauseProvider(for: self)
+            : nil,
+        cloudPauseRejectionHandler: launchMode == .production
+            ? Self.cloudPauseRejectionHandler(for: self)
+            : nil,
+        replyLabGenerationProvider: launchMode == .production
+            ? Self.replyLabGenerationProvider
+            : nil,
+        replyLabServedRecorder: launchMode == .production
+            ? Self.replyLabServedRecorder
+            : nil,
+        replyLabOutcomeRecorder: launchMode == .production
+            ? Self.replyLabOutcomeRecorder
+            : nil,
+        replyLabAttemptRecorder: launchMode == .production
+            ? Self.replyLabAttemptRecorder
+            : nil,
+        replyLabMessageRecorder: launchMode == .production
+            ? Self.replyLabMessageRecorder
+            : nil,
+        replyLabDisabledHandler: launchMode == .production
+            ? Self.replyLabDisabledHandler
+            : nil,
+        replyLabGate: launchMode == .production
+            ? Self.replyLabGate
+            : nil,
+        cloudPauseGate: launchMode == .production
+            ? Self.cloudPauseGate
+            : nil,
+        cloudPauseRichContextGate: launchMode == .production
+            ? Self.cloudPauseRichContextGate
+            : nil,
+        instructedReplySoundsGate: launchMode == .production
+            ? Self.instructedReplySoundsGate
+            : nil,
+        instructedReplyVoiceGate: launchMode == .production
+            ? Self.instructedReplyVoiceGate
+            : nil,
+        instructedReplyEventHandler: launchMode == .production
+            ? Self.instructedReplyEventHandler(for: self)
+            : nil,
+        excludedAppsProvider: { TildeSettings().personalHistoryExcludedApps },
         configuration: effectiveConfiguration,
         productProfile: completionProductProfile
     )
+
+    @Sendable private nonisolated static func replyLabGenerationProvider() -> UInt64 {
+        ReplyLabStore.shared.currentGeneration
+    }
+
+    @Sendable private nonisolated static func replyLabServedRecorder(
+        _ record: ReplyLabServedRecord,
+        expectedGeneration: UInt64?
+    ) async {
+        await ReplyLabStore.shared.recordServed(
+            record,
+            expectedGeneration: expectedGeneration
+        )
+    }
+
+    @Sendable private nonisolated static func replyLabOutcomeRecorder(
+        _ event: ReplyOutcomeEvent,
+        expectedGeneration: UInt64?
+    ) async {
+        await ReplyLabStore.shared.recordOutcome(
+            event,
+            expectedGeneration: expectedGeneration
+        )
+    }
+
+    @Sendable private nonisolated static func replyLabAttemptRecorder(
+        _ record: ReplyLabAttemptRecord,
+        expectedGeneration: UInt64?
+    ) async {
+        await ReplyLabStore.shared.recordAttempt(
+            record,
+            expectedGeneration: expectedGeneration
+        )
+    }
+
+    @Sendable private nonisolated static func replyLabMessageRecorder(
+        _ event: ReplyOutcomeEvent,
+        scene: ScreenScene.Scene?,
+        expectedGeneration: UInt64?
+    ) async {
+        await ReplyLabStore.shared.recordMessage(
+            event,
+            scene: scene,
+            expectedGeneration: expectedGeneration
+        )
+    }
+
+    @Sendable private nonisolated static func replyLabDisabledHandler() {
+        ReplyLabStore.clearPendingOutcomes()
+    }
+
+    private nonisolated static func replyLabGate() -> Bool {
+        Self.isReplyLabCaptureEnabled()
+    }
+
+    private nonisolated static func cloudPauseGate() -> Bool {
+        TildeSettings().cloudPauseThinkerEnabled
+    }
+
+    /// Owner opt-in `CloudPauseSendsRichContext`, effective only while Cloud
+    /// Pause Thinker is on.
+    @Sendable private nonisolated static func cloudPauseRichContextGate() -> Bool {
+        let settings = TildeSettings()
+        return settings.cloudPauseThinkerEnabled && settings.cloudPauseSendsRichContext
+    }
+
+    /// The `InstructedReplySoundsEnabled` setting (default on); the host ANDs
+    /// it with Cloud Pause before stamping it.
+    @Sendable private nonisolated static func instructedReplySoundsGate() -> Bool {
+        TildeSettings().instructedReplySoundsEnabled
+    }
+
+    /// The `InstructedReplyVoiceEnabled` setting (default off); the host ANDs
+    /// it with Cloud Pause before stamping it or turning the microphone on.
+    @Sendable private nonisolated static func instructedReplyVoiceGate() -> Bool {
+        TildeSettings().instructedReplyVoiceEnabled
+    }
+
+    /// Text-free `@@` outcomes go to the menu bar (check / red dot /
+    /// explainer) on the main actor. Nothing is persisted.
+    private nonisolated static func instructedReplyEventHandler(
+        for appDelegate: AppDelegate
+    ) -> @Sendable (InstructedReplyEvent) -> Void {
+        { [weak appDelegate] event in
+            Task { @MainActor [weak appDelegate] in
+                appDelegate?.statusMenuHost.recordInstructedReplyEvent(event)
+            }
+        }
+    }
+
+    private nonisolated static func cloudPauseBackend() -> CloudPauseBackendChoice {
+        TildeSettings().cloudPauseBackend
+    }
+
+    /// Maps each Antigravity backend choice to its confirmed ACP model id, or
+    /// `nil` for non-Antigravity backends (Codex).
+    nonisolated static func antigravityModelIdentifier(
+        for choice: CloudPauseBackendChoice
+    ) -> String? {
+        switch choice {
+        case .antigravityHydrogen:
+            return AntigravityCloudPauseClient.hydrogenModel
+        case .antigravityNeon:
+            return AntigravityCloudPauseClient.defaultModel
+        case .antigravityFlash:
+            return AntigravityCloudPauseClient.flashModel
+        case .antigravitySonnet:
+            return AntigravityCloudPauseClient.sonnetModel
+        case .codexSol:
+            return nil
+        }
+    }
+
+    private nonisolated static func makeCloudPauseClient(
+        for choice: CloudPauseBackendChoice
+    ) -> any CloudPauseCompletionServing {
+        let clientEnabled: @Sendable () -> Bool = {
+            Self.cloudPauseGate() && Self.cloudPauseBackend() == choice
+        }
+        if let modelId = Self.antigravityModelIdentifier(for: choice) {
+            return AntigravityCloudPauseClient(
+                modelId: modelId,
+                isEnabledProvider: clientEnabled
+            )
+        }
+        return CodexCloudPauseClient(
+            isEnabledProvider: clientEnabled
+        )
+    }
+
+    private nonisolated static func cloudPauseProvider(
+        for appDelegate: AppDelegate
+    ) -> @Sendable (CloudPauseRequest) async -> CloudPauseProviderResponse? {
+        { [weak appDelegate] request in
+            guard Self.cloudPauseGate() else { return nil }
+            guard let coordinator = await MainActor.run(body: { [weak appDelegate] in
+                appDelegate?.cloudPauseCoordinator
+            }) else { return nil }
+            return await coordinator.complete(request)
+        }
+    }
+
+    private nonisolated static func cloudPauseRejectionHandler(
+        for appDelegate: AppDelegate
+    ) -> @Sendable (CloudPauseRequest) async -> Void {
+        { [weak appDelegate] request in
+            guard let coordinator = await MainActor.run(body: { [weak appDelegate] () -> CloudPauseCoordinator? in
+                guard let appDelegate, appDelegate.hasInitializedCloudPauseCoordinator else {
+                    return nil
+                }
+                return appDelegate.cloudPauseCoordinator
+            }) else { return }
+            await coordinator.evictReadAhead(for: request)
+        }
+    }
+
+    /// Strict fail-closed empty-cursor read-ahead prefetch hook fired from
+    /// `prewarmFreshSceneIfAvailable` ONLY in `.production` mode. When Cloud
+    /// Pause Thinker is ON and all privacy/actionability gates pass, this
+    /// dispatches to `cloudPauseCoordinator.prefetchEmptyCursorIfNeeded(_:)`.
+    /// Never instantiates `cloudPauseCoordinator` and performs zero work while
+    /// `CloudPauseThinkerEnabled == false` (the default), in `.releaseProof`
+    /// mode, when Screen Memory or Screen Recording permission is unavailable,
+    /// during Secure Event Input, on excluded apps, or on sensitive,
+    /// prompt-injection, suppressed, or non-actionable scenes.
+    private nonisolated static func cloudPauseReadAheadHandler(
+        for appDelegate: AppDelegate,
+        sceneSuggestionOptions: SceneSuggestionPolicy.Options
+    ) -> @Sendable (ScreenScene.Scene?, String?) -> Void {
+        { [weak appDelegate] scene, bundleIdentifier in
+            guard Self.cloudPauseGate(),
+                  Self.screenMemoryToggleGate(),
+                  Self.suggestionsGate(),
+                  !IsSecureEventInputEnabled(),
+                  let scene,
+                  let bundleIdentifier,
+                  PersonalHistoryEvent.validBundleIdentifier(bundleIdentifier) else {
+                return
+            }
+            let configuredExcludedApps = TildeSettings().personalHistoryExcludedApps
+            guard !DefaultExcludedApps.isExcluded(
+                bundleIdentifier,
+                configuredExcludedApps: configuredExcludedApps
+            ) else {
+                return
+            }
+            guard !SensitiveScenePolicy.isSensitive(scene: scene) else {
+                return
+            }
+            // Same scrub mode as the live request path, so a read-ahead reply
+            // and the prompt it came from match what a live turn would send.
+            let richContext = Self.cloudPauseRichContextGate()
+            guard let scrubbedScene = CloudPausePolicy.scrubScene(
+                scene,
+                config: CloudPausePromptBuilder.scrubConfig(richContext: richContext)
+            ) else {
+                return
+            }
+            let windowTitles = [scene.windowTitle, scrubbedScene.windowTitle]
+                .compactMap { $0 }
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if !windowTitles.isEmpty,
+               SceneSuggestionPolicy.suppressionReason(
+                   scene: ScreenScene.Scene(
+                       mode: .referencing,
+                       conversationTurns: [],
+                       referenceSnippets: windowTitles
+                   ),
+                   textBeforeCursor: nil,
+                   options: sceneSuggestionOptions
+               ) == .promptInjection {
+                return
+            }
+            guard CloudPausePolicy.isActionableEmptyCursorScene(scrubbedScene),
+                  CloudPausePolicy.emptyCursorSuppressionReason(
+                      scene: scrubbedScene,
+                      options: sceneSuggestionOptions
+                  ) == nil else {
+                return
+            }
+
+            let register = ContinuationRegister.following(
+                scene: scene,
+                hostBundleIdentifier: bundleIdentifier
+            )
+            let rawTitleDigest = CloudPausePolicy.emptyCursorTitleDigest(
+                appBundleIdentifier: bundleIdentifier,
+                windowTitle: scene.windowTitle
+            )
+            let request = CloudPauseRequest(
+                kind: .emptyCursor,
+                scrubbedContext: "",
+                register: register,
+                scrubbedScene: scrubbedScene,
+                appBundleIdentifier: bundleIdentifier,
+                fieldSessionIdentifier: nil,
+                windowTitleDigest: rawTitleDigest,
+                richContext: richContext
+            )
+            Task(priority: .utility) { [weak appDelegate] in
+                guard Self.cloudPauseGate(),
+                      Self.screenMemoryToggleGate(),
+                      Self.suggestionsGate(),
+                      !IsSecureEventInputEnabled() else {
+                    return
+                }
+                guard let coordinator = await MainActor.run(body: { [weak appDelegate] in
+                    appDelegate?.cloudPauseCoordinator
+                }) else {
+                    return
+                }
+                guard Self.cloudPauseGate(),
+                      Self.screenMemoryToggleGate(),
+                      Self.suggestionsGate(),
+                      !IsSecureEventInputEnabled() else {
+                    return
+                }
+                await coordinator.prefetchEmptyCursorIfNeeded(request)
+            }
+        }
+    }
 
     /// Personalization has one product-level choice. When local Personal
     /// History is enabled, safe personal suggestions may be served; when it
@@ -159,6 +541,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private nonisolated static func personalBiasTermsProvider(
+        for controller: PersonalHistoryController
+    ) -> @Sendable ([String], String?) -> [WeightedBiasTerm] {
+        { tailWords, appBundleIdentifier in
+            controller.personalBiasTerms(
+                afterTailWords: tailWords,
+                appBundleIdentifier: appBundleIdentifier
+            )
+        }
+    }
+
+    private nonisolated static func personalVoiceScaffoldProvider(
+        for controller: PersonalHistoryController
+    ) -> @Sendable (ContinuationRegister, String?) -> String? {
+        { register, appBundleIdentifier in
+            controller.personalVoiceScaffold(
+                for: register,
+                appBundleIdentifier: appBundleIdentifier
+            )
+        }
+    }
+
+    private nonisolated static func personalPhraseMatchProvider(
+        for controller: PersonalHistoryController
+    ) -> @Sendable (String, ContinuationRegister, String?) -> PersonalPhraseMatch? {
+        { textBeforeCursor, register, appBundleIdentifier in
+            controller.personalPhraseMatch(
+                textBeforeCursor: textBeforeCursor,
+                register: register,
+                appBundleIdentifier: appBundleIdentifier
+            )
+        }
+    }
+
     /// 2026-08-16 owner directive: Screen Recording permission is now
     /// required for Tilde to suggest at all — see `GhostBrainServerHost`'s
     /// `suggestionsGate` doc comment for why this returns `.silence`
@@ -168,6 +584,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// disagree. Read fresh on every completion request (never cached), so
     /// this is deliberately a plain function, not a stored property
     /// capturing a snapshot at init time.
+    private nonisolated static func screenMemoryToggleGate() -> Bool {
+        TildeSettings().screenMemoryEnabled
+    }
+
     private nonisolated static func suggestionsGate() -> Bool {
         ScreenMemoryStatus.evaluate(
             enabled: TildeSettings().screenMemoryEnabled,
@@ -193,30 +613,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private nonisolated static func screenMemoryEventHandler(
-        for service: ScreenCaptureService
+        for service: ScreenCaptureService,
+        prewarmer: ScaffoldPrewarmer,
+        includesWindowTitle: Bool,
+        readAheadHandler: (@Sendable (ScreenScene.Scene?, String?) -> Void)?
     ) -> @Sendable (ScreenMemoryInputEvent) -> Void {
         { event in
             Task {
                 switch event.kind {
                 case .textFieldFocused:
-                    _ = await service.noteTextFieldFocused(
+                    let target = Self.currentTypingTarget(sessionIdentifier: event.sessionIdentifier)
+                    let outcome = await service.noteTextFieldFocused(
                         sessionIdentifier: event.sessionIdentifier,
-                        target: Self.currentTypingTarget(sessionIdentifier: event.sessionIdentifier)
+                        target: target
                     )
+                    if case .captured = outcome {
+                        await Self.prewarmFreshSceneIfAvailable(
+                            service: service,
+                            prewarmer: prewarmer,
+                            bundleIdentifier: target?.bundleIdentifier,
+                            fieldSessionIdentifier: event.sessionIdentifier,
+                            expectedTarget: target,
+                            includesWindowTitle: includesWindowTitle,
+                            readAheadHandler: readAheadHandler
+                        )
+                    }
                 case .typingPaused:
+                    let target = Self.currentTypingTarget(sessionIdentifier: event.sessionIdentifier)
+                    // Refresh only when the pinned scene ages out; never fire a
+                    // competing prewarm mid-sentence on the single `-np 1` slot.
                     _ = await service.noteTypingPaused(
                         sessionIdentifier: event.sessionIdentifier,
-                        target: Self.currentTypingTarget(sessionIdentifier: event.sessionIdentifier)
+                        target: target
                     )
                 case .textFieldBlurred:
                     await service.noteTextFieldBlurred(sessionIdentifier: event.sessionIdentifier)
                 case .contentReset:
-                    _ = await service.noteContentReset(
+                    let target = Self.currentTypingTarget(sessionIdentifier: event.sessionIdentifier)
+                    let outcome = await service.noteContentReset(
                         sessionIdentifier: event.sessionIdentifier,
-                        target: Self.currentTypingTarget(sessionIdentifier: event.sessionIdentifier)
+                        target: target
                     )
+                    if case .captured = outcome {
+                        await Self.prewarmFreshSceneIfAvailable(
+                            service: service,
+                            prewarmer: prewarmer,
+                            bundleIdentifier: target?.bundleIdentifier,
+                            fieldSessionIdentifier: event.sessionIdentifier,
+                            expectedTarget: target,
+                            includesWindowTitle: includesWindowTitle,
+                            readAheadHandler: readAheadHandler,
+                            allowCloudReadAhead: false
+                        )
+                    }
                 }
             }
+        }
+    }
+
+    private nonisolated static func prewarmFreshSceneIfAvailable(
+        service: ScreenCaptureService,
+        prewarmer: ScaffoldPrewarmer,
+        bundleIdentifier: String?,
+        fieldSessionIdentifier: String?,
+        expectedTarget: TypingTargetIdentity?,
+        includesWindowTitle: Bool,
+        readAheadHandler: (@Sendable (ScreenScene.Scene?, String?) -> Void)? = nil,
+        allowCloudReadAhead: Bool = true
+    ) async {
+        guard TildeSettings().screenMemoryEnabled else { return }
+        let scene = await service.freshScene(
+            frontmostBundleID: bundleIdentifier,
+            fieldText: "",
+            fieldSessionIdentifier: fieldSessionIdentifier,
+            expectedTarget: expectedTarget
+        )
+        prewarmer.noteScene(
+            scene,
+            bundleIdentifier: bundleIdentifier,
+            includesWindowTitle: includesWindowTitle
+        )
+        if allowCloudReadAhead {
+            readAheadHandler?(scene, bundleIdentifier)
         }
     }
 
@@ -287,9 +765,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         let modelManager = ModelManager(descriptor: descriptor)
         self.modelManager = modelManager
+        let loraProvider: (@Sendable () -> String?)? = launchMode == .production
+            ? { @Sendable in modelManager.verifiedLocalLoRAPath() }
+            : nil
         self.llamaServerHost = LlamaServerProcessHost(
             port: launchMode.llamaServerPort,
-            modelFileProvider: { modelManager.verifiedInstalledModelFile() }
+            apiKey: launchMode == .production ? LlamaServerProcessHost.generateAPIKey() : nil,
+            modelFileProvider: { modelManager.verifiedInstalledModelFile() },
+            loraPathProvider: loraProvider
         )
     }
 
@@ -316,9 +799,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusMenuHost.start()
             startObservingFrontmostAppForScreenMemory()
             let prewarmer = scaffoldPrewarmer
+            let brainHost = ghostBrainServerHost
+            personalHistoryController.setCachesInvalidatedHandler {
+                prewarmer.clearAllTargets()
+                brainHost.clearTokenBiasCache()
+            }
+            personalHistoryController.setVoiceScaffoldUpdatedHandler {
+                Task { @MainActor in
+                    prewarmer.noteFrontmostApp(bundleIdentifier: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+                }
+            }
             prewarmer.noteFrontmostApp(bundleIdentifier: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             llamaServerHost.setReadinessObserver { ready in
-                if ready { prewarmer.noteHelperReady() } else { prewarmer.noteHelperUnavailable() }
+                if ready {
+                    prewarmer.noteHelperReady()
+                } else {
+                    prewarmer.noteHelperUnavailable()
+                    brainHost.clearTokenBiasCache()
+                }
             }
             if llamaServerHost.snapshot == .ready { prewarmer.noteHelperReady() }
             // Exact screen text: the Accessibility reader beats OCR on both
@@ -330,6 +828,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                !AccessibilityPermission.isGranted(),
                !TildeSettings().accessibilityRequested {
                 requestAccessibilityAccess()
+            }
+            if TildeSettings().cloudPauseThinkerEnabled {
+                let coordinator = self.cloudPauseCoordinator
+                Task { await coordinator.startIfEnabled() }
             }
         } else if launchMode == .releaseProof
             && ProcessInfo.processInfo.environment["TILDE_SCREEN_MEMORY_DEV"] == "1"
@@ -449,6 +951,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DiagnosticsLog.shared.flush()
         LocalOCREvaluationStore.shared.flush()
         if launchMode == .production { ghostBrainServerHost.stop() }
+        if hasInitializedCloudPauseCoordinator {
+            cloudPauseCoordinator.stopSynchronously()
+        }
         llamaServerHost.stop()
         if let frontmostAppObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(frontmostAppObserver)
@@ -465,6 +970,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// comment), so a lightweight poll backs it up.
     private func startObservingFrontmostAppForScreenMemory() {
         let prewarmer = scaffoldPrewarmer
+        let includesWindowTitle = completionProductProfile.includesWindowTitleInScene
+        let readAheadHandler: (@Sendable (ScreenScene.Scene?, String?) -> Void)? = launchMode == .production
+            ? Self.cloudPauseReadAheadHandler(
+                for: self,
+                sceneSuggestionOptions: completionProductProfile.sceneSuggestionOptions
+            )
+            : nil
         lastForegroundApplication = Self.foregroundApplication(
             from: NSWorkspace.shared.frontmostApplication
         ) ?? lastForegroundApplication
@@ -484,9 +996,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             Task {
-                await screenCaptureService.noteWindowChanged(
-                    target: Self.currentTypingTarget(sessionIdentifier: "")
-                )
+                let target = Self.currentTypingTarget(sessionIdentifier: "")
+                let outcome = await screenCaptureService.noteWindowChanged(target: target)
+                if case .captured = outcome {
+                    await Self.prewarmFreshSceneIfAvailable(
+                        service: screenCaptureService,
+                        prewarmer: prewarmer,
+                        bundleIdentifier: activated?.bundleIdentifier,
+                        fieldSessionIdentifier: nil,
+                        expectedTarget: nil,
+                        includesWindowTitle: includesWindowTitle,
+                        readAheadHandler: readAheadHandler
+                    )
+                }
             }
         }
         lastFrontWindowIdentity = Self.currentFrontWindowIdentity()
@@ -503,10 +1025,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let identity = Self.currentFrontWindowIdentity()
         guard identity != lastFrontWindowIdentity else { return }
         lastFrontWindowIdentity = identity
+        let prewarmer = scaffoldPrewarmer
+        let includesWindowTitle = completionProductProfile.includesWindowTitleInScene
+        let readAheadHandler: (@Sendable (ScreenScene.Scene?, String?) -> Void)? = launchMode == .production
+            ? Self.cloudPauseReadAheadHandler(
+                for: self,
+                sceneSuggestionOptions: completionProductProfile.sceneSuggestionOptions
+            )
+            : nil
         Task { [screenCaptureService] in
-            await screenCaptureService.noteWindowChanged(
+            let outcome = await screenCaptureService.noteWindowChanged(
                 target: identity.map { Self.typingTarget(from: $0, sessionIdentifier: "") }
             )
+            if case .captured = outcome {
+                await Self.prewarmFreshSceneIfAvailable(
+                    service: screenCaptureService,
+                    prewarmer: prewarmer,
+                    bundleIdentifier: identity?.bundleIdentifier,
+                    fieldSessionIdentifier: nil,
+                    expectedTarget: nil,
+                    includesWindowTitle: includesWindowTitle,
+                    readAheadHandler: readAheadHandler
+                )
+            }
         }
     }
 
@@ -542,6 +1083,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// completion can be answered from a scene captured while it was on.
     /// The menu is refreshed either way — the status line and icon both
     /// depend on this flag.
+    func clearPersonalRuntimeCaches() {
+        scaffoldPrewarmer.clearAllTargets()
+        ghostBrainServerHost.clearTokenBiasCache()
+    }
+
+    func setCloudPauseThinkerEnabled(_ enabled: Bool) {
+        guard launchMode == .production else { return }
+        if enabled {
+            let coordinator = self.cloudPauseCoordinator
+            Task { await coordinator.handleEnabledChanged(true) }
+        } else if hasInitializedCloudPauseCoordinator {
+            let coordinator = self.cloudPauseCoordinator
+            Task { await coordinator.handleEnabledChanged(false) }
+        }
+    }
+
+    func setCloudPauseBackend(_ backend: CloudPauseBackendChoice) {
+        guard launchMode == .production else { return }
+        if TildeSettings().cloudPauseThinkerEnabled || hasInitializedCloudPauseCoordinator {
+            let coordinator = self.cloudPauseCoordinator
+            Task { await coordinator.handleBackendChanged(backend) }
+        }
+    }
+
+    func deleteCloudPauseMemoryIndex() async {
+        _ = await ReplyLabStore.shared.deleteAll()
+        if hasInitializedCloudPauseCoordinator {
+            await cloudPauseCoordinator.deleteAllMemoryIndex()
+        } else {
+            let store = LocalTranscriptedMemoryStore(embeddingClient: nil)
+            await store.deleteIndex()
+        }
+    }
+
     func setScreenMemoryEnabled(_ enabled: Bool) {
         let settings = TildeSettings()
         guard settings.screenMemoryEnabled != enabled else { return }
@@ -551,6 +1126,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func screenMemoryEnabledDidChange(_ enabled: Bool) {
         if !enabled {
+            scaffoldPrewarmer.clearScene()
+            ghostBrainServerHost.clearTokenBiasCache()
+            if hasInitializedCloudPauseCoordinator {
+                let coordinator = self.cloudPauseCoordinator
+                Task { await coordinator.clearReadAheadCache() }
+            }
             Task { [screenCaptureService] in
                 await screenCaptureService.forgetCapturedScreenState()
             }
@@ -570,26 +1151,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let bundleIdentifier: String?
     }
 
+    /// Caches `pid -> bundleIdentifier` per live process instance (pid + kernel
+    /// start time). `NSRunningApplication(processIdentifier:)` hits LaunchServices
+    /// and can spike >30 ms on the completion hot path, whereas a live process's
+    /// bundle identifier is immutable for its lifetime.
+    private nonisolated static let processBundleCache = ProcessPeerIdentityCache<String>(
+        timeToLive: 600,
+        capacity: 32
+    )
+
+    private nonisolated static func cachedBundleIdentifier(for pid: pid_t) -> String? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let key: ProcessIdentityKey?
+        if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size {
+            key = ProcessIdentityKey(
+                pid: pid,
+                startedAtSeconds: Int64(info.pbi_start_tvsec),
+                startedAtMicroseconds: Int64(info.pbi_start_tvusec)
+            )
+        } else {
+            key = nil
+        }
+        return processBundleCache.identity(for: key) {
+            NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+        }
+    }
+
     /// The true frontmost on-screen window, system-wide, identified by owning
     /// process + window number — `CGWindowListCopyWindowInfo` documents its
     /// result as front-to-back ordered, so the first normal-layer (`0`)
-    /// window found is frontmost. Deliberately does not request window
-    /// names/titles: this only needs an identity to detect change, and
-    /// nothing here reads or stores what the window is titled.
+    /// window found is frontmost. Walks the CoreFoundation array directly to
+    /// avoid bridging every window dictionary into Swift (~0.25 ms vs ~0.51 ms).
     private nonisolated static func currentFrontWindowIdentity() -> FrontWindowIdentity? {
         guard let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
-        ) as? [[String: Any]] else { return nil }
-        for info in list {
-            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
-            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-                  let windowNumber = info[kCGWindowNumber as String] as? CGWindowID
+        ) else { return nil }
+        let count = CFArrayGetCount(list)
+        let layerKey = Unmanaged.passUnretained(kCGWindowLayer).toOpaque()
+        let pidKey = Unmanaged.passUnretained(kCGWindowOwnerPID).toOpaque()
+        let numberKey = Unmanaged.passUnretained(kCGWindowNumber).toOpaque()
+        for index in 0..<count {
+            guard let rawEntry = CFArrayGetValueAtIndex(list, index) else { continue }
+            let dict = Unmanaged<CFDictionary>.fromOpaque(rawEntry).takeUnretainedValue()
+            guard let rawLayer = CFDictionaryGetValue(dict, layerKey) else { continue }
+            let layerNumber = Unmanaged<CFNumber>.fromOpaque(rawLayer).takeUnretainedValue()
+            var layer: Int32 = -1
+            guard CFNumberGetValue(layerNumber, .sInt32Type, &layer), layer == 0 else { continue }
+            guard let rawPID = CFDictionaryGetValue(dict, pidKey),
+                  let rawNumber = CFDictionaryGetValue(dict, numberKey) else { continue }
+            var pid: pid_t = 0
+            var rawWindowNumber: Int64 = 0
+            guard CFNumberGetValue(Unmanaged<CFNumber>.fromOpaque(rawPID).takeUnretainedValue(), .sInt32Type, &pid),
+                  CFNumberGetValue(Unmanaged<CFNumber>.fromOpaque(rawNumber).takeUnretainedValue(), .sInt64Type, &rawWindowNumber),
+                  let windowNumber = CGWindowID(exactly: rawWindowNumber)
             else { continue }
             return FrontWindowIdentity(
                 ownerProcessIdentifier: pid,
                 windowNumber: windowNumber,
-                bundleIdentifier: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+                bundleIdentifier: cachedBundleIdentifier(for: pid)
             )
         }
         return nil

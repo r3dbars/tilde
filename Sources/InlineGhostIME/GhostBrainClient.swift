@@ -15,6 +15,17 @@ enum GhostBrainClient {
     }
 
     private static let timeoutNanoseconds: UInt64 = 2_000_000_000
+    /// Tier-2 cloud pause requests allow a wider socket budget than local
+    /// Tier-1 inference so Gemini 4 Neon (2.2-4.2 s) and Codex complete cleanly,
+    /// plus the app's up-to-1.2 s empty-cursor focus-settle wait.
+    private static let cloudPauseTimeoutNanoseconds: UInt64 = 8_500_000_000
+    /// An `@@` instructed reply writes a whole message (the app gives the
+    /// cloud turn up to ~18 s); the keyboard restores the command after ~20 s.
+    static let instructedReplyTimeoutNanoseconds: UInt64 = 22_000_000_000
+    /// Idle budget while the `@@` voice option listens: the app writes a
+    /// listening line at least every half second, so ten quiet seconds
+    /// (including finishing a long transcript) means it is gone.
+    static let voiceListenIdleTimeoutNanoseconds: UInt64 = 10_000_000_000
     private static let worker = DispatchQueue(
         label: "bar.r3d.tilde.ghost-client",
         qos: .userInitiated,
@@ -23,25 +34,137 @@ enum GhostBrainClient {
 
     /// `onPartial` is invoked on the client's worker queue with each stable
     /// streamed prefix (a non-final line carrying non-empty text, plus the
-    /// app's register receipt); callers must hop to their own actor.
+    /// app's register receipt); callers must hop to their own actor. An
+    /// `.instructedReply` that asks for `streamResponses` also receives the
+    /// app's text-free progress lines (`instructedReplyProgress != nil`)
+    /// through the same callback; no other request kind ever does.
     static func complete(
         context: String,
         app: String?,
         fieldSessionIdentifier: String? = nil,
         experimentArm: String? = nil,
         opportunityID: String? = nil,
+        requestKind: GhostBrainRequestKind? = nil,
+        instruction: String? = nil,
+        refineText: String? = nil,
+        streamResponses: Bool? = nil,
+        instructionIsSpoken: Bool? = nil,
         onPartial: (@Sendable (GhostBrainResponse) -> Void)? = nil
+    ) async -> GhostBrainResponse {
+        let timeout = socketTimeoutNanoseconds(for: requestKind)
+        let request = GhostBrainRequest(
+            context: context,
+            app: app,
+            fieldSessionIdentifier: fieldSessionIdentifier,
+            experimentArm: experimentArm,
+            opportunityID: opportunityID,
+            requestKind: requestKind,
+            instruction: instruction,
+            refineText: refineText,
+            streamResponses: streamResponses,
+            instructionIsSpoken: instructionIsSpoken
+        )
+        return await send(
+            request,
+            timeoutNanoseconds: timeout,
+            forwardsProgress: Self.forwardsProgress(for: request),
+            onPartial: onPartial
+        )
+    }
+
+    /// Only a streaming `@@` request hears the app's progress lines.
+    /// `internal` for tests.
+    static func forwardsProgress(for request: GhostBrainRequest) -> Bool {
+        request.effectiveKind == .instructedReply && request.supportsStreamingResponses
+    }
+
+    /// The `@@` voice option: one streaming connection while the app
+    /// listens. `onPartial` receives each live listening line (the
+    /// transcript's tail and the elapsed time); the terminal line carries
+    /// the whole transcript or a fixed stop reason. Cancelling the calling
+    /// task closes the connection, which turns the microphone off.
+    static func listenForVoiceInstruction(
+        sessionID: String,
+        app: String,
+        replyDraft: String? = nil,
+        fieldSessionIdentifier: String? = nil,
+        onPartial: @escaping @Sendable (GhostBrainResponse) -> Void
+    ) async -> GhostBrainResponse {
+        let request = GhostBrainRequest(
+            voiceInstruction: VoiceInstructionCommand(
+                action: .listen,
+                sessionID: sessionID,
+                replyDraft: replyDraft,
+                fieldSessionIdentifier: fieldSessionIdentifier
+            ),
+            app: app
+        )
+        return await send(
+            request,
+            timeoutNanoseconds: voiceListenIdleTimeoutNanoseconds,
+            forwardsListening: true,
+            onPartial: onPartial
+        )
+    }
+
+    /// Asks the app to start writing an `@@` reply ahead of the writer's
+    /// send (a pause while typing the instruction, or while talking). The
+    /// request is built exactly like the real one, so the app can serve the
+    /// real request from it when they match; the app answers at once.
+    static func speculateInstructedReply(
+        context: String,
+        app: String,
+        fieldSessionIdentifier: String?,
+        opportunityID: String,
+        instruction: String,
+        instructionIsSpoken: Bool
     ) async -> GhostBrainResponse {
         await send(
             GhostBrainRequest(
                 context: context,
                 app: app,
                 fieldSessionIdentifier: fieldSessionIdentifier,
-                experimentArm: experimentArm,
-                opportunityID: opportunityID
+                opportunityID: opportunityID,
+                requestKind: .instructedReply,
+                instruction: instruction,
+                streamResponses: true,
+                instructionIsSpoken: instructionIsSpoken ? true : nil,
+                speculative: true
             ),
-            onPartial: onPartial
+            timeoutNanoseconds: 2_000_000_000
         )
+    }
+
+    /// Return while listening: asks the app to stop and send what it heard
+    /// on the listen connection.
+    static func finishVoiceInstruction(sessionID: String) async -> GhostBrainResponse {
+        await send(GhostBrainRequest(
+            voiceInstruction: VoiceInstructionCommand(action: .finish, sessionID: sessionID)
+        ))
+    }
+
+    /// Whether one non-final line reaches `onPartial`: text always, a
+    /// progress token only when the request asked for progress, and a live
+    /// listening line only on a voice listen connection. `internal` for
+    /// tests.
+    static func forwardsPartial(
+        _ event: GhostBrainResponse,
+        forwardsProgress: Bool,
+        forwardsListening: Bool = false
+    ) -> Bool {
+        guard !event.final else { return false }
+        if event.voiceListening != nil { return forwardsListening }
+        if let text = event.suggestion, !text.isEmpty { return true }
+        return forwardsProgress && event.instructedReplyProgress != nil
+    }
+
+    /// The socket budget for one request kind. `internal` for tests.
+    static func socketTimeoutNanoseconds(for requestKind: GhostBrainRequestKind?) -> UInt64 {
+        switch requestKind ?? .standard {
+        case .standard: timeoutNanoseconds
+        case .emptyCursor, .pauseEscalation: cloudPauseTimeoutNanoseconds
+        case .instructedReply: instructedReplyTimeoutNanoseconds
+        }
     }
 
     static func recordPersonalHistory(
@@ -49,6 +172,21 @@ enum GhostBrainClient {
     ) async -> GhostBrainResponse {
         guard PersonalHistoryEvent.validBatch(events) else { return .invalidRequest }
         return await send(GhostBrainRequest(personalHistoryEvents: events))
+    }
+
+    /// Owner-approved Reply Lab outcome for a served cloud reply. Local IPC
+    /// only; the app drops it unless Reply Lab capture is on.
+    static func recordReplyOutcome(_ event: ReplyOutcomeEvent) async -> GhostBrainResponse {
+        guard event.isValid else { return .invalidRequest }
+        return await send(GhostBrainRequest(replyOutcomeEvent: event))
+    }
+
+    /// Text-free `@@` lifecycle pulse for the menu bar (sent, or failed with
+    /// a fixed reason). Local IPC only; the app drops it unless Cloud Pause
+    /// is on.
+    static func recordInstructedReplyEvent(_ event: InstructedReplyEvent) async -> GhostBrainResponse {
+        guard event.isValid else { return .invalidRequest }
+        return await send(GhostBrainRequest(instructedReplyEvent: event))
     }
 
     static func notifyScreenMemory(_ event: ScreenMemoryInputEvent) async -> GhostBrainResponse {
@@ -62,14 +200,24 @@ enum GhostBrainClient {
 
     private static func send(
         _ request: GhostBrainRequest,
+        timeoutNanoseconds: UInt64 = timeoutNanoseconds,
+        forwardsProgress: Bool = false,
+        forwardsListening: Bool = false,
         onPartial: (@Sendable (GhostBrainResponse) -> Void)? = nil
     ) async -> GhostBrainResponse {
         guard let payload = encoded(request) else { return .invalidRequest }
-        guard let connection = Connection(path: socketPath) else { return .unavailable }
+        guard let connection = Connection(path: socketPath, timeoutNanoseconds: timeoutNanoseconds) else {
+            return .unavailable
+        }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 worker.async {
-                    continuation.resume(returning: connection.run(payload: payload, onPartial: onPartial))
+                    continuation.resume(returning: connection.run(
+                        payload: payload,
+                        forwardsProgress: forwardsProgress,
+                        forwardsListening: forwardsListening,
+                        onPartial: onPartial
+                    ))
                 }
             }
         } onCancel: {
@@ -85,6 +233,7 @@ enum GhostBrainClient {
 
     private final class Connection: @unchecked Sendable {
         private let fd: Int32
+        private let timeoutNanoseconds: UInt64
         /// Idle deadline: every received line extends it, so a stream that is
         /// still producing stable words is never torn down mid-sentence.
         private var deadline: UInt64
@@ -93,7 +242,8 @@ enum GhostBrainClient {
         private var closed = false
         private var receiveBuffer = Data()
 
-        init?(path: String) {
+        init?(path: String, timeoutNanoseconds: UInt64 = GhostBrainClient.timeoutNanoseconds) {
+            self.timeoutNanoseconds = timeoutNanoseconds
             let directory = (path as NSString).deletingLastPathComponent
             var directoryInfo = stat()
             var info = stat()
@@ -124,6 +274,8 @@ enum GhostBrainClient {
 
         func run(
             payload: Data,
+            forwardsProgress: Bool = false,
+            forwardsListening: Bool = false,
             onPartial: (@Sendable (GhostBrainResponse) -> Void)? = nil
         ) -> GhostBrainResponse {
             defer { finish() }
@@ -136,7 +288,13 @@ enum GhostBrainClient {
                 deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
                 let event = GhostBrainResponse.decode(line)
                 if !event.final {
-                    if let text = event.suggestion, !text.isEmpty { onPartial?(event) }
+                    if GhostBrainClient.forwardsPartial(
+                        event,
+                        forwardsProgress: forwardsProgress,
+                        forwardsListening: forwardsListening
+                    ) {
+                        onPartial?(event)
+                    }
                     continue
                 }
                 return event

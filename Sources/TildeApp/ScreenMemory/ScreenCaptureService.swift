@@ -81,6 +81,13 @@ actor ScreenCaptureService {
     /// was freshly recognized forever. Periodically force a real pass.
     private static let maximumRecognitionAgeForReuse: TimeInterval = 5
     private static let maximumConsecutiveReuses = 3
+    /// While the user is continuously typing in the exact same window/field,
+    /// keep the already-captured scene pinned in llama-server's KV cache for
+    /// this long instead of re-OCR'ing every 2s (which captures the user's own
+    /// newly typed words, wipes ~350 cached KV tokens, spikes TTFT from ~25ms
+    /// to ~160ms, and triggers self-echo rejections). Focus, window switch,
+    /// content reset (Send/Enter), and longer pauses still refresh immediately.
+    static let typingPauseScenePinSeconds: TimeInterval = 12
     private var windowBaseline: CaptureBaseline?
     private var displayBaseline: CaptureBaseline?
 
@@ -234,15 +241,43 @@ actor ScreenCaptureService {
     ) async -> CaptureOutcome? {
         guard activeTextFieldSessionIdentifier == sessionIdentifier else { return nil }
         adoptTarget(target, sessionIdentifier: sessionIdentifier, forceNewGeneration: false)
-        lastActivityAt = now()
+        let currentNow = now()
+        lastActivityAt = currentNow
         pendingTextFieldCaptureTask?.cancel()
         pendingTextFieldCaptureTask = nil
+        if let pinnedRemaining = pinnedSceneRemainingSeconds(at: currentNow) {
+            return .skipped(.cadence(secondsRemaining: pinnedRemaining))
+        }
         let trigger = CaptureTriggerPolicy.Trigger.typingPause(
             elapsedSeconds: CaptureTriggerPolicy.typingPauseThresholdSeconds
         )
         let outcome = await attemptTextFieldCapture(trigger: trigger)
         scheduleRetryAfterCadenceIfNeeded(outcome, trigger: trigger)
         return outcome
+    }
+
+    /// Returns the remaining pin time when the active field already has a
+    /// verified, post-reset snapshot for the exact same window/field target
+    /// younger than `typingPauseScenePinSeconds`.
+    private func pinnedSceneRemainingSeconds(at moment: Date) -> TimeInterval? {
+        guard enabled(), !textFieldRequiresFullRefresh, let target = activeTypingTarget else {
+            return nil
+        }
+        let candidates = [latestWindowSnapshot, latestSnapshot].compactMap { $0 }
+        for snapshot in candidates {
+            if snapshot.evidence.source != .unspecified,
+               snapshot.evidence.target != target {
+                continue
+            }
+            if let resetAt = lastContentResetAt, snapshot.capturedAt < resetAt {
+                continue
+            }
+            let age = moment.timeIntervalSince(snapshot.capturedAt)
+            if age >= 0, age < Self.typingPauseScenePinSeconds {
+                return Self.typingPauseScenePinSeconds - age
+            }
+        }
+        return nil
     }
 
     /// Stops delayed refreshes for the field that actually lost focus. A
@@ -329,18 +364,27 @@ actor ScreenCaptureService {
         // any kind get a turn — that is where reference snippets from
         // other windows come from.
         var scene: ScreenScene.Scene?
-        if latestWindowSnapshot != latestSnapshot,
+        var classifiedSnapshot: ScreenSnapshot?
+        var classifiedFromWindow = false
+        let filteredWindowSnapshot = latestWindowSnapshot != latestSnapshot
+            ? filtered(latestWindowSnapshot)
+            : nil
+        if let filteredWindowSnapshot,
            let windowScene = ScreenScene.freshScene(
-               from: filtered(latestWindowSnapshot),
+               from: filteredWindowSnapshot,
                now: now,
                frontmostBundleID: frontmostBundleID,
                fieldText: fieldText
            ),
            windowScene.mode == .replying {
             scene = windowScene
+            classifiedSnapshot = filteredWindowSnapshot
+            classifiedFromWindow = true
         } else {
+            classifiedSnapshot = filtered(latestSnapshot)
+            classifiedFromWindow = latestSnapshot != nil && latestSnapshot == latestWindowSnapshot
             scene = ScreenScene.freshScene(
-                from: filtered(latestSnapshot),
+                from: classifiedSnapshot,
                 now: now,
                 frontmostBundleID: frontmostBundleID,
                 fieldText: fieldText
@@ -363,14 +407,46 @@ actor ScreenCaptureService {
         // bucketing) is the part worth a percentile.
         if let scene {
             let classificationMilliseconds = Self.milliseconds(from: classificationStart, to: self.now())
-            diagnostics("scene-classified", [
+            var metadata = [
                 "mode": scene.mode.rawValue,
                 "turns": String(scene.conversationTurns.count),
                 "refs": String(scene.referenceSnippets.count),
                 "milliseconds": String(classificationMilliseconds),
-            ])
+                "newest": Self.newestSpeakerToken(scene),
+            ]
+            // Count-only attribution shape (2026-11-27 empty-cursor dogfood:
+            // a click classified `composing` right after a read-ahead saw a
+            // reply thread). Which capture answered, how old it was, and how
+            // many blocks were attributed to the typing app and to its exact
+            // target window. Integers and fixed tokens only, never text.
+            if let classifiedSnapshot {
+                let targetWindow = classifiedSnapshot.evidence.target?.windowIdentifier
+                let appBlocks = classifiedSnapshot.blocks.filter {
+                    frontmostBundleID != nil && $0.windowOwnerBundleIdentifier == frontmostBundleID
+                }
+                metadata["capture"] = classifiedFromWindow ? "window" : "display"
+                metadata["blocks"] = String(classifiedSnapshot.blocks.count)
+                metadata["appBlocks"] = String(appBlocks.count)
+                metadata["windowBlocks"] = String(appBlocks.filter {
+                    targetWindow != nil && $0.windowIdentifier == targetWindow
+                }.count)
+                metadata["targetWindow"] = targetWindow == nil ? "false" : "true"
+                metadata["ageMilliseconds"] = String(max(0, Int(
+                    (now.timeIntervalSince(classifiedSnapshot.evidence.observedAt) * 1_000).rounded()
+                )))
+            }
+            diagnostics("scene-classified", metadata)
         }
         return scene
+    }
+
+    /// Fixed token for the newest non-empty turn's speaker (`none` when the
+    /// scene has no turns). Never any turn text.
+    static func newestSpeakerToken(_ scene: ScreenScene.Scene) -> String {
+        guard let newest = scene.conversationTurns.last(where: {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else { return "none" }
+        return newest.speaker.rawValue
     }
 
     /// Turning the Screen Memory master toggle off has to do more than stop
@@ -1052,12 +1128,19 @@ actor ScreenCaptureService {
             let frontToBackWindows = content.windows.sorted {
                 Self.frontToBackPrecedes($0, $1, zRanks: zRanks)
             }
-            let windows = frontToBackWindows.map { window in
-                WindowAttribution.WindowInfo(
-                    bundleIdentifier: window.owningApplication?.bundleIdentifier,
+            let windows = frontToBackWindows.compactMap { window -> WindowAttribution.WindowInfo? in
+                let frame = Self.normalize(window.frame, in: display.frame)
+                let bundleIdentifier = window.owningApplication?.bundleIdentifier
+                guard WindowAttribution.isAttributable(
+                    bundleIdentifier: bundleIdentifier,
+                    layer: window.windowLayer,
+                    frame: frame
+                ) else { return nil }
+                return WindowAttribution.WindowInfo(
+                    bundleIdentifier: bundleIdentifier,
                     windowIdentifier: window.windowID,
                     title: window.title,
-                    frame: Self.normalize(window.frame, in: display.frame)
+                    frame: frame
                 )
             }
 

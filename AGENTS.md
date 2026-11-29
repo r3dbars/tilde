@@ -11,10 +11,266 @@ safer, or simpler.
 - Privacy is a hard requirement. Tilde may retain writing locally when it
   provides direct user benefit. Personal writing data remains on the user's
   device, is controlled by the user, and is never transmitted for inference,
-  analytics, or training. Setup-time network requests are limited to the
-  user-selected fixed, immutable Gemma 4 E2B or Qwen 3.5 9B model asset; they
-  carry no user-derived request data.
-  Never print personal writing data in logs or scripts.
+  analytics, or training — except under the strictly opt-in owner-approved
+  Cloud Pause Thinker exception below when explicitly enabled by the user
+  (`CloudPauseThinkerEnabled == true`). **Personal History is never sent
+  off-device**, even when Cloud Pause Thinker is enabled, unless the owner
+  also turns on the separate owner-approved opt-in
+  `CloudPauseSendsPersonalVoice` (strictly OFF by default; 2026-11-27 owner
+  directive), which may add a `SecretRules`- and local-path-scrubbed sample
+  of the writer's own past messages to Cloud Pause prompts as style examples
+  (a fourth source). While Cloud Pause
+  Thinker is OFF (the default, and the mode exercised by the loopback-only
+  release egress proof), zero cloud subprocesses launch and zero user-derived
+  network egress occurs; setup-time network requests are limited to the
+  user-selected fixed, immutable Gemma 4 E2B or Qwen 3.5 9B model asset and
+  carry no user-derived request data. Never print personal writing data in logs
+  or scripts.
+- Opt-in Cloud Pause Thinker exception (owner-approved): strictly OFF by
+  default, with zero cloud subprocesses and zero user-derived network egress
+  when OFF (preserving 100% local operation and the loopback-only release
+  egress proof). When explicitly enabled by the user
+  (`CloudPauseThinkerEnabled == true`), only these three locally scrubbed
+  context sources — plus an opt-in fourth source of locally scrubbed voice
+  examples when `CloudPauseSendsPersonalVoice` and Personal History are also
+  enabled — may be sent through the user's selected local authenticated
+  CLI subscription (`antigravity`/`agy acp` for Google Gemini 4 Hydrogen
+  [default], Gemini 4 Neon, Gemini 3.8 Flash, or Claude Sonnet 5.5, or
+  `codex app-server` for OpenAI GPT-6.2 Sol) on
+  empty-cursor / 500ms-pause fallbacks (with owner-approved 250ms speculative
+  pause prefetch behind a strict 500ms pause/reveal gate, and
+  empty-cursor read-ahead prefetch in the background when Screen Memory is ON
+  and detects an actionable unanswered incoming thread — with read-ahead and
+  live empty-cursor replies stored strictly in a memory-only cache, never
+  persisted to disk, and cleared immediately on toggle-off, backend switch,
+  Screen Memory off, or memory-index delete):
+  1. locally scrubbed text before cursor in the focused field,
+  2. locally scrubbed active screen scene/conversation context (only when
+     Screen Memory is ON and neither sensitive nor excluded),
+  3. top-K locally scrubbed relevant on-device Transcripted memory snippets, and
+  4. (strictly opt-in, OFF by default) a `SecretRules`-scrubbed sample of the
+     writer's own past messages as style examples when
+     `CloudPauseSendsPersonalVoice` and Personal History are both ON (local
+     paths are also stripped unless rich context is ON).
+  **Personal History is never sent off-device** (even when Cloud Pause Thinker
+  is enabled), except as scrubbed style examples under the separate
+  owner-approved `CloudPauseSendsPersonalVoice` opt-in (OFF by default). Raw
+  unscrubbed text and secrets are never sent, and local paths are never sent
+  unless the owner turns on the rich-context opt-in below;
+  local `SecretRules` scrubbing, macOS Secure Event Input, and excluded-app
+  gates always fail closed, and at most one active cloud CLI child process may
+  run at a time (teardown is serialized before starting a replacement backend).
+  - **Instructed replies (owner-approved, 2026-11-28):** while Cloud Pause
+    Thinker is ON, the writer may type `@@ <instruction>` in any field that is
+    not excluded and press plain Return. This is an explicit, user-invoked
+    Cloud Pause request: the instruction text is sent with exactly the same
+    `SecretRules` scrubbing as text before cursor, together with the draft
+    typed before `@@` and the usual sources under their usual gates (scene
+    only when Screen Memory is ON and not excluded; a sensitive scene does not
+    block the request but is dropped from the prompt and never recorded;
+    memories; voice examples only under `CloudPauseSendsPersonalVoice`). The
+    prompt always writes a best attempt following the instruction (no declines
+    or placeholder brackets). The command text stays untouched in the field
+    until the reply is inserted while a marked-text spinner renders after it at
+    the caret; once the reply is ready, Tilde clears the spinner, verifies the
+    command text and draft tail, and replaces the command (cleaning up any
+    trailing committed spinner frame) with the finished message as real text
+    through IMKit (`insertText`), never sent — logging a text-free
+    `"replacement-ignored"` stage without inserting again if the host ignored
+    `replacementRange`, or clearing only the spinner and logging `"lost"` if
+    verification fails. Escape, any other key, a click, Secure Input, or a
+    composition ending removes only the spinner (never rewriting the untouched
+    command and never touching a non-empty selection); Return under Secure
+    Input mid-request is swallowed after removing the spinner. If the reply is
+    still declined or filtered empty after generation, Tilde shows a brief
+    (~2.5 s) gray marked-text note (`"declined-note"`), never inserted as real
+    text and cleared on any key, click, blur, or timeout; an infrastructure
+    failure or timeout shows a distinct brief gray note (`"unreachable-note"`)
+    under the same gates. It is a live turn only: never read ahead, never
+    cached.
+  - **`@@` feel (owner-approved, 2026-11-28):** the input method animates
+    only its own marked text, never committed text. While the writer types
+    `@@`, an armed hint and a trailing `⏎` sit after the caret. They are
+    never acceptable, and every key clears them first. With Cloud Pause OFF
+    the hint is a local-only "needs Cloud Pause" note. With Cloud Pause ON, a
+    plain Return on an empty `@@` is swallowed, never sent.
+
+    The waiting spinner's words come only from the app's real progress
+    lines:
+    - `reading`: only when a conversation is in the prompt
+    - `notes`: only when memories are
+    - `drafting`: when the cloud call starts
+
+    The finished reply types out in at most 0.7 s as marked text after the
+    still-untouched command, before the same single verified `insertText`.
+    Escape, a click, focus loss, or Secure Input during that reveal restores
+    exactly as above.
+
+    A fresh reply may carry one alternate take. The prompt asks for two takes
+    separated by a `===` line, and each take passes every filter on its own.
+    ⌥Tab swaps the other take in place with the same replacement
+    verification. Typing `@@ <instruction>` right after a fresh, unedited
+    reply rewrites that reply: `refineText` is scrubbed like the instruction
+    and counts as grounding, and the reply plus command are replaced in one
+    verified insert.
+
+    After a send or a failure, the keyboard sends a text-free
+    `InstructedReplyEvent` (fixed tokens and an elapsed time only), so the
+    menu bar can flash a check or show a red dot and
+    `Last @@: <reason> (<n> s, <backend>)`.
+  - **Talk to @@ (owner-approved voice option, 2026-11-28):**
+    `InstructedReplyVoiceEnabled` (menu and Settings "Talk to @@"),
+    strictly OFF by default and effective only while Cloud Pause Thinker is
+    ON. With it on, holding Space after an empty `@@` listens until Space
+    is let go (owner-approved push-to-talk, 2026-11-29), and a plain Return
+    on an empty `@@` listens hands-free until the next Return; the armed
+    hint says "hold space to talk". This is the only microphone use in
+    Tilde:
+    - Tap or hold: input methods never receive key ups in practice, and
+      the window server reports Space as up to them, so a hold is read
+      from macOS key repeat. Space after an empty `@@` is swallowed; its
+      first auto-repeat starts listening, and listening sends once the
+      repeats stop for max(150 ms, 4 × the writer's repeat interval). No
+      repeat within the writer's initial repeat delay + 150 ms, a key up,
+      or any other key makes it a tap that types the space as usual. A
+      delivered Space key up or a window server reading of "down" is
+      still honored where available. Only Space key ups are ever claimed;
+      every other key up goes to the host.
+    - The app (never the keyboard) holds the microphone, only between the
+      start and the session's end, never ahead of time, and never while
+      reading ahead. The listen connection closing turns it off.
+    - Speech is transcribed on this Mac by NVIDIA Parakeet TDT 0.6B v2
+      (English, CC-BY-4.0, Core ML conversion by FluidInference) through
+      Tilde's own small runner (`ParakeetRecognizer`; no third-party
+      package). Turning the option on downloads exactly the 21 pinned files
+      (464,413,247 bytes) of `FluidInference/parakeet-tdt-0.6b-v2-coreml`
+      at commit `ee09c569f73759e6d44c9bd16766f477b2b36d39` from
+      huggingface.co into the app-owned model folder, each checked by size
+      and SHA-256 and promoted only once all verify. The download carries
+      no user data and never happens while the option is OFF. Until it
+      lands, Apple's on-device `SpeechAnalyzer` / `SpeechTranscriber` is the
+      fallback (macOS may download its own speech model; no user data).
+      Audio stays in memory, is never written to disk, and never leaves the
+      Mac. Speech past 12 s is cut at its quietest 100 ms and each part is
+      transcribed once; live words re-read the open window. After 200 ms of
+      quiet the open window is read once more, and letting go reuses that
+      read instead of a final pass when nothing louder than 26 dB below the
+      loudest frame came after it (quieter speech counts as silence).
+    - The keyboard marks a live line after the untouched `@@`: a five-bar
+      level meter (block elements ▁–█, the voice's five speech bands from
+      one small on-device FFT mirrored out from the middle bar, height from
+      loudness: the room sits at the baseline and ordinary speech reaches
+      the top; each bar warms with its height from teal through sky,
+      indigo, and pink to rose, all `FeelPalette` roles; bars rise gently
+      and fall back slowly; 20 frames a second; a
+      small bump drifts along the baseline while quiet; numbers only on the
+      wire, never text or audio), everything heard so far (live lines carry
+      the whole transcript up to 6,000 UTF-8 bytes, then its newest words;
+      the marked line grows and wraps with the field), and (hands-free
+      only) `⏎`.
+      Letting go of Space or Return sends, Escape cancels, and any other
+      key, a click, focus loss, or Secure Input cancels and drops
+      everything heard. Excluded apps and Secure Input fail closed.
+    - Listening stops on its own after 5 minutes and sends what it heard
+      (a countdown shows in the last 30 s); silence never ends it.
+    - The transcript becomes the instruction of an ordinary instructed
+      reply (`instructionIsSpoken`, up to 6,000 characters instead of
+      1,000), scrubbed exactly like a typed instruction. The prompt treats it
+      as a brain dump: intent and facts, not wording. Reply Lab keeps only
+      that scrubbed instruction, never audio.
+    - Nothing heard, no microphone access, or no on-device speech shows a
+      brief gray note after the `@@`, never inserted.
+    - Diagnostics carry fixed stage tokens only, never audio or transcript
+      text.
+  - **Speculative `@@` (owner-approved, 2026-11-29):** to have the reply
+    ready when the writer sends, the instruction may be written ahead:
+    after a 0.45 s pause while typing an `@@` instruction, when live words
+    hold still for 0.4 s while talking, and when the transcript settles
+    while Space is still held (`writesAheadWhileHolding`). For a spoken
+    `@@`, the listen request carries the draft and field session to the app
+    over the local owner-only socket (never logged) so the app can build the
+    same request; the draft and words leave the Mac only through the
+    instructed-reply pipeline below. Every speculation runs that exact
+    pipeline: the same Cloud Pause, Secure Input, excluded-app, and identity
+    gates; the same `SecretRules` scrubbing of draft, instruction, scene,
+    memories, and voice examples (`forPromptContext` only under the
+    rich-context opt-in); the same prompt and serving filters; and the same
+    selected local CLI. At most 3 per `@@`, one at a time, memory only (never
+    persisted), 60 s lifetime. The real request is served from one only when
+    app, field, draft, refine text, spoken flag, and instruction match
+    (ignoring whitespace runs and trailing punctuation; matched by hash, so
+    no instruction text is kept for matching), after re-checking Cloud
+    Pause, Secure Input, and excluded apps. Consequence the owner accepted:
+    scrubbed words written ahead have reached the cloud provider even if the
+    writer then cancels (nothing is shown or inserted). Reply Lab records a
+    speculation only if it is used, under the real reply's ID; an unused one
+    leaves no record or attempt. Never for a refine of a fresh reply.
+    Speculation outcomes and every stage timing are logged as numbers and
+    fixed tokens only (`instructed-reply-speculation`,
+    `instructed-reply-timing`, `instructed-reply-latency`).
+  - **End marker:** every instructed reply ends on a line containing only
+    `<end>`; the Antigravity client finishes the turn the moment it streams
+    in (the CLI's own turn-done lags ~0.6 s on Claude models), never reuses
+    that session as warm or standby, and every cleaner strips the marker
+    and anything after it, so it never reaches the writer on any backend.
+  - **Fact check sources:** the instructed-reply grounding check counts the
+    same scrubbed window title the prompt showed the model (nothing new is
+    sent), alongside the instruction, draft, scene, memories, and refine
+    text.
+  - **Rich context (owner opt-in, 2026-11-28):** `CloudPauseSendsRichContext`,
+    strictly OFF by default and effective only while Cloud Pause Thinker is
+    ON. When ON, every cloud prompt surface (text before cursor, scene and
+    window title, memories, voice examples, and instructed-reply instructions
+    and drafts, on live, read-ahead, and instructed requests alike) is
+    scrubbed with `SecretRules.ScrubConfig.forPromptContext` instead of
+    `.forPersistence`, and local paths are no longer stripped: structured
+    secrets (card numbers, IBANs, SSNs, API-key shapes, JWTs, and PEM keys)
+    are still removed, while emails, phone numbers, names, window titles, and
+    local paths may be sent. A reply prefetched under one setting is never
+    served under the other, and changing it lazily wipes the memory-only
+    read-ahead cache on the next request. The on-device memory index itself
+    stays `.forPersistence`-scrubbed. When OFF, scrubbing is exactly as before.
+  Backend-specific isolation boundaries:
+  - **OpenAI Codex (`codex app-server`):** runs inside a dedicated Tilde-owned
+    `0700` `CODEX_HOME` (with minimal `config.toml`,
+    `history.persistence = "none"`, zero MCP servers, interactive/agentic tools
+    and features disabled) and a private `0700` empty `cwd`, rejecting all
+    JSON-RPC server requests with `-32601` and using fresh/scoped ephemeral
+    unsubscribed threads.
+  - **Google Antigravity (`antigravity`/`agy acp`):** runs with `--stdio
+    --sandbox --disable-telemetry --include-default-customizations=false`, a
+    private `0700` empty `cwd`, empty `clientCapabilities`, `mcpServers: []`,
+    `mode: "default"`, rejecting all JSON-RPC server and permission requests
+    with `-32601`, and closing ephemeral sessions (`session/close`) on
+    rotation, abort, or teardown. Note that Antigravity ACP uses the user's
+    `--gemini-dir ~/.gemini --app-data-dir antigravity` profile for Google
+    OAuth authentication, so local ACP session/log metadata may be written
+    under `~/.gemini/antigravity` outside Tilde's own Delete Learning Data
+    button, and read-only built-in agent capabilities that do not request
+    permission are constrained only by `--sandbox`, the empty `cwd`, and prompt
+    instructions.
+- Owner-approved Reply Lab answer key (2026-11-27 owner directive, widened
+  to v2 on 2026-11-28): `ReplyLabCaptureEnabled`, strictly OFF by default and
+  independent of Cloud Pause Thinker. When on, Tilde appends a local
+  owner-only (`0600`) JSON Lines file (`ReplyLabStore`; the current file is
+  capped at 200 MB and rotates once into `reply-lab.previous.jsonl`, about
+  400 MB total) holding: each served reply, cloud or local, with the
+  `SecretRules`-scrubbed scene and context it answered, the model or backend
+  that produced it, its timings, and for cloud replies the exact scrubbed
+  prompt and raw output; each Tier-2 cloud attempt that showed nothing, with
+  its stage (text only once it passed every privacy and scene gate); the
+  writer's outcome for each reply (shown, accepted word/all, dismissed, typed
+  past, and the scrubbed text sent within 10 minutes); and each message the
+  writer sent with a plain Return that cleared the field, with or without help,
+  linked to the replies accepted while writing it and the scrubbed scene it
+  answered. Instructed replies are recorded with their scrubbed instruction,
+  and a line whose cloud prompt used the rich-context opt-in is scrubbed with
+  the same `.forPromptContext` config the cloud saw, so replay matches. It
+  exists so the owner's real moments can later replay, race, and train
+  candidate models. Excluded apps, Secure Input, and sensitive scenes are
+  never recorded. It is never synced, sent anywhere, or written to
+  diagnostics, and Delete Learning Data and the Cloud Pause memory-index
+  delete both wipe both files.
 - The product is the input method. Render with IMKit marked text in the focused
   app; do not add an Accessibility/overlay insertion path. Reading screen
   text through the Accessibility API is permitted under the same Screen
@@ -27,12 +283,33 @@ safer, or simpler.
 - Screen Memory covenant (supersedes the old blanket OCR/Screen Recording
   ban; 2026-08-16 owner directive made Screen Memory required, not opt-in):
   Tilde may capture on-device screen text under these non-negotiables —
-  on-device only, no cloud, and no user-derived network egress; the only
-  permitted network phase is the selected fixed model-asset download. The release
-  egress proof runs a packaged capture/redaction stimulus inside the
-  observed release-proof process — a synthetic conversation is classified,
-  carried into the scene-bearing prompt, completed over loopback, and
-  redaction must redact or fail closed — so the gate actually exercises
+  on-device capture and storage, zero cloud sync, and zero user-derived network
+  egress in the default local mode (where the only permitted network phase is
+  the selected fixed model-asset download). The sole owner-approved exception
+  is the opt-in Cloud Pause Thinker (`CloudPauseThinkerEnabled == true`,
+  strictly OFF by default) defined above: when explicitly enabled by the user,
+  only locally scrubbed active screen scene/conversation context (when Screen
+  Memory is ON and neither sensitive nor excluded — never raw screen captures,
+  and never Personal History except scrubbed style examples under the separate
+  `CloudPauseSendsPersonalVoice` opt-in) may be included alongside locally
+  scrubbed text before cursor and top-K locally scrubbed on-device Transcripted
+  memory snippets on empty-cursor / 500ms-pause fallbacks and the writer's
+  explicit `@@` instructed replies (with owner-approved
+  250ms speculative pause prefetch behind a strict 500ms pause/reveal gate, and
+  empty-cursor read-ahead prefetch on actionable unanswered incoming threads,
+  storing read-ahead and live empty-cursor replies in the same memory-only
+  cache — never persisted to disk and cleared immediately on toggle-off,
+  backend switch, Screen Memory off, or memory-index delete — strictly subject
+  to Screen Memory ON and all Secure Input, excluded-app, `SecretRules`, and
+  Personal-History gates, including the separate `CloudPauseSendsPersonalVoice`
+  opt-in); while
+  Cloud Pause Thinker is
+  OFF (the default, and the mode exercised by the loopback-only release egress
+  proof), zero cloud subprocesses launch and zero user-derived network egress
+  occurs. The release egress proof runs a packaged capture/redaction stimulus
+  inside the observed release-proof process — a synthetic conversation is
+  classified, carried into the scene-bearing prompt, completed over loopback,
+  and redaction must redact or fail closed — so the gate actually exercises
   Screen Memory's code paths;
   redaction runs before persistence and fails closed, so a redactor error
   drops the capture rather than storing it raw; capture is excluded whenever
@@ -49,8 +326,15 @@ safer, or simpler.
   decision, not a bug — and the menu bar carries a persistent, honest status
   line with a one-click path to grant access or open System Settings, plus a
   first-launch explanation dialog offering the same two actions. Do not add
-  cloud sync, accept sounds, or hidden telemetry. Personal History and
-  Screen Memory must both remain explicit, local, and user-controlled.
+  cloud sync, ghost-suggestion accept sounds, or hidden telemetry. The only
+  sounds are the owner-approved `@@` workflow cues (2026-11-28). They are
+  short, synthesized on-device, and played by the input method only while
+  Cloud Pause is ON and `InstructedReplySoundsEnabled` (ON by default; menu
+  "Sounds for @@") is on, never under Secure Input. Personal History must remain
+  explicit, local, and user-controlled (subject only to the separate opt-in
+  `CloudPauseSendsPersonalVoice` exception above). Screen Memory must
+  remain explicit, local, and user-controlled (subject to the opt-in Cloud
+  Pause Thinker exception above).
 - Show app, helper, and model status in the menu, and record input-method and
   runtime failures in privacy-safe diagnostics.
 
@@ -81,7 +365,9 @@ resolve URL; it must never include user text or screen content.
   external model download/verification/lifecycle, input-method installation,
   menu, and redacted diagnostics. It is the only owner of persistent Personal
   History; ordinary completion requests and unaccepted model responses remain
-  memory-only.
+  memory-only, except when the owner explicitly turns on the local-only Reply
+  Lab answer key (`ReplyLabCaptureEnabled`, strictly OFF by default) defined
+  above.
 - `Sources/TildeLabKit`, `Sources/TildeLab`, `Sources/TildeLabCLI`, and
   `Sources/TildeLabRunner` are development-only. They may depend on
   `TildeCore`; `TildeApp` and `InlineGhostIME` must never depend on them.

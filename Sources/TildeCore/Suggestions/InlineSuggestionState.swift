@@ -35,21 +35,44 @@ public struct InlineSuggestionTicket: Equatable, Sendable {
         return utf16Text.substring(from: max(0, utf16Text.length - max(0, utf16Limit)))
     }
 
+    /// The bounded context after `text` is inserted at a caret whose window
+    /// was `boundedContext`. When the caret is known (`selectionLocation >=
+    /// 0`) this mirrors `RawContinuationPrompt.stableWindowStart`, the same
+    /// quantized window `contextBeforeCaret` reads from the host, so a long
+    /// field crossing a quantum boundary still matches the live read.
+    public static func advancedContext(
+        _ boundedContext: String,
+        appending text: String,
+        selectionLocation: Int,
+        utf16Limit: Int
+    ) -> String {
+        SpeculativeChainKey.projectedContext(
+            beforeAccept: boundedContext,
+            accepted: text,
+            remainder: "",
+            utf16Limit: utf16Limit,
+            selectionLocation: selectionLocation
+        )
+    }
+
     public func advancing(
         with text: String,
         boundedContext: String,
         utf16Limit: Int
     ) -> Self {
-        let nextContext = Self.boundedContext(
-            boundedContext + text,
+        let utf16Count = text.utf16.count
+        let nextLocation = selectionLocation < 0 ? selectionLocation : selectionLocation + utf16Count
+        let nextContext = Self.advancedContext(
+            boundedContext,
+            appending: text,
+            selectionLocation: selectionLocation,
             utf16Limit: utf16Limit
         )
-        let utf16Count = text.utf16.count
         return Self(
             clientIdentifier: clientIdentifier,
             bundleIdentifier: bundleIdentifier,
             contextFingerprint: Self.fingerprint(nextContext),
-            selectionLocation: selectionLocation < 0 ? selectionLocation : selectionLocation + utf16Count,
+            selectionLocation: nextLocation,
             selectionLength: 0,
             requestIdentifier: requestIdentifier
         )
@@ -93,6 +116,11 @@ public struct InlineSuggestionState: Equatable, Sendable {
         case hide
         case insert(String)
         case show(String)
+        /// A matching keystroke: insert the writer's own character, then
+        /// re-mark `remainder` (nothing when it is empty) in place. Unlike a
+        /// `.hide` + `.insert` + `.show` round trip, the host may do this
+        /// without painting a blank frame and the ghost keeps its style.
+        case typeThrough(String, remainder: String)
         case schedule(afterTyping: String)
         /// A fresh presentation became visible: either nothing was visible
         /// before, or a different suggestion was replaced. The re-show of a
@@ -119,6 +147,13 @@ public struct InlineSuggestionState: Equatable, Sendable {
     public mutating func reduce(_ event: Event) -> [Effect] {
         switch event {
         case let .awaitSuggestion(ticket):
+            // A ghost that still matches the live field stays on screen: a
+            // newer request may only grow it (see `presentPending`), never
+            // blank it while the writer is reading or typing through it.
+            if isVisible, let visibleTicket, visibleTicket.matchesFieldState(of: ticket) {
+                pendingTicket = ticket
+                return []
+            }
             let effects: [Effect] = isVisible ? [.hide] : []
             visibleText = ""
             visibleTicket = nil
@@ -127,20 +162,12 @@ public struct InlineSuggestionState: Equatable, Sendable {
 
         case let .present(text, ticket):
             guard !text.isEmpty, pendingTicket == ticket else { return [] }
-            pendingTicket = nil
-            visibleText = text
-            visibleTicket = ticket
-            presentationAccepted = false
-            return [.shown, .show(text)]
+            return presentPending(text, ticket: ticket)
 
         case let .update(text, ticket):
             guard !text.isEmpty else { return [] }
             if pendingTicket == ticket {
-                pendingTicket = nil
-                visibleText = text
-                visibleTicket = ticket
-                presentationAccepted = false
-                return [.shown, .show(text)]
+                return presentPending(text, ticket: ticket)
             }
             guard visibleTicket == ticket else { return [] }
             // A stream may only grow the already-visible prefix. Rewrites,
@@ -158,7 +185,7 @@ public struct InlineSuggestionState: Equatable, Sendable {
                 visibleTicket == current,
                 let advanced,
                 let first = visibleText.first,
-                String(first) == grapheme
+                TypeThroughMatch.matches(typed: grapheme, ghost: first)
             else {
                 let effects: [Effect] = isVisible
                     ? [.hide, .insert(grapheme), .schedule(afterTyping: grapheme)]
@@ -168,12 +195,16 @@ public struct InlineSuggestionState: Equatable, Sendable {
                 return effects
             }
 
+            // The writer's own character is inserted (case and quote style
+            // included); the rest of the ghost stays as predicted.
             let remainder = String(visibleText.dropFirst())
             visibleText = remainder
             visibleTicket = remainder.isEmpty ? nil : advanced
+            // An exhausted ghost asks for the next words, exactly as a key
+            // that diverged would.
             return remainder.isEmpty
-                ? [.hide, .insert(grapheme)]
-                : [.hide, .insert(grapheme), .show(remainder)]
+                ? [.typeThrough(grapheme, remainder: ""), .schedule(afterTyping: grapheme)]
+                : [.typeThrough(grapheme, remainder: remainder)]
 
         case let .acceptNextWord(current, boundedContext, utf16Limit):
             pendingTicket = nil
@@ -241,6 +272,27 @@ public struct InlineSuggestionState: Equatable, Sendable {
         }
     }
 
+    /// A result for the pending request. With nothing visible it is a fresh
+    /// presentation. While a ghost that matches the field is visible, the
+    /// result may only replace it by growing it: it must start with the
+    /// visible remainder and be longer. Empty, shorter, and diverging results
+    /// are dropped silently and the request stays pending, so a later, longer
+    /// frame of the same stream can still extend the ghost.
+    private mutating func presentPending(_ text: String, ticket: InlineSuggestionTicket) -> [Effect] {
+        if isVisible {
+            guard text.count > visibleText.count, text.hasPrefix(visibleText) else { return [] }
+            pendingTicket = nil
+            visibleText = text
+            visibleTicket = ticket
+            return [.show(text)]
+        }
+        pendingTicket = nil
+        visibleText = text
+        visibleTicket = ticket
+        presentationAccepted = false
+        return [.shown, .show(text)]
+    }
+
     /// Includes whitespace before the first visible word. Acceptance moves the
     /// following separator into the inserted text so the user can type again
     /// immediately while repeated Tab presses still advance one word at a time.
@@ -252,5 +304,93 @@ public struct InlineSuggestionState: Equatable, Sendable {
             return text
         }
         return String(text[..<nextSeparator])
+    }
+}
+
+/// Pure identity & projected-context math for speculative chained-Tab prefetch.
+/// While the user is accepting a multi-word ghost word-by-word (Tab), the
+/// keyboard already knows the exact bounded context that exhausting the visible
+/// ghost will produce (`currentContext + accepted + remainder + " "`). Keying
+/// the prefetched continuation on `(clientIdentifier, bundleIdentifier,
+/// contextFingerprint)` guarantees a stale or mismatched field can never
+/// consume a speculative result.
+public struct SpeculativeChainKey: Equatable, Sendable {
+    public let clientIdentifier: String
+    public let bundleIdentifier: String
+    public let contextFingerprint: UInt64
+
+    public init(
+        clientIdentifier: String,
+        bundleIdentifier: String,
+        contextFingerprint: UInt64
+    ) {
+        self.clientIdentifier = clientIdentifier
+        self.bundleIdentifier = bundleIdentifier
+        self.contextFingerprint = contextFingerprint
+    }
+
+    public init(clientIdentifier: String, bundleIdentifier: String, context: String) {
+        self.init(
+            clientIdentifier: clientIdentifier,
+            bundleIdentifier: bundleIdentifier,
+            contextFingerprint: InlineSuggestionTicket.fingerprint(context)
+        )
+    }
+
+    /// Computes the exact bounded context after accepting `accepted` and the
+    /// remaining visible words `remainder` (plus the trailing separator that
+    /// word-accept / chaining appends). When `selectionLocation` is known
+    /// (>= 0), mirrors `RawContinuationPrompt.stableWindowStart` so crossing
+    /// `utf16Limit` produces the exact quantized window `contextBeforeCaret`
+    /// will read from the host field.
+    public static func projectedContext(
+        beforeAccept: String,
+        accepted: String,
+        remainder: String,
+        utf16Limit: Int,
+        selectionLocation: Int = -1
+    ) -> String {
+        let inserted: String
+        if remainder.isEmpty {
+            inserted = accepted
+        } else {
+            let suffix = remainder.last?.isWhitespace == true ? remainder : remainder + " "
+            inserted = accepted + suffix
+        }
+        let combined = beforeAccept + inserted
+        guard selectionLocation >= 0 else {
+            return InlineSuggestionTicket.boundedContext(combined, utf16Limit: utf16Limit)
+        }
+        let beforeNS = beforeAccept as NSString
+        let combinedNS = combined as NSString
+        let oldStart = max(0, selectionLocation - beforeNS.length)
+        let newEnd = selectionLocation + (inserted as NSString).length
+        let newStart = RawContinuationPrompt.stableWindowStart(end: newEnd, limit: utf16Limit)
+        let dropUTF16 = max(0, newStart - oldStart)
+        guard dropUTF16 < combinedNS.length else { return "" }
+        return combinedNS.substring(from: dropUTF16)
+    }
+
+    /// Result of checking a Chromium/Electron host's live field after a
+    /// chained accept while awaiting asynchronous `insertText` settlement.
+    public enum SettleVerdict: Equatable, Sendable {
+        /// Live field matches the projected post-accept context: ready to present.
+        case settled
+        /// Live field still reflects the pre-accept context: host has not committed `insertText` yet.
+        case stillSettling
+        /// Live field moved elsewhere: bail to a fresh chained request.
+        case drifted
+    }
+
+    public static func settleVerdict(
+        liveFingerprint: UInt64,
+        expectedFingerprint: UInt64,
+        preAcceptFingerprint: UInt64?
+    ) -> SettleVerdict {
+        if liveFingerprint == expectedFingerprint { return .settled }
+        if let preAcceptFingerprint, liveFingerprint == preAcceptFingerprint {
+            return .stillSettling
+        }
+        return .drifted
     }
 }

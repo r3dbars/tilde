@@ -211,11 +211,14 @@ cat >"$CONTENTS/Info.plist" <<PLIST
   <false/>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Only for Talk to @@ (off by default): after you type @@ and press Return, Tilde listens until you press Return again. Speech is transcribed on this Mac; audio is never saved or sent.</string>
 </dict>
 </plist>
 PLIST
 
-codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP" >/dev/null
+codesign --force --options runtime --entitlements "$ROOT_DIR/script/Tilde.entitlements" \
+  --sign "$SIGN_IDENTITY" "$APP" >/dev/null
 
 "$ROOT_DIR/script/check_app_bundle.sh" "$APP"
 echo "Built app bundle without restarting Tilde: $APP"

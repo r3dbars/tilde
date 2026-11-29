@@ -182,7 +182,8 @@ public struct TextFreeOnlineEvent: Codable, Equatable, Sendable {
         firstStableWordMilliseconds: Int?,
         nextActionMilliseconds: Int?,
         opportunityCharacters: Int,
-        configurationDigestSHA256: String? = nil
+        configurationDigestSHA256: String? = nil,
+        typingSpeedBucket: TextFreeTypingSpeedBucket = .unknown
     ) throws -> TextFreeOnlineEvent {
         TextFreeOnlineEvent(
             id: id,
@@ -192,6 +193,7 @@ public struct TextFreeOnlineEvent: Codable, Equatable, Sendable {
             appCategory: appCategory,
             register: register,
             boundary: boundary,
+            typingSpeedBucket: typingSpeedBucket.rawValue,
             safeOpportunity: true,
             generated: generated,
             displayed: false,
@@ -250,6 +252,8 @@ public enum TextFreeCandidateSource: String, Codable, CaseIterable, Sendable {
     case personal
     /// Personal History and the base model agreed on the prefix.
     case basePersonalAgreement = "base-personal-agreement"
+    /// Opt-in Tier-2 Cloud Pause Thinker (empty-cursor starter or pause escalation).
+    case cloudPause = "cloud-pause"
     /// Written before the source travelled on the wire.
     case unknownLegacy = "unknown-legacy"
 

@@ -26,6 +26,34 @@ enum WindowAttribution {
         }
     }
 
+    /// Whether a window stays in the front-to-back attribution list for a
+    /// full-display capture.
+    ///
+    /// The only windows skipped are non-zero-layer windows whose visible frame
+    /// covers at least 90% of the display AND that are owned by the Dock
+    /// (`com.apple.dock`, whose invisible full-display layer-20 window
+    /// otherwise swallows every block on the display) or have no owning bundle
+    /// identifier. Every other window — normal layer-0 windows, small system
+    /// chrome (Notification Center banners, Control Center, menu bar), and any
+    /// other app's full-display overlay — stays in the list so it occludes its
+    /// own region and its text can never fall through to the app window
+    /// underneath.
+    static func isAttributable(
+        bundleIdentifier: String?,
+        layer: Int,
+        frame: NormalizedDisplayRect
+    ) -> Bool {
+        if layer == 0 { return true }
+        let isDockOrOwnerless: Bool = {
+            guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return true }
+            return bundleIdentifier == "com.apple.dock"
+        }()
+        guard isDockOrOwnerless else { return true }
+        let visibleWidth = max(0, min(1, frame.x + frame.width) - max(0, frame.x))
+        let visibleHeight = max(0, min(1, frame.y + frame.height) - max(0, frame.y))
+        return visibleWidth * visibleHeight < 0.9
+    }
+
     /// `windows` must be front-to-back ordered (frontmost first) — Apple
     /// does not document an ordering guarantee for
     /// `SCShareableContent.windows`, so the caller is responsible for

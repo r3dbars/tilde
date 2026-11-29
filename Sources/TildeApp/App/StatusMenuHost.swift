@@ -45,6 +45,91 @@ enum IgnoreApplicationMenuItem {
     }
 }
 
+/// The pure half of the menu bar's `@@` feel: a brief check when an
+/// instructed reply lands, and after a failure a small red dot plus one
+/// disabled explainer line. Built only from the text-free
+/// `InstructedReplyEvent` and the selected backend's name — never from any
+/// message, instruction, or draft text.
+struct InstructedReplyMenuFeedback: Equatable {
+    /// How long the menu bar shows the check after a sent `@@`.
+    static let checkSeconds: Double = 0.8
+
+    /// The disabled info line, or `nil` when there is nothing to explain.
+    private(set) var failureLine: String?
+    /// The red dot on the status item: from a failure until the menu opens.
+    private(set) var showsFailureDot = false
+    /// The line stays for the first menu open after a failure and clears on
+    /// the next one.
+    private var failureLineSeen = false
+
+    /// Applies one event. Returns `true` when the menu bar should flash the
+    /// check (a sent `@@`). A sent `@@` also clears any earlier failure.
+    @discardableResult
+    mutating func record(_ event: InstructedReplyEvent, backendName: String) -> Bool {
+        guard event.isValid else { return false }
+        switch event.kind {
+        case .sent:
+            failureLine = nil
+            showsFailureDot = false
+            failureLineSeen = false
+            return true
+        case .landed:
+            // The speed scoreboard only; nothing changes in the menu bar.
+            return false
+        case .failed:
+            guard let reason = event.reason else { return false }
+            failureLine = Self.failureLine(
+                reason: reason,
+                elapsedMilliseconds: event.elapsedMilliseconds,
+                backendName: backendName
+            )
+            showsFailureDot = true
+            failureLineSeen = false
+            return false
+        }
+    }
+
+    /// The menu is opening: the dot has done its job, and a line that was
+    /// already seen on an earlier open goes away.
+    mutating func menuWillOpen() {
+        showsFailureDot = false
+        if failureLineSeen {
+            failureLine = nil
+            failureLineSeen = false
+        } else if failureLine != nil {
+            failureLineSeen = true
+        }
+    }
+
+    /// `Last @@: <reason words> (<n> s, <backend>)`, with the backend moved
+    /// into the reason for `unreachable` and `n` the rounded seconds.
+    static func failureLine(
+        reason: InstructedReplyEvent.Reason,
+        elapsedMilliseconds: Int?,
+        backendName: String
+    ) -> String {
+        var details: [String] = []
+        if let elapsedMilliseconds {
+            details.append("\(Int((Double(max(0, elapsedMilliseconds)) / 1_000).rounded())) s")
+        }
+        if reason != .unreachable {
+            details.append(backendName)
+        }
+        let suffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
+        return "Last @@: \(reasonWords(reason, backendName: backendName))\(suffix)"
+    }
+
+    static func reasonWords(_ reason: InstructedReplyEvent.Reason, backendName: String) -> String {
+        switch reason {
+        case .timeout: "took too long"
+        case .declined: "couldn't write that"
+        case .unreachable: "couldn't reach \(backendName)"
+        case .lost: "the text field changed"
+        case .replacementIgnored: "the app didn't take the text"
+        }
+    }
+}
+
 /// Tilde stays quiet in the menu bar. Personal progress and controls live in
 /// one unified window opened from a single menu action.
 @MainActor
@@ -140,8 +225,21 @@ final class StatusMenuHost: NSObject {
     private var statusItem: NSStatusItem?
     private var statusLineItem: NSMenuItem?
     private var todayItem: NSMenuItem?
+    private var instructedReplyItem: NSMenuItem?
     private var pauseItem: NSMenuItem?
     private var ignoreAppItem: NSMenuItem?
+    private var instructedReplySoundsItem: NSMenuItem?
+    private var instructedReplyVoiceItem: NSMenuItem?
+
+    /// `@@` menu bar feel (check, red dot, explainer). `refreshIcon` is the
+    /// only writer of the status item's image and consults `showsCheck`, so
+    /// the check never fights other icon updates; the dot is a separate
+    /// subview the image never touches.
+    private var instructedReplyFeedback = InstructedReplyMenuFeedback()
+    private var showsCheck = false
+    private var checkGeneration = 0
+    private var lastIconAppearance: TildeMenuIconAppearance = .normal
+    private var failureDot: NSView?
     private var setupOrTildeItem: NSMenuItem?
     private var modelPickerItem: NSMenuItem?
     private var modelChoiceItems: [PreviewModelChoice: NSMenuItem] = [:]
@@ -172,6 +270,13 @@ final class StatusMenuHost: NSObject {
         let productName = TildeProductProfile.current.displayName
         statusLineItem = addAction(to: menu, "\(productName) is Getting Ready", #selector(openStatus(_:)))
         todayItem = addAction(to: menu, "0 words with Tilde today", #selector(openYourTilde(_:)))
+        // Disabled (no action) explainer for the last failed `@@`; hidden
+        // until there is one.
+        let explainer = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        explainer.isEnabled = false
+        explainer.isHidden = true
+        menu.addItem(explainer)
+        instructedReplyItem = explainer
         menu.addItem(.separator())
 
         // The menu is for the three things a writer does in a hurry: see the
@@ -212,6 +317,21 @@ final class StatusMenuHost: NSObject {
         // alike. Hidden until some other app has actually been frontmost.
         ignoreAppItem = addAction(to: menu, "Ignore App", #selector(ignoreForegroundApplication(_:)))
         ignoreAppItem?.isHidden = true
+        // `@@` sound effects, shown only while Cloud Pause is on (the only
+        // time `@@` runs).
+        instructedReplySoundsItem = addAction(
+            to: menu,
+            "Sounds for @@",
+            #selector(toggleInstructedReplySounds(_:))
+        )
+        instructedReplySoundsItem?.isHidden = true
+        // The `@@` voice option (off by default), also Cloud Pause only.
+        instructedReplyVoiceItem = addAction(
+            to: menu,
+            "Talk to @@",
+            #selector(toggleInstructedReplyVoice(_:))
+        )
+        instructedReplyVoiceItem?.isHidden = true
         setupOrTildeItem = addAction(to: menu, "Open \(productName)", #selector(openTilde(_:)))
         menu.addItem(.separator())
         addAction(to: menu, "Quit \(productName)", #selector(quit(_:)), key: "q")
@@ -269,6 +389,13 @@ final class StatusMenuHost: NSObject {
         }
 
         h01Item?.state = settings.h01BlockRandomizationEnabled ? .on : .off
+
+        let cloudPauseOn = settings.cloudPauseThinkerEnabled
+        instructedReplySoundsItem?.isHidden = !cloudPauseOn
+        instructedReplySoundsItem?.state = settings.instructedReplySoundsEnabled ? .on : .off
+        instructedReplyVoiceItem?.isHidden = !cloudPauseOn
+        instructedReplyVoiceItem?.state = settings.instructedReplyVoiceEnabled ? .on : .off
+        refreshInstructedReplyFeedback()
 
         refreshIcon(for: state.iconAppearance)
         tildeWindow?.refresh()
@@ -348,6 +475,82 @@ final class StatusMenuHost: NSObject {
         refresh()
     }
 
+    @objc private func toggleInstructedReplySounds(_ sender: Any?) {
+        settings.instructedReplySoundsEnabled = !settings.instructedReplySoundsEnabled
+        refresh()
+    }
+
+    /// Turning the voice option on asks macOS for microphone access once and
+    /// downloads the pinned Parakeet model; it never starts listening.
+    @objc private func toggleInstructedReplyVoice(_ sender: Any?) {
+        let enabled = !settings.instructedReplyVoiceEnabled
+        settings.instructedReplyVoiceEnabled = enabled
+        refresh()
+        guard enabled else { return }
+        Task.detached(priority: .utility) {
+            guard await VoiceInstructionMicrophone.requestIfNeeded() else { return }
+            _ = await OnDeviceVoiceInstructionTranscriber.prepareSpeechModel()
+            _ = await VoiceInstructionTranscriberFactory.prepare()
+        }
+    }
+
+    /// One text-free `@@` outcome from the keyboard (already gated on Cloud
+    /// Pause by the socket host).
+    func recordInstructedReplyEvent(_ event: InstructedReplyEvent) {
+        let flashCheck = instructedReplyFeedback.record(
+            event,
+            backendName: settings.cloudPauseBackend.shortName
+        )
+        if flashCheck {
+            checkGeneration += 1
+            let generation = checkGeneration
+            showsCheck = true
+            refreshIcon(for: lastIconAppearance)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(InstructedReplyMenuFeedback.checkSeconds * 1_000_000_000))
+                guard let self, self.checkGeneration == generation else { return }
+                self.showsCheck = false
+                self.refreshIcon(for: self.lastIconAppearance)
+            }
+        }
+        refreshInstructedReplyFeedback()
+    }
+
+    private func refreshInstructedReplyFeedback() {
+        if let line = instructedReplyFeedback.failureLine {
+            instructedReplyItem?.title = line
+            instructedReplyItem?.isHidden = false
+        } else {
+            instructedReplyItem?.isHidden = true
+        }
+        refreshFailureDot()
+    }
+
+    private func refreshFailureDot() {
+        guard let button = statusItem?.button else { return }
+        guard instructedReplyFeedback.showsFailureDot else {
+            failureDot?.isHidden = true
+            return
+        }
+        let size: CGFloat = 6
+        let dot: NSView
+        if let failureDot {
+            dot = failureDot
+        } else {
+            dot = NSView(frame: .zero)
+            dot.wantsLayer = true
+            dot.layer?.backgroundColor = NSColor.systemRed.cgColor
+            dot.layer?.cornerRadius = size / 2
+            button.addSubview(dot)
+            failureDot = dot
+        }
+        let bounds = button.bounds
+        let y = button.isFlipped ? 2 : bounds.maxY - size - 2
+        dot.frame = NSRect(x: bounds.maxX - size - 2, y: y, width: size, height: size)
+        dot.autoresizingMask = [.minXMargin, button.isFlipped ? .maxYMargin : .minYMargin]
+        dot.isHidden = false
+    }
+
     @objc private func toggleH01BlockRandomization(_ sender: Any?) {
         guard TildeProductProfile.current == .modelPreview else { return }
         settings.h01BlockRandomizationEnabled = !settings.h01BlockRandomizationEnabled
@@ -388,7 +591,18 @@ final class StatusMenuHost: NSObject {
     }
 
     private func refreshIcon(for appearance: TildeMenuIconAppearance) {
+        lastIconAppearance = appearance
         guard let button = statusItem?.button else { return }
+        if showsCheck {
+            let image = NSImage(
+                systemSymbolName: "checkmark",
+                accessibilityDescription: "Message written"
+            )
+            image?.isTemplate = true
+            button.image = image
+            button.contentTintColor = nil
+            return
+        }
         switch appearance {
         case .normal:
             button.image = Self.menuBarMark()
@@ -450,6 +664,7 @@ final class StatusMenuHost: NSObject {
 
 extension StatusMenuHost: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
+        instructedReplyFeedback.menuWillOpen()
         refresh()
     }
 }

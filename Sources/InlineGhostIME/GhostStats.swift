@@ -49,6 +49,17 @@ enum GhostStats {
         }
     }
 
+    static func resetForTesting() {
+        persistenceQueue.sync {
+            pending.removeAll(keepingCapacity: true)
+            lastFlush = .distantPast
+        }
+    }
+
+    static func drainForTesting() {
+        persistenceQueue.sync {}
+    }
+
     private static func persist(now: Date, force: Bool) {
         guard force || now.timeIntervalSince(lastFlush) > 20 else { return }
         let recorded = pending

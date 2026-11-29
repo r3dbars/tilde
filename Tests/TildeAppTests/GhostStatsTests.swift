@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import InlineGhostIME
 
+extension GhostInputControllerSharedStateSuites {
 @Suite("IME usage stats", .serialized)
 struct GhostStatsTests {
     @Test("Empty flush does not delay the next aggregate")
@@ -12,16 +13,16 @@ struct GhostStatsTests {
         let key = "stats." + formatter.string(from: Date())
         let defaults = UserDefaults.standard
         let original = defaults.object(forKey: key)
-        defer { defaults.set(original, forKey: key) }
+        defer {
+            GhostStats.resetForTesting()
+            defaults.set(original, forKey: key)
+        }
 
+        GhostStats.resetForTesting()
         GhostStats.flush(force: true)
         let before = (defaults.dictionary(forKey: key) as? [String: Int])?["wordsAccepted"] ?? 0
         GhostStats.recordAccepted("one")
-        for _ in 0..<50 {
-            let current = (defaults.dictionary(forKey: key) as? [String: Int])?["wordsAccepted"] ?? 0
-            if current == before + 1 { break }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
+        GhostStats.drainForTesting()
         let automatic = (defaults.dictionary(forKey: key) as? [String: Int])?["wordsAccepted"] ?? 0
         #expect(automatic == before + 1)
 
@@ -39,8 +40,12 @@ struct GhostStatsTests {
         let key = "stats." + formatter.string(from: Date())
         let defaults = UserDefaults.standard
         let original = defaults.object(forKey: key)
-        defer { defaults.set(original, forKey: key) }
+        defer {
+            GhostStats.resetForTesting()
+            defaults.set(original, forKey: key)
+        }
 
+        GhostStats.resetForTesting()
         GhostStats.flush(force: true)
         let before = defaults.dictionary(forKey: key) as? [String: Int] ?? [:]
         GhostStats.recordSuggestionShown()
@@ -62,8 +67,12 @@ struct GhostStatsTests {
         let key = "stats." + formatter.string(from: Date())
         let defaults = UserDefaults.standard
         let original = defaults.object(forKey: key)
-        defer { defaults.set(original, forKey: key) }
+        defer {
+            GhostStats.resetForTesting()
+            defaults.set(original, forKey: key)
+        }
 
+        GhostStats.resetForTesting()
         GhostStats.flush(force: true)
         let before = defaults.dictionary(forKey: key) as? [String: Int] ?? [:]
         GhostStats.recordFailure(.error)
@@ -79,4 +88,5 @@ struct GhostStatsTests {
         expected["completionInvalidRequests", default: 0] += 1
         #expect(after == expected)
     }
+}
 }

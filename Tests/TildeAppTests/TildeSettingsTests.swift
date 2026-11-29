@@ -82,6 +82,84 @@ struct TildeSettingsTests {
         #expect(keyboard.object(forKey: "LocalOCREvaluationEnabled") == nil)
     }
 
+    @Test("Cloud Pause Thinker strictly defaults off and persists in the app domain")
+    func cloudPauseThinkerPreference() {
+        let keyboardName = "tilde.tests.keyboard.\(UUID().uuidString)"
+        let appName = "tilde.tests.app.\(UUID().uuidString)"
+        let keyboard = UserDefaults(suiteName: keyboardName)!
+        let app = UserDefaults(suiteName: appName)!
+        keyboard.removePersistentDomain(forName: keyboardName)
+        app.removePersistentDomain(forName: appName)
+        let settings = TildeSettings(keyboard: keyboard, app: app)
+
+        #expect(!settings.cloudPauseThinkerEnabled)
+        #expect(app.object(forKey: "CloudPauseThinkerEnabled") == nil)
+
+        settings.cloudPauseThinkerEnabled = true
+        #expect(settings.cloudPauseThinkerEnabled)
+        #expect(app.object(forKey: "CloudPauseThinkerEnabled") as? Bool == true)
+        #expect(keyboard.object(forKey: "CloudPauseThinkerEnabled") == nil)
+
+        settings.cloudPauseThinkerEnabled = false
+        #expect(!settings.cloudPauseThinkerEnabled)
+        #expect(app.object(forKey: "CloudPauseThinkerEnabled") as? Bool == false)
+    }
+
+    @Test("Cloud Pause backend defaults to Gemini 4 Hydrogen and persists in the app domain")
+    func cloudPauseBackendPreference() {
+        let keyboardName = "tilde.tests.keyboard.\(UUID().uuidString)"
+        let appName = "tilde.tests.app.\(UUID().uuidString)"
+        let keyboard = UserDefaults(suiteName: keyboardName)!
+        let app = UserDefaults(suiteName: appName)!
+        keyboard.removePersistentDomain(forName: keyboardName)
+        app.removePersistentDomain(forName: appName)
+        let settings = TildeSettings(keyboard: keyboard, app: app)
+
+        #expect(CloudPauseBackendChoice.allCases == [
+            .antigravityHydrogen, .antigravityNeon, .antigravityFlash, .antigravitySonnet, .codexSol,
+        ])
+        #expect(CloudPauseBackendChoice(rawValue: "antigravity-flash") == .antigravityFlash)
+        #expect(CloudPauseBackendChoice(rawValue: "antigravity-sonnet") == .antigravitySonnet)
+        #expect(settings.cloudPauseBackend == .antigravityHydrogen)
+        #expect(app.object(forKey: "CloudPauseBackend") == nil)
+        #expect(!settings.cloudPauseThinkerEnabled)
+
+        settings.cloudPauseBackend = .antigravityNeon
+        #expect(settings.cloudPauseBackend == .antigravityNeon)
+        #expect(app.string(forKey: "CloudPauseBackend") == "antigravity-neon")
+        #expect(keyboard.object(forKey: "CloudPauseBackend") == nil)
+
+        settings.cloudPauseBackend = .codexSol
+        #expect(settings.cloudPauseBackend == .codexSol)
+        #expect(app.string(forKey: "CloudPauseBackend") == "codex-sol")
+
+        // Unknown persisted raw value safely falls back to Gemini 4 Hydrogen.
+        app.set("unknown-backend", forKey: "CloudPauseBackend")
+        #expect(settings.cloudPauseBackend == .antigravityHydrogen)
+
+        #expect(CloudPauseBackendChoice.antigravityNeon.displayName == "Gemini 4 Neon (Google · Writer)")
+        #expect(CloudPauseBackendChoice.antigravityHydrogen.displayName == "Gemini 4 Hydrogen (Google · Fast)")
+        #expect(!CloudPauseBackendChoice.antigravityHydrogen.displayName.contains("~1.1s"))
+        #expect(CloudPauseBackendChoice.codexSol.displayName == "GPT-6.2 Sol (OpenAI Codex)")
+        #expect(CloudPauseBackendChoice.antigravityFlash.displayName == "Gemini 3.8 Flash (Google · Quick)")
+        #expect(CloudPauseBackendChoice.antigravitySonnet.displayName == "Claude Sonnet 5.5 (via Antigravity · Fastest)")
+    }
+
+    @Test("Each CloudPauseBackendChoice maps to its confirmed Antigravity model id (or nil for Codex)")
+    func cloudPauseBackendModelMapping() {
+        let expected: [CloudPauseBackendChoice: String?] = [
+            .antigravityHydrogen: "gemini-4-hydrogen",
+            .antigravityNeon: "gemini-4-neon",
+            .antigravityFlash: "gemini-3.8-flash",
+            .antigravitySonnet: "claude-sonnet-5-5",
+            .codexSol: nil,
+        ]
+        #expect(Set(expected.keys) == Set(CloudPauseBackendChoice.allCases))
+        for choice in CloudPauseBackendChoice.allCases {
+            #expect(AppDelegate.antigravityModelIdentifier(for: choice) == expected[choice]!)
+        }
+    }
+
     @Test("Incremental OCR's toggle lands in the keyboard domain, off by default, explicitly settable either way")
     func incrementalOCRToggle() {
         let (settings, keyboard) = makeSettings()
@@ -178,5 +256,31 @@ struct TildeSettingsTests {
         #expect(progress.fraction! > 0.18)
         #expect(progress.fraction! < 0.19)
         #expect(progress.detail.contains("of"))
+    }
+}
+
+extension TildeSettingsTests {
+    @Test("Rich-context cloud scrubbing is strictly OFF by default and lives in the app defaults domain")
+    func cloudPauseSendsRichContextDefaultsOff() {
+        let keyboardName = "tilde.tests.keyboard.\(UUID().uuidString)"
+        let appName = "tilde.tests.app.\(UUID().uuidString)"
+        let keyboard = UserDefaults(suiteName: keyboardName)!
+        let app = UserDefaults(suiteName: appName)!
+        keyboard.removePersistentDomain(forName: keyboardName)
+        app.removePersistentDomain(forName: appName)
+        defer {
+            keyboard.removePersistentDomain(forName: keyboardName)
+            app.removePersistentDomain(forName: appName)
+        }
+        let settings = TildeSettings(keyboard: keyboard, app: app)
+
+        #expect(!settings.cloudPauseSendsRichContext)
+        #expect(app.object(forKey: "CloudPauseSendsRichContext") == nil)
+        settings.cloudPauseSendsRichContext = true
+        #expect(settings.cloudPauseSendsRichContext)
+        #expect(app.object(forKey: "CloudPauseSendsRichContext") as? Bool == true)
+        #expect(keyboard.object(forKey: "CloudPauseSendsRichContext") == nil)
+        settings.cloudPauseSendsRichContext = false
+        #expect(!settings.cloudPauseSendsRichContext)
     }
 }

@@ -281,7 +281,8 @@ codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
   "$APP/Contents/Helpers/llama-server"
 codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
   "$APP/Contents/Library/InlineGhostIME.app"
-codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+codesign --force --options runtime --timestamp --entitlements ./script/Tilde.entitlements \
+  --sign "$SIGN_IDENTITY" "$APP"
 record "$PROOF_DIR/codesign-verify.txt" codesign --verify --deep --strict --verbose=2 "$APP"
 ./script/check_app_bundle.sh --release "$APP"
 

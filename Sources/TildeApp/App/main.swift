@@ -1,5 +1,11 @@
 import AppKit
 
+// A peer that goes away mid-write (the keyboard closing its socket, a cloud
+// CLI or helper child exiting) must surface as an EPIPE write error, never as
+// a process-killing SIGPIPE: the menu bar app owns the model helper and
+// every live request.
+signal(SIGPIPE, SIG_IGN)
+
 guard let invocation = TildeInvocation(arguments: CommandLine.arguments) else {
     fputs(
         "Usage: Tilde [--release-proof|--personal-brain-status-json|--replay-eval-json [--limit N]"

@@ -20,8 +20,29 @@ final class DiagnosticsLog: @unchecked Sendable {
             .appendingPathComponent("Library/Logs")
             .appendingPathComponent(TildeProductProfile.current.supportDirectoryName)
             .appendingPathComponent("diagnostics.log")
-        self.enabled = true
+        // Test processes must never append synthetic fixture events to the
+        // owner's operational log: the 2026-11-27 dogfood read showed test
+        // runs (fake `off`/`provider-empty`/`unsupported-fact` skips,
+        // `store-corrupt`, `assets-missing`) interleaved with live events in
+        // the same second, which made the real Tier-2 funnel unreadable.
+        // Tests that assert on logging inject their own `DiagnosticsLog`.
+        self.enabled = !Self.isRunningUnderTests
     }
+
+    /// True inside an XCTest / swift-testing host process.
+    static let isRunningUnderTests: Bool = {
+        let environment = ProcessInfo.processInfo.environment
+        if environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestBundlePath"] != nil
+            || environment["XCTestSessionIdentifier"] != nil {
+            return true
+        }
+        let processName = ProcessInfo.processInfo.processName
+        if processName == "xctest" || processName.hasPrefix("swiftpm-testing-helper") {
+            return true
+        }
+        return Bundle.allBundles.contains { $0.bundlePath.hasSuffix(".xctest") }
+    }()
 
     init(logURL: URL, enabled: Bool = true) {
         self.logURL = logURL

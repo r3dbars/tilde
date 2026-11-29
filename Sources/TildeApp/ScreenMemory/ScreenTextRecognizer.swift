@@ -1,3 +1,4 @@
+import Foundation
 import TildeCore
 import CoreGraphics
 import Vision
@@ -31,13 +32,17 @@ enum ScreenTextRecognizer {
 
     private static func recognizeNow(image: CGImage) async throws -> [RecognizedBlock] {
         try await withCheckedThrowingContinuation { continuation in
+            // Vision can both call the completion handler with an error and
+            // throw that same failure from `perform`; resuming twice traps
+            // and takes the whole app down. Only the first outcome counts.
+            let once = ResumeOnce(continuation)
             let request = VNRecognizeTextRequest { request, error in
                 if let error {
-                    continuation.resume(throwing: error)
+                    once.resume(throwing: error)
                     return
                 }
                 guard let observations = request.results as? [VNRecognizedTextObservation] else {
-                    continuation.resume(throwing: RecognitionError.requestFailed)
+                    once.resume(throwing: RecognitionError.requestFailed)
                     return
                 }
                 let blocks = observations.compactMap { observation -> RecognizedBlock? in
@@ -48,7 +53,7 @@ enum ScreenTextRecognizer {
                         confidence: Double(candidate.confidence)
                     )
                 }
-                continuation.resume(returning: blocks)
+                once.resume(returning: blocks)
             }
             // `.fast` without language correction, at native capture
             // resolution. Measured 2026-08-23 on synthetic iMessage / Slack /
@@ -65,8 +70,34 @@ enum ScreenTextRecognizer {
             do {
                 try handler.perform([request])
             } catch {
-                continuation.resume(throwing: error)
+                once.resume(throwing: error)
             }
+        }
+    }
+
+    /// Resumes a checked continuation at most once, from any thread.
+    final class ResumeOnce<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Value, Error>?
+
+        init(_ continuation: CheckedContinuation<Value, Error>) {
+            self.continuation = continuation
+        }
+
+        func resume(returning value: Value) {
+            take()?.resume(returning: value)
+        }
+
+        func resume(throwing error: Error) {
+            take()?.resume(throwing: error)
+        }
+
+        private func take() -> CheckedContinuation<Value, Error>? {
+            lock.lock()
+            defer { lock.unlock() }
+            let taken = continuation
+            continuation = nil
+            return taken
         }
     }
 

@@ -8,6 +8,7 @@ public enum LabCandidateSourceBucket: String, Codable, CaseIterable, Sendable {
     case baseModel = "base-model"
     case personal
     case basePersonalAgreement = "base-personal-agreement"
+    case cloudPause = "cloud-pause"
     case unknownLegacy = "unknown-legacy"
     // Lab-only buckets used by synthetic runners and older stored events.
     case generator
@@ -21,6 +22,7 @@ public enum LabCandidateSourceBucket: String, Codable, CaseIterable, Sendable {
         case .baseModel: self = .baseModel
         case .personal: self = .personal
         case .basePersonalAgreement: self = .basePersonalAgreement
+        case .cloudPause: self = .cloudPause
         case .unknownLegacy: self = .unknownLegacy
         }
     }
