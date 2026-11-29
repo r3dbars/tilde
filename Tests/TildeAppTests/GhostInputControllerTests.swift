@@ -5517,6 +5517,42 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
+    @Test("A calm host whose caret reads trail by a key keeps the runway marked through the whole instruction")
+    func calmHostLaggingCaretKeepsRunway() async throws {
+        try await withCloudPause {
+            let h = makeHarness(text: "", bundle: "com.google.Chrome")
+            h.client.readsLagMutations = true
+            let rest = InstructedReplyFeel.runwayRestFrame(host: .calm).text
+            for ch in "@@ " {
+                type(String(ch), h)
+                h.client.settle()
+            }
+            #expect(!h.client.markedText.isEmpty)
+            // Settle only every other key: each read trails the live caret.
+            for (index, ch) in "tell her".enumerated() {
+                type(String(ch), h)
+                if index % 2 == 1 { h.client.settle() }
+                #expect(h.client.markedText == rest, "after \(ch)")
+            }
+            h.client.settle()
+            #expect(h.client.text == "@@ tell her" + rest)
+            #expect(!h.client.insertTextCalls.contains { Self.hasAnimationArtifact($0) })
+        }
+    }
+
+    @Test("Only a calm host gets caret slack, and only up to Tilde's own overlay")
+    func caretSlackIsBounded() {
+        // Native: exact only.
+        #expect(GhostInputController.caretMatchesOverlay(reported: 10, expected: 10, lowerBound: 5, overlayLength: 4, calm: false))
+        #expect(!GhostInputController.caretMatchesOverlay(reported: 9, expected: 10, lowerBound: 5, overlayLength: 4, calm: false))
+        // Calm: from the lower bound through the end of the overlay, no further.
+        #expect(GhostInputController.caretMatchesOverlay(reported: 5, expected: 10, lowerBound: 5, overlayLength: 4, calm: true))
+        #expect(GhostInputController.caretMatchesOverlay(reported: 14, expected: 10, lowerBound: 5, overlayLength: 4, calm: true))
+        #expect(!GhostInputController.caretMatchesOverlay(reported: 4, expected: 10, lowerBound: 5, overlayLength: 4, calm: true))
+        #expect(!GhostInputController.caretMatchesOverlay(reported: 15, expected: 10, lowerBound: 5, overlayLength: 4, calm: true))
+        #expect(!GhostInputController.caretMatchesOverlay(reported: NSNotFound, expected: 10, lowerBound: 5, overlayLength: 4, calm: true))
+    }
+
     @Test("Calm hosts schedule no ghost request while the instruction is typed, but ordinary typing still does")
     func calmHostCommandSchedulesNoGhost() async throws {
         try await withCloudPause {

@@ -1029,7 +1029,25 @@ final class GhostInputController: IMKInputController {
         let (insertionObservation, ownerChanged) = synchronizeFallbackDetectingOwnerChange(with: client)
         noteObservedBundle(insertionObservation.bundle)
         emptyCursorFocusUntouchedSince = nil
-        if ownerChanged {
+        // A Chromium/Electron caret read that trails the `@@` command Tilde is
+        // drawing a hint after is that host's lag, not a switch to another
+        // field: keep the field (and the hint) instead of tearing them down.
+        let isInstructedReplyHintCaretLag: Bool = {
+            guard ownerChanged,
+                  let hint = suspendedHint,
+                  hint.isCalmHost,
+                  hint.bundleIdentifier == insertionObservation.bundle,
+                  hint.fieldGeneration == replyLabFieldGeneration,
+                  let caret = insertionObservation.owner?.caret else { return false }
+            return Self.caretMatchesOverlay(
+                reported: caret,
+                expected: hint.caretLocation,
+                lowerBound: hint.commandLocation + 2,
+                overlayLength: hint.frameText.utf16.count,
+                calm: true
+            )
+        }()
+        if ownerChanged, !isInstructedReplyHintCaretLag {
             if Self.isRealFallbackOwnerSwitch(
                 previous: previousFallbackOwner,
                 current: insertionObservation.owner
@@ -6550,7 +6568,13 @@ final class GhostInputController: IMKInputController {
         if let previous,
            previous.bundleIdentifier == bundle,
            previous.fieldGeneration == replyLabFieldGeneration,
-           previous.caretLocation == selection.location {
+           Self.caretMatchesOverlay(
+               reported: selection.location,
+               expected: previous.caretLocation,
+               lowerBound: previous.commandLocation + 2,
+               overlayLength: previous.frameText.utf16.count,
+               calm: previous.isCalmHost
+           ) {
             commandLocation = previous.commandLocation
             commandText = previous.commandText + grapheme
         } else if (grapheme == "@" && (typedFallback.isEmpty || typedFallback.hasSuffix("@")))
@@ -6836,6 +6860,26 @@ final class GhostInputController: IMKInputController {
     }
 
     /// The fresh reply, while it still belongs to this exact field.
+    /// Whether a host-reported caret still sits where Tilde's own overlay
+    /// left it. Native hosts report it exactly. Chromium/Electron hosts
+    /// answer `selectedRange()` a beat late and may still count a marked
+    /// overlay Tilde just cleared, so for them any caret from `lowerBound`
+    /// through `expected + overlayLength` counts. This only ever decides
+    /// whether to keep drawing Tilde's own marked text or to attempt a swap
+    /// whose replaced range is verified by its exact text first.
+    static func caretMatchesOverlay(
+        reported: Int,
+        expected: Int,
+        lowerBound: Int,
+        overlayLength: Int,
+        calm: Bool
+    ) -> Bool {
+        guard reported != NSNotFound else { return false }
+        if reported == expected { return true }
+        guard calm else { return false }
+        return reported >= min(lowerBound, expected) && reported <= expected + max(0, overlayLength)
+    }
+
     private func liveFreshInstructedReply(bundle: String) -> FreshInstructedReply? {
         guard let fresh = freshInstructedReply else { return nil }
         guard fresh.bundleIdentifier == bundle,
@@ -6901,10 +6945,18 @@ final class GhostInputController: IMKInputController {
               !isSecureEventInputEnabled() else { return false }
         let bundle = client.bundleIdentifier() ?? ""
         guard let fresh = liveFreshInstructedReply(bundle: bundle), fresh.takes.count > 1 else { return false }
+        let calmHost = usesCalmReveal(for: bundle)
+        let labelLength = instructedReplyFlipLabel?.text.utf16.count ?? 0
         clearInstructedReplyFlipLabel(client)
         let range = fresh.range
         let selection = client.selectedRange()
-        guard selection.location == NSMaxRange(range),
+        guard Self.caretMatchesOverlay(
+                  reported: selection.location,
+                  expected: NSMaxRange(range),
+                  lowerBound: NSMaxRange(range),
+                  overlayLength: labelLength,
+                  calm: calmHost
+              ),
               selection.length == 0,
               client.attributedSubstring(from: range)?.string == fresh.current else { return false }
         let toIndex = (fresh.index + 1) % fresh.takes.count
@@ -6936,9 +6988,14 @@ final class GhostInputController: IMKInputController {
                   let liveClient = self.activeClient(),
                   (liveClient.bundleIdentifier() ?? "") == pending.bundle,
                   self.replyLabFieldGeneration == pending.fieldGeneration,
-                  liveClient.selectedRange() == NSRange(location: NSMaxRange(range), length: 0),
-                  liveClient.markedRange().location == NSNotFound
-                      || liveClient.markedRange().length == 0,
+                  liveClient.selectedRange().length == 0,
+                  Self.caretMatchesOverlay(
+                      reported: liveClient.selectedRange().location,
+                      expected: NSMaxRange(range),
+                      lowerBound: NSMaxRange(range),
+                      overlayLength: labelLength,
+                      calm: true
+                  ),
                   liveClient.attributedSubstring(from: range)?.string == expectedCurrent else {
                 self.pendingInstructedReplyFlip = nil
                 self.forgetFreshInstructedReply()
@@ -6994,9 +7051,12 @@ final class GhostInputController: IMKInputController {
         let other = fresh.takes[toIndex]
         let newRange = NSRange(location: fresh.location, length: other.utf16.count)
         let selection = client.selectedRange()
+        // A Chromium/Electron caret read can still trail the swap; the exact
+        // text in the replaced range is the proof there (a host that ignored
+        // `replacementRange` leaves the old take in it).
         let applied = client.attributedSubstring(from: newRange)?.string == other
-            && selection.location == NSMaxRange(newRange)
-            && selection.length == 0
+            && (usesCalmReveal(for: fresh.bundleIdentifier)
+                || (selection.location == NSMaxRange(newRange) && selection.length == 0))
         guard applied else {
             // The host did not replace the take where expected: never insert
             // again, and stop offering flips for this reply.
@@ -7029,11 +7089,18 @@ final class GhostInputController: IMKInputController {
               !isSecureEventInputEnabled() else { return }
         discardInstructedReplyFlipLabel()
         let range = fresh.range
-        let selection = client.selectedRange()
-        guard selection.location == NSMaxRange(range),
-              selection.length == 0,
-              client.markedRange().location == NSNotFound else { return }
         let calm = usesCalmReveal(for: fresh.bundleIdentifier)
+        let selection = client.selectedRange()
+        if calm {
+            // The caret read may trail a swap made a moment ago; the take
+            // itself must read back exactly before the label goes after it.
+            guard selection.length == 0,
+                  client.attributedSubstring(from: range)?.string == fresh.current else { return }
+        } else {
+            guard selection.location == NSMaxRange(range),
+                  selection.length == 0,
+                  client.markedRange().location == NSNotFound else { return }
+        }
         let host: FeelHost = calm ? .calm : .native
         let style = ghostStyle(client)
         cachedGhostStyle = nil
