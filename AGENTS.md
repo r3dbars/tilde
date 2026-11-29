@@ -152,7 +152,10 @@ safer, or simpler.
       fallback (macOS may download its own speech model; no user data).
       Audio stays in memory, is never written to disk, and never leaves the
       Mac. Speech past 12 s is cut at its quietest 100 ms and each part is
-      transcribed once; live words re-read the open window.
+      transcribed once; live words re-read the open window. After 200 ms of
+      quiet the open window is read once more, and letting go reuses that
+      read instead of a final pass when nothing louder than 26 dB below the
+      loudest frame came after it (quieter speech counts as silence).
     - The keyboard marks a live line after the untouched `@@`: a five-bar
       level meter (block elements ▁–█, the voice's five speech bands from
       one small on-device FFT mirrored out from the middle bar, height from
@@ -170,25 +173,6 @@ safer, or simpler.
       everything heard. Excluded apps and Secure Input fail closed.
     - Listening stops on its own after 5 minutes and sends what it heard
       (a countdown shows in the last 30 s); silence never ends it.
-  - **Speculative `@@` (owner-approved, 2026-11-29):** to have the reply
-    ready when the writer sends, the instruction may be written ahead:
-    after a 0.45 s pause while typing an `@@` instruction, when live words
-    hold still for 0.4 s while talking, and when the transcript settles
-    while Space is still held (`writesAheadWhileHolding`). Each runs the
-    exact `@@` pipeline (same gates, scrubbing, sources, prompt, and
-    filters) through the same selected local CLI, at most 3 per `@@`, one
-    at a time, memory only, 60 s lifetime. The real request is served from
-    one only when app, field, draft, refine text, spoken flag, and
-    instruction match (ignoring whitespace runs and trailing punctuation),
-    after re-checking Cloud Pause, Secure Input, and excluded apps.
-    Consequence the owner accepted: words written ahead have reached the
-    cloud provider even if the writer then cancels (nothing is shown or
-    inserted). Reply Lab writes a speculation only if it is used, under the
-    real reply's ID. Never for a refine of a fresh reply.
-  - **End marker:** every instructed reply ends on a line containing only
-    `<end>`; the Antigravity client finishes the turn the moment it streams
-    in (the CLI's own turn-done lags ~0.6 s on Claude models), never reuses
-    that session, and every cleaner strips the marker.
     - The transcript becomes the instruction of an ordinary instructed
       reply (`instructionIsSpoken`, up to 6,000 characters instead of
       1,000), scrubbed exactly like a typed instruction. The prompt treats it
@@ -198,6 +182,41 @@ safer, or simpler.
       brief gray note after the `@@`, never inserted.
     - Diagnostics carry fixed stage tokens only, never audio or transcript
       text.
+  - **Speculative `@@` (owner-approved, 2026-11-29):** to have the reply
+    ready when the writer sends, the instruction may be written ahead:
+    after a 0.45 s pause while typing an `@@` instruction, when live words
+    hold still for 0.4 s while talking, and when the transcript settles
+    while Space is still held (`writesAheadWhileHolding`). For a spoken
+    `@@`, the listen request carries the draft and field session to the app
+    over the local owner-only socket (never logged) so the app can build the
+    same request; the draft and words leave the Mac only through the
+    instructed-reply pipeline below. Every speculation runs that exact
+    pipeline: the same Cloud Pause, Secure Input, excluded-app, and identity
+    gates; the same `SecretRules` scrubbing of draft, instruction, scene,
+    memories, and voice examples (`forPromptContext` only under the
+    rich-context opt-in); the same prompt and serving filters; and the same
+    selected local CLI. At most 3 per `@@`, one at a time, memory only (never
+    persisted), 60 s lifetime. The real request is served from one only when
+    app, field, draft, refine text, spoken flag, and instruction match
+    (ignoring whitespace runs and trailing punctuation; matched by hash, so
+    no instruction text is kept for matching), after re-checking Cloud
+    Pause, Secure Input, and excluded apps. Consequence the owner accepted:
+    scrubbed words written ahead have reached the cloud provider even if the
+    writer then cancels (nothing is shown or inserted). Reply Lab records a
+    speculation only if it is used, under the real reply's ID; an unused one
+    leaves no record or attempt. Never for a refine of a fresh reply.
+    Speculation outcomes and every stage timing are logged as numbers and
+    fixed tokens only (`instructed-reply-speculation`,
+    `instructed-reply-timing`, `instructed-reply-latency`).
+  - **End marker:** every instructed reply ends on a line containing only
+    `<end>`; the Antigravity client finishes the turn the moment it streams
+    in (the CLI's own turn-done lags ~0.6 s on Claude models), never reuses
+    that session as warm or standby, and every cleaner strips the marker
+    and anything after it, so it never reaches the writer on any backend.
+  - **Fact check sources:** the instructed-reply grounding check counts the
+    same scrubbed window title the prompt showed the model (nothing new is
+    sent), alongside the instruction, draft, scene, memories, and refine
+    text.
   - **Rich context (owner opt-in, 2026-11-28):** `CloudPauseSendsRichContext`,
     strictly OFF by default and effective only while Cloud Pause Thinker is
     ON. When ON, every cloud prompt surface (text before cursor, scene and
