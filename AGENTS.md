@@ -101,10 +101,11 @@ safer, or simpler.
     - `notes`: only when memories are
     - `drafting`: when the cloud call starts
 
-    The finished reply types out in at most 0.7 s as marked text after the
-    still-untouched command, before the same single verified `insertText`.
-    Escape, a click, focus loss, or Secure Input during that reveal restores
-    exactly as above.
+    The finished reply shows in one marked frame after the still-untouched
+    command and lands on the next tick through the same single verified
+    `insertText` (owner asked for maximum speed, 2026-11-29: the reply is
+    already written and checked, so no typewriter). Escape, a click, focus
+    loss, or Secure Input in that instant restores exactly as above.
 
     A fresh reply may carry one alternate take. The prompt asks for two takes
     separated by a `===` line, and each take passes every filter on its own.
