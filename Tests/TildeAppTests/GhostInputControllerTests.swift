@@ -6673,6 +6673,32 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
+    @Test("Talk to @@: Escape that IMKit delivers while a listening frame is being marked stays cancelled; the next line never brings listening back")
+    func reentrantEscapeDuringListeningFrame() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let voice = VoiceListenGate()
+            let h = await holdHarness("@@", recorder: recorder, voice: voice)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            h.client.duringSetMarkedTextHook = { [controller = h.controller] client, _ in
+                _ = controller.handle(self.escapeKey, client: client)
+            }
+            voice.send(.listening(tail: "say yes", elapsedMilliseconds: 400, levels: [6, 3, 1]))
+            await eventually("cancelled mid-mark") { !h.controller.isVoiceListeningForTesting }
+            readoptVoice()
+            voice.send(.listening(tail: "say yes please", elapsedMilliseconds: 450, levels: [6, 3, 1]))
+            await voice.waitForCancel()
+            readoptVoice()
+            #expect(!h.controller.isVoiceListeningForTesting)
+            #expect(h.client.text == "@@")
+            #expect(voice.finishedSessionIDs.isEmpty)
+            #expect(recorder.calls.isEmpty)
+        }
+    }
+
     @Test("Talk to @@: Escape while holding Space cancels and sends nothing")
     func holdEscapeCancels() async throws {
         try await withVoice {

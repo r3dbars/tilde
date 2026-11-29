@@ -6728,13 +6728,10 @@ final class GhostInputController: IMKInputController {
         cachedGhostStyle = nil
         let calm = usesCalmReveal(for: bundle)
         let first = InstructedReplyFeel.listeningStartFrame(host: calm ? .calm : .native, mode: mode)
-        client.setMarkedText(
-            FeelMarkedText.attributedString(first, base: style, calm: calm),
-            selectionRange: NSRange(location: 0, length: 0),
-            replacementRange: Self.unset
-        )
-        playFeel(first)
         let id = UUID().uuidString
+        // State first (see `markInstructedReplyHintFrame`): a key IMKit
+        // delivers during the synchronous mark must find the session to
+        // cancel it.
         voiceListening = VoiceListening(
             id: id,
             bundleIdentifier: bundle,
@@ -6748,6 +6745,14 @@ final class GhostInputController: IMKInputController {
             pollsSpaceKey: pollsSpaceKey,
             frameText: first.text
         )
+        client.setMarkedText(
+            FeelMarkedText.attributedString(first, base: style, calm: calm),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        // A key during the mark already cancelled it: nothing to start.
+        guard voiceListening?.id == id else { return true }
+        playFeel(first)
         installClickMonitorIfNeeded(bundle: bundle)
         recordInstructedReplyStage(mode == .hold ? "listening-hold" : "listening")
         let listen = voiceListenForTesting
@@ -6793,14 +6798,17 @@ final class GhostInputController: IMKInputController {
             finishVoiceListening(client)
             return
         }
-        defer { voiceListening = listening }
         guard !listening.framesStopped,
               let client = activeClient(),
-              (client.bundleIdentifier() ?? "") == listening.bundleIdentifier else { return }
+              (client.bundleIdentifier() ?? "") == listening.bundleIdentifier else {
+            voiceListening = listening
+            return
+        }
         let marked = client.markedRange()
         guard marked.location != NSNotFound, marked.length > 0 else {
             // The host no longer shows the line; never mark a second copy.
             listening.framesStopped = true
+            voiceListening = listening
             return
         }
         let frame = InstructedReplyFeel.listeningFrame(
@@ -6811,12 +6819,15 @@ final class GhostInputController: IMKInputController {
             host: listening.host,
             mode: listening.mode
         )
+        // State first: a key IMKit delivers during the synchronous mark may
+        // cancel listening, and a write-back afterwards would resurrect it.
+        listening.frameText = frame.text
+        voiceListening = listening
         client.setMarkedText(
             FeelMarkedText.attributedString(frame, base: listening.style, calm: listening.isCalmHost),
             selectionRange: NSRange(location: 0, length: 0),
             replacementRange: Self.unset
         )
-        listening.frameText = frame.text
     }
 
     private enum VoiceListeningPulse {
@@ -6829,21 +6840,27 @@ final class GhostInputController: IMKInputController {
     private func finishVoiceListening(_ client: IMKTextInput) {
         guard var listening = voiceListening, !listening.finishing else { return }
         listening.finishing = true
+        let id = listening.id
+        var frame: FeelFrame?
         if !listening.framesStopped {
             let marked = client.markedRange()
             if marked.location != NSNotFound, marked.length > 0 {
-                let frame = InstructedReplyFeel.listeningFinishingFrame(tail: listening.tail, host: listening.host)
-                client.setMarkedText(
-                    FeelMarkedText.attributedString(frame, base: listening.style, calm: listening.isCalmHost),
-                    selectionRange: NSRange(location: 0, length: 0),
-                    replacementRange: Self.unset
-                )
-                listening.frameText = frame.text
+                frame = InstructedReplyFeel.listeningFinishingFrame(tail: listening.tail, host: listening.host)
+                listening.frameText = frame!.text
             }
         }
+        // State first (see `noteVoiceListening`).
         voiceListening = listening
+        if let frame {
+            client.setMarkedText(
+                FeelMarkedText.attributedString(frame, base: listening.style, calm: listening.isCalmHost),
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: Self.unset
+            )
+            // A key during the mark cancelled listening: send nothing.
+            guard voiceListening?.id == id else { return }
+        }
         recordInstructedReplyStage("listening-finish")
-        let id = listening.id
         if let onVoiceFinishForTesting {
             onVoiceFinishForTesting(id)
         } else {
