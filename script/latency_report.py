@@ -30,6 +30,11 @@ Stages covered today (field in parentheses):
   personal-lookup-timing    the 250ms personal-brain race (waitedMilliseconds)
   ghost-request-timing      socket request total, parse to response write
                             (requestMilliseconds)
+  instructed-reply-latency  the @@ speed scoreboard: the writer's send (Return,
+                            or letting go of Space) to the first reply
+                            character on screen (firstVisibleMilliseconds) and
+                            to the reply landing (landedMilliseconds); spoken
+                            replies add the voice step (voiceMilliseconds)
   ghost-handshake-timing    accept to parsed: the peer code-signature
                             verification plus the wire read that run *before*
                             ghost-request-timing starts (handshakeMilliseconds)
@@ -71,12 +76,42 @@ TIMING_FIELDS = (
     "requestMilliseconds",
     "preInferenceMilliseconds",
     "handshakeMilliseconds",
+    # `instructed-reply-latency`: the @@ speed scoreboard, from the
+    # writer's send to the first reply character on screen and to the
+    # reply landing.
+    "firstVisibleMilliseconds",
+    "landedMilliseconds",
+    # Spoken @@ only: release of Space to the reply starting (the voice
+    # step's share of landedMilliseconds).
+    "voiceMilliseconds",
+    # instructed-reply-timing: one @@ request's app stages.
+    "sceneMilliseconds",
+    "prepMilliseconds",
+    "memoryMilliseconds",
+    "promptBuildMilliseconds",
+    "clientMilliseconds",
+    "sessionMilliseconds",
+    "cloudMilliseconds",
+    "cleanMilliseconds",
+    "providerMilliseconds",
+    "postMilliseconds",
+    # voice-timing / voice-transcribe-timing: Talk to @@.
+    "startMilliseconds",
+    "finishMilliseconds",
+    "loadMilliseconds",
+    "livePassMaxMilliseconds",
+    "livePassAverageMilliseconds",
+    "finalPassMilliseconds",
 )
 # Primary field per event that keeps its bare series key even when secondary
 # breakdown fields appear on the same line, so older single-field lines and
 # newer multi-field lines never split into two under-sampled series.
 PRIMARY_TIMING_FIELDS = {
     "ghost-request-timing": "requestMilliseconds",
+    "instructed-reply-latency": "firstVisibleMilliseconds",
+    "instructed-reply-timing": "totalMilliseconds",
+    "voice-timing": "finishMilliseconds",
+    "voice-transcribe-timing": "finalPassMilliseconds",
 }
 LINE = re.compile(r"^(\S+)\s+(\S+)\s*(.*)$")
 PAIR = re.compile(r"(\w+)=(\S+)")

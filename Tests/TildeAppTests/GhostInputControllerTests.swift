@@ -3099,7 +3099,10 @@ struct GhostInputControllerInstructedReplyTests {
         let events: () -> [ReplyOutcomeEvent]
         let cues: () -> [FeelSoundCue]
         let haptics: () -> Int
+        /// Menu-bar events (sent / failed); the speed scoreboard's
+        /// `.landed` lines are in `landedEvents`.
         let replyEvents: () -> [InstructedReplyEvent]
+        let landedEvents: () -> [InstructedReplyEvent]
     }
 
     /// One waiting step (launch frame or loom tick) on the manual clock.
@@ -3176,7 +3179,8 @@ struct GhostInputControllerInstructedReplyTests {
             events: { events },
             cues: { cues },
             haptics: { haptics },
-            replyEvents: { replyEvents }
+            replyEvents: { replyEvents.filter { $0.kind != .landed } },
+            landedEvents: { replyEvents.filter { $0.kind == .landed } }
         )
     }
 
@@ -6372,6 +6376,13 @@ struct GhostInputControllerInstructedReplyTests {
             #expect(call.instructionIsSpoken)
             #expect(call.draft == "Hey Maya, ")
             #expect(h.stages.stages.contains("writing-spoken"))
+            // The speed scoreboard: one landed line, spoken, with the voice
+            // step inside the total.
+            let landed = try #require(h.landedEvents().first)
+            #expect(landed.isValid)
+            #expect(landed.spoken == true)
+            #expect((landed.firstVisibleMilliseconds ?? -1) <= (landed.landedMilliseconds ?? -1))
+            #expect(landed.voiceMilliseconds != nil)
             #expect(h.client.text == "Hey Maya, Thursday works, but I'll be a bit late!")
             #expect(h.client.insertTextReplacementRanges.last == NSRange(location: 10, length: 2))
             #expect(!h.controller.isVoiceListeningForTesting)

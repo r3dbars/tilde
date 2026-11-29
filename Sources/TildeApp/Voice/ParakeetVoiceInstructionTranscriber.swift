@@ -30,6 +30,13 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
     private var tapInstalled = false
     private var worker: Task<Void, Never>?
     private var onText: (@Sendable (String) -> Void)?
+    /// Numbers for `voice-transcribe-timing`, one line per session.
+    private var loadMilliseconds: Int?
+    private var livePasses = 0
+    private var livePassMaxMilliseconds = 0
+    private var livePassTotalMilliseconds = 0
+    private var windowsClosed = 0
+    private var audioSamples = 0
 
     init(store: ParakeetModelStore = .shared, cache: ParakeetRecognizerCache = .shared) {
         self.store = store
@@ -93,16 +100,35 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
         }
         worker?.cancel()
         await worker?.value
+        let finalBeganAt = ProcessInfo.processInfo.systemUptime
+        let loadBeganAt = ProcessInfo.processInfo.systemUptime
         guard let recognizer = try? cache.recognizer() else {
             return lock.withLock { clear() }
         }
+        let loaded = Self.milliseconds(since: loadBeganAt)
+        lock.withLock { if loadMilliseconds == nil { loadMilliseconds = loaded } }
         // Close full windows, then the rest.
         while let window = takeWindow(final: true) {
             let text = (try? recognizer.transcribe(window)) ?? ""
             lock.withLock {
                 closed.append(text)
+                windowsClosed += 1
             }
         }
+        let finalPass = Self.milliseconds(since: finalBeganAt)
+        let metadata: [String: String] = lock.withLock {
+            [
+                "loadMilliseconds": String(loadMilliseconds ?? 0),
+                "livePasses": String(livePasses),
+                "livePassMaxMilliseconds": String(livePassMaxMilliseconds),
+                "livePassAverageMilliseconds": String(livePasses > 0 ? livePassTotalMilliseconds / livePasses : 0),
+                "finalPassMilliseconds": String(finalPass),
+                "windows": String(windowsClosed),
+                "audioMilliseconds": String(audioSamples / (ParakeetRecognizer.sampleRate / 1_000)),
+            ]
+        }
+        // Numbers only: never audio or words.
+        DiagnosticsLog.shared.record("voice-transcribe-timing", metadata: metadata)
         return lock.withLock { clear() }
     }
 
@@ -122,13 +148,19 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
     private func runLivePasses() async {
         // The first load after a download compiles the model; keep
         // capturing meanwhile.
+        let loadBeganAt = ProcessInfo.processInfo.systemUptime
         guard let recognizer = try? cache.recognizer() else { return }
+        let loaded = Self.milliseconds(since: loadBeganAt)
+        lock.withLock { if loadMilliseconds == nil { loadMilliseconds = loaded } }
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: Self.livePassNanoseconds)
             guard !Task.isCancelled else { return }
             if let window = takeWindow(final: false) {
                 let text = (try? recognizer.transcribe(window)) ?? ""
-                publish { $0.closed.append(text) }
+                publish { me in
+                    me.closed.append(text)
+                    me.windowsClosed += 1
+                }
                 continue
             }
             let snapshot = lock.withLock { () -> [Float]? in
@@ -138,7 +170,14 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
                 return open
             }
             guard let snapshot, !Task.isCancelled else { continue }
+            let passBeganAt = ProcessInfo.processInfo.systemUptime
             let text = (try? recognizer.transcribe(snapshot)) ?? ""
+            let pass = Self.milliseconds(since: passBeganAt)
+            lock.withLock {
+                livePasses += 1
+                livePassTotalMilliseconds += pass
+                livePassMaxMilliseconds = max(livePassMaxMilliseconds, pass)
+            }
             publish { me in
                 // A window closed meanwhile makes this pass stale.
                 if me.liveSampleCount == snapshot.count { me.live = text }
@@ -193,6 +232,12 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
     /// Returns the transcript and forgets all audio. Caller holds the lock.
     private func clear() -> String {
         let text = wholeText
+        loadMilliseconds = nil
+        livePasses = 0
+        livePassMaxMilliseconds = 0
+        livePassTotalMilliseconds = 0
+        windowsClosed = 0
+        audioSamples = 0
         open = []
         closed = []
         live = ""
@@ -206,6 +251,7 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
             // Five minutes of 16 kHz audio is about 19 MB; never more.
             guard open.count < VoiceInstructionPolicy.maximumListeningMilliseconds * 16 + ParakeetRecognizer.sampleRate else { return }
             open.append(contentsOf: samples)
+            audioSamples += samples.count
         }
     }
 
@@ -218,6 +264,10 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
             engine.inputNode.removeTap(onBus: 0)
         }
         engine.stop()
+    }
+
+    static func milliseconds(since uptime: TimeInterval) -> Int {
+        max(0, Int(((ProcessInfo.processInfo.systemUptime - uptime) * 1_000).rounded()))
     }
 
     static func rms(_ samples: [Float]) -> Float {

@@ -749,6 +749,8 @@ actor CloudPauseCoordinator {
             }
         }
 
+        let timing = promptKind == .instructedReply ? InstructedReplyTimingTrace.current : nil
+        let memoryStartedAt = ProcessInfo.processInfo.systemUptime
         let memories: [RetrievedMemorySnippet]
         if retrievalQuery.isEmpty {
             memories = []
@@ -758,6 +760,8 @@ actor CloudPauseCoordinator {
                 limit: Self.defaultMemoryResultLimit
             )
         }
+        timing?.set("memoryMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: memoryStartedAt))
+        timing?.set("memories", count: memories.count)
 
         guard isEnabled(), !Task.isCancelled else {
             if !isEnabled() { await stop() }
@@ -783,6 +787,7 @@ actor CloudPauseCoordinator {
         // Personal History stays on-device unless the owner-approved
         // `CloudPauseSendsPersonalVoice` opt-in supplied a provider; the
         // builder scrubs whatever it returns (`SecretRules` + local paths).
+        let promptStartedAt = ProcessInfo.processInfo.systemUptime
         let builtPrompt = CloudPausePromptBuilder.build(
             requestKind: promptKind,
             textBeforeCursor: request.scrubbedContext,
@@ -796,6 +801,8 @@ actor CloudPauseCoordinator {
             richContext: request.richContext
         )
         let prompt = builtPrompt.combinedPrompt
+        timing?.set("promptBuildMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: promptStartedAt))
+        timing?.set("promptChars", count: prompt.count)
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return (nil, .incomplete)
         }
@@ -832,6 +839,7 @@ actor CloudPauseCoordinator {
                 requestKind: promptKind,
                 richContext: request.richContext
             )
+        let clientStartedAt = ProcessInfo.processInfo.systemUptime
         guard let (usedBackend, client) = await resolveActiveClient() else {
             return (nil, .incomplete)
         }
@@ -864,6 +872,8 @@ actor CloudPauseCoordinator {
         if promptKind == .instructedReply {
             InstructedReplyProgressSink.current?.emit(.drafting)
         }
+        timing?.set("clientMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: clientStartedAt))
+        let cloudStartedAt = ProcessInfo.processInfo.systemUptime
         let result = await client.complete(
             prompt: prompt,
             timeoutNanoseconds: promptKind == .instructedReply
@@ -871,6 +881,11 @@ actor CloudPauseCoordinator {
                 : turnTimeoutNanoseconds,
             scopeKey: scopeKey
         )
+        timing?.set("cloudMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: cloudStartedAt))
+        if let firstToken = result.firstTokenMilliseconds {
+            timing?.set("firstTokenMilliseconds", milliseconds: firstToken)
+        }
+        timing?.set("outputChars", count: result.text?.count ?? 0)
         guard isEnabled() else {
             let wasActive = (client === activeClient)
             await stop()
@@ -911,6 +926,10 @@ actor CloudPauseCoordinator {
             return (nil, .declined)
         }
 
+        let cleanStartedAt = ProcessInfo.processInfo.systemUptime
+        defer {
+            timing?.set("cleanMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: cleanStartedAt))
+        }
         // An instructed reply keeps every take that cleans, one per line
         // group with the delimiter between them, so a two-take answer is
         // never joined into one paragraph or cut to the first take; the host

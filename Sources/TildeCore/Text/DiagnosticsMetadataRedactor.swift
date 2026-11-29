@@ -109,6 +109,9 @@ public enum DiagnosticsMetadataRedactor {
         "refused-speech-unavailable", "refused-failed", "refused-no-speech",
         "stopped-off", "stopped-blocked", "stopped-busy", "stopped-microphone-denied",
         "stopped-speech-unavailable", "stopped-failed", "stopped-no-speech",
+        // `sessionKind`: a reused warm session, the pre-primed standby, or a
+        // fresh one.
+        "warm", "standby", "fresh",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {
@@ -147,11 +150,28 @@ public enum DiagnosticsMetadataRedactor {
              // `scene-classified` attribution shape: total blocks in the
              // classified capture, blocks owned by the typing app and by its
              // exact target window, and the capture's age. Counts only.
-             "appBlocks", "windowBlocks", "ageMilliseconds":
+             "appBlocks", "windowBlocks", "ageMilliseconds",
+             // `instructed-reply-latency`: the `@@` speed scoreboard.
+             "firstVisibleMilliseconds", "landedMilliseconds", "voiceMilliseconds",
+             // `instructed-reply-timing`: each app stage of one `@@` request
+             // (screen, memories, prompt, client, session, cloud, cleanup,
+             // after the cloud) and its sizes. Whole numbers only.
+             "sceneMilliseconds", "prepMilliseconds", "providerMilliseconds", "postMilliseconds",
+             "memoryMilliseconds", "promptBuildMilliseconds", "clientMilliseconds",
+             "cloudMilliseconds", "cleanMilliseconds", "sessionMilliseconds",
+             "memories", "promptChars", "outputChars",
+             // `voice-timing` / `voice-transcribe-timing` (Talk to `@@`): mic
+             // start, talk length, final transcript after release, model load,
+             // live and final Parakeet passes, and audio length. Never audio.
+             "startMilliseconds", "listenedMilliseconds", "finishMilliseconds", "transcriptChars",
+             "loadMilliseconds", "livePasses", "livePassMaxMilliseconds",
+             "livePassAverageMilliseconds", "finalPassMilliseconds", "windows", "audioMilliseconds":
             safe = matches(value, #"^(?:[0-9]+(?:\.[0-9]+)?|none|unknown)$"#)
         case "willRestart", "firstInstall", "lora",
              // `voice-instruction` refusals: which gate was off.
              "cloudPause", "voiceSetting",
+             // `instructed-reply-latency`: whether the instruction was spoken.
+             "spoken",
              // `llama-completion-timing`: whether the stream was cut once the
              // display cap had settled the visible text. A bare flag, no text.
              "stoppedAtCap",
@@ -164,7 +184,10 @@ public enum DiagnosticsMetadataRedactor {
              // `cloud-pause-funnel`: last gate reached and reply origin.
              "stage", "origin",
              // `scene-classified`: which capture answered and newest speaker.
-             "capture", "newest":
+             "capture", "newest",
+             // `cloud-pause-timing` / `instructed-reply-timing`: which cloud
+             // session served the turn.
+             "sessionKind":
             safe = enumValues.contains(value)
         case "app":
             safe = value == "unknown"

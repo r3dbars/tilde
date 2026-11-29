@@ -121,6 +121,7 @@ enum VoiceInstructionListener {
         write: @Sendable (GhostBrainResponse) -> Bool,
         isDisconnected: @Sendable () -> Bool,
         record: @Sendable (_ stage: String) -> Void = { _ in },
+        recordTiming: @Sendable (_ metadata: [String: String]) -> Void = { _ in },
         maximumListeningMilliseconds: Int = VoiceInstructionPolicy.maximumListeningMilliseconds,
         pollNanoseconds: UInt64 = pollNanoseconds,
         sleep: @Sendable (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) },
@@ -140,6 +141,7 @@ enum VoiceInstructionListener {
         let loudest = LockedLevel()
         var bars = LevelBars()
         let transcriber = makeTranscriber()
+        let startBeganAt = uptime()
         do {
             try await transcriber.start(
                 onText: { heard.set($0) },
@@ -151,6 +153,7 @@ enum VoiceInstructionListener {
         }
         record("listening")
         let startedAt = uptime()
+        let startMilliseconds = max(0, Int(((startedAt - startBeganAt) * 1_000).rounded()))
         func elapsed() -> Int {
             max(0, Int(((uptime() - startedAt) * 1_000).rounded()))
         }
@@ -169,9 +172,22 @@ enum VoiceInstructionListener {
             }
             if session.isFinishRequested || now >= maximumListeningMilliseconds {
                 let capped = now >= maximumListeningMilliseconds && !session.isFinishRequested
+                let finishBeganAt = uptime()
                 let transcript = await transcriber.finish()
+                let finishMilliseconds = max(0, Int(((uptime() - finishBeganAt) * 1_000).rounded()))
                 let line = GhostBrainResponse.voiceTranscript(transcript, elapsedMilliseconds: min(now, maximumListeningMilliseconds))
-                record(line.outcome == .suggestion ? (capped ? "sent-at-cap" : "sent") : "no-speech")
+                let stage = line.outcome == .suggestion ? (capped ? "sent-at-cap" : "sent") : "no-speech"
+                record(stage)
+                // Numbers only: how long the mic took to start, how long the
+                // writer talked, and how long the final transcript took
+                // after they let go.
+                recordTiming([
+                    "stage": stage,
+                    "startMilliseconds": String(startMilliseconds),
+                    "listenedMilliseconds": String(now),
+                    "finishMilliseconds": String(finishMilliseconds),
+                    "transcriptChars": String(line.suggestion?.count ?? 0),
+                ])
                 return line
             }
             let levels = Self.nextFrame(&bars, heard: loudest.take())

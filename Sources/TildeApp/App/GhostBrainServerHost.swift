@@ -1794,9 +1794,21 @@ final class GhostBrainServerHost: @unchecked Sendable {
         if let app = completionRequest.app, PersonalHistoryEvent.validBundleIdentifier(app) {
             trace.app = app
         }
+        // The speed scoreboard: every stage's duration, one line per request.
+        let timing = InstructedReplyTimingTrace()
+        let requestStartedAt = ProcessInfo.processInfo.systemUptime
+        var providerEndedAt: TimeInterval?
         // A sensitive scene is never written to Reply Lab, even as an attempt.
         var recordsToReplyLab = true
         defer {
+            var metadata = timing.metadata
+            metadata["stage"] = trace.stage
+            metadata["spoken"] = String(completionRequest.instructionIsSpoken == true)
+            metadata["totalMilliseconds"] = String(InstructedReplyTimingTrace.milliseconds(since: requestStartedAt))
+            if let providerEndedAt {
+                metadata["postMilliseconds"] = String(InstructedReplyTimingTrace.milliseconds(since: providerEndedAt))
+            }
+            diagnostics.record("instructed-reply-timing", metadata: metadata)
             recordInstructedReplyFunnel(trace)
             if recordsToReplyLab {
                 recordCloudPauseAttempt(kind: kind, opportunityID: opportunityID, trace: trace)
@@ -1846,12 +1858,14 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
 
         // The scene is optional: a new email with no conversation is fine.
+        let sceneStartedAt = ProcessInfo.processInfo.systemUptime
         let resolvedScene = await sceneProvider?(
             completionRequest.app,
             completionRequest.context,
             completionRequest.fieldSessionIdentifier,
             expectedTarget
         )
+        timing.set("sceneMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: sceneStartedAt))
         guard !Task.isCancelled else {
             trace.stage = "cancelled"
             return .silence(reason: .noSuggestion, opportunityID: opportunityID)
@@ -1967,13 +1981,18 @@ final class GhostBrainServerHost: @unchecked Sendable {
         }
 
         let providerStartedAt = ProcessInfo.processInfo.systemUptime
+        timing.set("prepMilliseconds", milliseconds: InstructedReplyTimingTrace.milliseconds(since: requestStartedAt))
         let attemptSink = CloudPauseAttemptSink()
-        let providerResponse = await InstructedReplyProgressSink.$current.withValue(progress) {
-            await CloudPauseAttemptSink.$current.withValue(attemptSink) {
-                await cloudPauseProvider(cloudRequest)
+        let providerResponse = await InstructedReplyTimingTrace.$current.withValue(timing) {
+            await InstructedReplyProgressSink.$current.withValue(progress) {
+                await CloudPauseAttemptSink.$current.withValue(attemptSink) {
+                    await cloudPauseProvider(cloudRequest)
+                }
             }
         }
         let generatorMilliseconds = Self.milliseconds(since: providerStartedAt)
+        providerEndedAt = ProcessInfo.processInfo.systemUptime
+        timing.set("providerMilliseconds", milliseconds: generatorMilliseconds)
         trace.turn = providerResponse?.turn ?? attemptSink.turn
         trace.generatorMilliseconds = generatorMilliseconds
         trace.origin = providerResponse?.origin.rawValue ?? "none"
@@ -2445,6 +2464,9 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 }
                 diagnostics.record("voice-instruction", metadata: metadata)
             },
+            recordTiming: { metadata in
+                diagnostics.record("voice-timing", metadata: metadata)
+            },
             pollNanoseconds: pollNanoseconds
         )
     }
@@ -2499,6 +2521,21 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// while Cloud Pause is on and drops it otherwise. Writes nothing to
     /// disk; the only diagnostic is fixed tokens. Always answers `.recorded`.
     func recordInstructedReplyEvent(_ event: InstructedReplyEvent) -> GhostBrainResponse {
+        if isCloudPauseEnabled, event.kind == .landed,
+           let firstVisible = event.firstVisibleMilliseconds, let landed = event.landedMilliseconds {
+            // The `@@` speed scoreboard: what the writer waited, by stage.
+            // Numbers and one boolean only (script/latency_report.py).
+            var metadata = [
+                "firstVisibleMilliseconds": String(firstVisible),
+                "landedMilliseconds": String(landed),
+                "spoken": String(event.spoken ?? false),
+            ]
+            if let voice = event.voiceMilliseconds {
+                metadata["voiceMilliseconds"] = String(voice)
+            }
+            diagnostics.record("instructed-reply-latency", metadata: metadata)
+            return stampedAvailability(.recorded)
+        }
         if isCloudPauseEnabled {
             var metadata = ["kind": event.kind.rawValue]
             if let reason = event.reason { metadata["reason"] = reason.rawValue }

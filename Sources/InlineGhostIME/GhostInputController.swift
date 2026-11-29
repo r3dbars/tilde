@@ -4795,6 +4795,12 @@ final class GhostInputController: IMKInputController {
         var enteredDrafting = false
         /// Set once a verified reply is typing itself out as marked text.
         var reveal: InstructedReplyReveal?
+        /// The speed scoreboard: when the writer sent (Return, or letting
+        /// go of a held Space), whether they spoke, and when the first
+        /// reply character showed.
+        var requestedAt: Date?
+        var isSpoken = false
+        var firstVisibleAt: Date?
         var requestTask: Task<Void, Never>?
         var spinnerTask: Task<Void, Never>?
         var timeoutTask: Task<Void, Never>?
@@ -5344,7 +5350,8 @@ final class GhostInputController: IMKInputController {
         selection: NSRange,
         bundle: String,
         client: IMKTextInput,
-        instructionIsSpoken: Bool
+        instructionIsSpoken: Bool,
+        requestedAt: Date? = nil
     ) {
         cancelPendingInstructedReplyVerification()
         cancelPendingCalmArtifactCleanup()
@@ -5410,6 +5417,8 @@ final class GhostInputController: IMKInputController {
             phase: refine != nil ? .refining : .starting,
             phaseStartedAt: now
         )
+        instructedReplyJob?.requestedAt = min(requestedAt ?? now, now)
+        instructedReplyJob?.isSpoken = instructionIsSpoken
         startInstructedReplyTasks(
             jobID: jobID,
             replyID: replyID,
@@ -5776,7 +5785,9 @@ final class GhostInputController: IMKInputController {
         instructedReplyJob = job
         switch markInstructedReplyRevealFrame(jobID: jobID, index: 0, client: client) {
         case .shown:
-            break
+            if instructedReplyJob?.id == jobID {
+                instructedReplyJob?.firstVisibleAt = currentTime()
+            }
         case .fallBack:
             completeInstructedReply(jobID: jobID, text: text, alternate: alternate, showsFlipLabel: true, client: client)
             return true
@@ -6509,6 +6520,7 @@ final class GhostInputController: IMKInputController {
         }
 
         recordInstructedReplyStage("inserted")
+        reportInstructedReplyLatency(job: job)
         if !alreadyAttributed {
             attributeInsertedInstructedReply(job: job, text: text, bundle: bundle)
         }
@@ -6664,6 +6676,9 @@ final class GhostInputController: IMKInputController {
         /// Hold mode: when the held Space last repeated. Repeats stopping
         /// means it was let go (key ups never reach an input method).
         var lastSpaceRepeatUptime: TimeInterval?
+        /// When the writer let go of Space or pressed Return: the start of
+        /// the wait they feel.
+        var finishRequestedAt: Date?
         var finishing = false
         /// Set once the host stops reporting the marked line: never re-mark.
         var framesStopped = false
@@ -6840,6 +6855,7 @@ final class GhostInputController: IMKInputController {
     private func finishVoiceListening(_ client: IMKTextInput) {
         guard var listening = voiceListening, !listening.finishing else { return }
         listening.finishing = true
+        listening.finishRequestedAt = currentTime()
         let id = listening.id
         var frame: FeelFrame?
         if !listening.framesStopped {
@@ -6910,7 +6926,8 @@ final class GhostInputController: IMKInputController {
                 selection: listening.selection,
                 bundle: listening.bundleIdentifier,
                 client: client,
-                instructionIsSpoken: true
+                instructionIsSpoken: true,
+                requestedAt: listening.finishRequestedAt
             )
             return
         }
@@ -7257,6 +7274,21 @@ final class GhostInputController: IMKInputController {
         Task.detached(priority: .utility) {
             _ = await GhostBrainClient.recordInstructedReplyEvent(event)
         }
+    }
+
+    /// The `@@` speed scoreboard for one landed reply: send → first
+    /// character on screen, and send → landed. Numbers only.
+    private func reportInstructedReplyLatency(job: InstructedReplyJob) {
+        let landedAt = currentTime()
+        let sentAt = job.requestedAt ?? job.launchedAt
+        let milliseconds: (Date) -> Int = { max(0, Int(($0.timeIntervalSince(sentAt) * 1_000).rounded())) }
+        sendInstructedReplyEvent(.landed(
+            firstVisibleMilliseconds: milliseconds(job.firstVisibleAt ?? landedAt),
+            landedMilliseconds: milliseconds(landedAt),
+            spoken: job.isSpoken,
+            // Release to launch: transcript finishing plus the round trip.
+            voiceMilliseconds: job.isSpoken ? milliseconds(job.launchedAt) : nil
+        ))
     }
 
     private func reportInstructedReplyFailure(_ reason: InstructedReplyEvent.Reason, job: InstructedReplyJob?) {

@@ -73,6 +73,9 @@ struct InstructedReplyMenuFeedback: Equatable {
             showsFailureDot = false
             failureLineSeen = false
             return true
+        case .landed:
+            // The speed scoreboard only; nothing changes in the menu bar.
+            return false
         case .failed:
             guard let reason = event.reason else { return false }
             failureLine = Self.failureLine(

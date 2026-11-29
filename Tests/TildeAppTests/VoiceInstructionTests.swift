@@ -765,3 +765,39 @@ struct LevelBarsMotionTests {
         #expect(VoiceSpectrum.level(tone(440), sampleRate: 16_000).rms > 0.2)
     }
 }
+
+@Suite("@@ speed scoreboard")
+struct InstructedReplySpeedScoreboardTests {
+    @Test("A landed line carries only timings and the spoken flag, and is valid only in order")
+    func landedEvent() throws {
+        let typed = InstructedReplyEvent.landed(firstVisibleMilliseconds: 900, landedMilliseconds: 1_500, spoken: false, voiceMilliseconds: 200)
+        #expect(typed.isValid)
+        #expect(typed.voiceMilliseconds == nil)
+        let spoken = InstructedReplyEvent.landed(firstVisibleMilliseconds: 1_100, landedMilliseconds: 1_700, spoken: true, voiceMilliseconds: 180)
+        #expect(spoken.isValid)
+        let decoded = try JSONDecoder().decode(InstructedReplyEvent.self, from: JSONEncoder().encode(spoken))
+        #expect(decoded == spoken)
+        #expect(!InstructedReplyEvent(kind: .landed, firstVisibleMilliseconds: 900, landedMilliseconds: 800, spoken: false).isValid)
+        #expect(!InstructedReplyEvent(kind: .landed, reason: .timeout, firstVisibleMilliseconds: 1, landedMilliseconds: 2, spoken: false).isValid)
+        #expect(!InstructedReplyEvent(kind: .sent, firstVisibleMilliseconds: 1, landedMilliseconds: 2, spoken: false).isValid)
+        #expect(!InstructedReplyEvent(kind: .failed, reason: .timeout, firstVisibleMilliseconds: 1).isValid)
+    }
+
+    @Test("Every scoreboard field survives the diagnostics redactor as a number or fixed token")
+    func scoreboardFieldsAreLogSafe() {
+        for key in ["firstVisibleMilliseconds", "landedMilliseconds", "voiceMilliseconds", "sceneMilliseconds",
+                    "prepMilliseconds", "memoryMilliseconds", "promptBuildMilliseconds", "clientMilliseconds",
+                    "sessionMilliseconds", "cloudMilliseconds", "cleanMilliseconds", "providerMilliseconds",
+                    "postMilliseconds", "promptChars", "outputChars", "memories", "startMilliseconds",
+                    "listenedMilliseconds", "finishMilliseconds", "transcriptChars", "loadMilliseconds",
+                    "livePasses", "livePassMaxMilliseconds", "livePassAverageMilliseconds",
+                    "finalPassMilliseconds", "windows", "audioMilliseconds"] {
+            #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: key, value: "1234") == "\(key)=1234")
+            #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: key, value: "hello") != "\(key)=hello")
+        }
+        for kind in ["warm", "standby", "fresh"] {
+            #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "sessionKind", value: kind) == "sessionKind=\(kind)")
+        }
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "spoken", value: "true") == "spoken=true")
+    }
+}

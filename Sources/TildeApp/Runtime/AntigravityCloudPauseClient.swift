@@ -253,6 +253,11 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
     }
 
     private let modelId: String
+    /// This turn's session: how long getting it took and which kind it was
+    /// (`warm` reused, `standby` pre-primed, `fresh` new). Reset per turn;
+    /// reported on `cloud-pause-timing` and the `@@` speed scoreboard.
+    private var turnSessionMilliseconds: Int?
+    private var turnSessionKind: String?
     private let transport: any CodexProcessTransport
     private let executablePathProvider: @Sendable () -> String?
     private let isEnabledProvider: @Sendable () -> Bool
@@ -470,6 +475,8 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
         var didRetryCrash = false
         var didRetrySessionError = false
         var rotatedThread = false
+        turnSessionMilliseconds = nil
+        turnSessionKind = nil
 
         while true {
             if Task.isCancelled || abortedGenerations.contains(generation) {
@@ -576,6 +583,7 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
                 acpSessionId = reusable.acpSessionId
                 priorTurnsOnSession = reusable.turnsUsed
                 rotatedThread = false
+                turnSessionKind = "warm"
             } else {
                 if let oldWarm = activeWarmSession {
                     activeWarmSession = nil
@@ -620,6 +628,7 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
                     // so total turns never exceed `warmSessionMaxTurns` (8).
                     priorTurnsOnSession = 1
                     rotatedThread = true
+                    turnSessionKind = "standby"
                 } else {
                     if sessionsStartedOnProcess >= maxSessionsPerProcess {
                         await closeWarmAndStandbySessions()
@@ -645,6 +654,7 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
                         )
                         priorTurnsOnSession = 0
                         rotatedThread = true
+                        turnSessionKind = "fresh"
                     } catch ClientError.timeout {
                         consecutiveSessionStartTimeouts += 1
                         if consecutiveSessionStartTimeouts >= Self.defaultMaxConsecutiveSessionStartTimeouts {
@@ -743,6 +753,7 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
                 }
             }
 
+            turnSessionMilliseconds = Int((nowNanoseconds() &- startedAtNanos) / 1_000_000)
             if Task.isCancelled || abortedGenerations.contains(generation) {
                 await sendBestEffortSessionClose(acpSessionId: acpSessionId)
                 await recycleProcessIfSessionLimitReached()
@@ -2004,15 +2015,21 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
 
         // Privacy-safe diagnostics only: numeric timings, fixed outcome enum,
         // and boolean thread rotation flag. Never log prompts or completions.
-        diagnostics.record(
-            "cloud-pause-timing",
-            metadata: [
-                "firstTokenMilliseconds": firstTokenMs.map(String.init) ?? "none",
-                "totalMilliseconds": String(totalMs),
-                "outcome": outcome.rawValue,
-                "rotatedThread": rotatedThread ? "true" : "false",
-            ]
-        )
+        var metadata = [
+            "firstTokenMilliseconds": firstTokenMs.map(String.init) ?? "none",
+            "totalMilliseconds": String(totalMs),
+            "outcome": outcome.rawValue,
+            "rotatedThread": rotatedThread ? "true" : "false",
+        ]
+        if let turnSessionMilliseconds {
+            metadata["sessionMilliseconds"] = String(turnSessionMilliseconds)
+            InstructedReplyTimingTrace.current?.set("sessionMilliseconds", milliseconds: turnSessionMilliseconds)
+        }
+        if let turnSessionKind {
+            metadata["sessionKind"] = turnSessionKind
+            InstructedReplyTimingTrace.current?.set("sessionKind", token: turnSessionKind)
+        }
+        diagnostics.record("cloud-pause-timing", metadata: metadata)
 
         return CloudPauseResult(
             text: text,

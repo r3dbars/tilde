@@ -460,6 +460,9 @@ public struct InstructedReplyEvent: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case sent
         case failed
+        /// A reply landed in the field: carries only how long the writer
+        /// waited (the speed scoreboard). No text, ever.
+        case landed
     }
 
     public enum Reason: String, Codable, Sendable {
@@ -478,24 +481,73 @@ public struct InstructedReplyEvent: Codable, Equatable, Sendable {
     /// `.failed` only (optional): how long the writer waited, in
     /// 0...`maximumElapsedMilliseconds`.
     public let elapsedMilliseconds: Int?
+    /// `.landed` only: from the writer's send (Return, or letting go of a
+    /// held Space) to the first character of the reply on screen.
+    public let firstVisibleMilliseconds: Int?
+    /// `.landed` only: from the send to the reply landing as real text.
+    public let landedMilliseconds: Int?
+    /// `.landed` only: whether the instruction was spoken.
+    public let spoken: Bool?
+    /// `.landed`, spoken only: from letting go of Space (or Return) to the
+    /// transcript arriving and the reply starting — what the voice step
+    /// adds. `landedMilliseconds` already runs from that same release.
+    public let voiceMilliseconds: Int?
 
-    public init(kind: Kind, reason: Reason? = nil, elapsedMilliseconds: Int? = nil) {
+    public init(
+        kind: Kind,
+        reason: Reason? = nil,
+        elapsedMilliseconds: Int? = nil,
+        firstVisibleMilliseconds: Int? = nil,
+        landedMilliseconds: Int? = nil,
+        spoken: Bool? = nil,
+        voiceMilliseconds: Int? = nil
+    ) {
+        let clamp: (Int) -> Int = { min(max(0, $0), Self.maximumElapsedMilliseconds) }
         self.kind = kind
         self.reason = reason
-        self.elapsedMilliseconds = elapsedMilliseconds.map {
-            min(max(0, $0), Self.maximumElapsedMilliseconds)
-        }
+        self.elapsedMilliseconds = elapsedMilliseconds.map(clamp)
+        self.firstVisibleMilliseconds = firstVisibleMilliseconds.map(clamp)
+        self.landedMilliseconds = landedMilliseconds.map(clamp)
+        self.spoken = spoken
+        self.voiceMilliseconds = voiceMilliseconds.map(clamp)
+    }
+
+    /// The speed scoreboard line for one landed reply.
+    public static func landed(
+        firstVisibleMilliseconds: Int,
+        landedMilliseconds: Int,
+        spoken: Bool,
+        voiceMilliseconds: Int? = nil
+    ) -> Self {
+        Self(
+            kind: .landed,
+            firstVisibleMilliseconds: firstVisibleMilliseconds,
+            landedMilliseconds: max(firstVisibleMilliseconds, landedMilliseconds),
+            spoken: spoken,
+            voiceMilliseconds: spoken ? voiceMilliseconds.map { min($0, firstVisibleMilliseconds) } : nil
+        )
     }
 
     /// Wire validity: `.sent` carries neither a reason nor a duration;
     /// `.failed` carries a reason and, optionally, a duration within
     /// 0...`maximumElapsedMilliseconds`.
     public var isValid: Bool {
+        let timed = firstVisibleMilliseconds != nil || landedMilliseconds != nil || spoken != nil
+            || voiceMilliseconds != nil
         switch kind {
         case .sent:
-            return reason == nil && elapsedMilliseconds == nil
+            return reason == nil && elapsedMilliseconds == nil && !timed
+        case .landed:
+            guard reason == nil, elapsedMilliseconds == nil, let spoken,
+                  let firstVisibleMilliseconds, let landedMilliseconds else { return false }
+            if let voiceMilliseconds {
+                guard spoken, voiceMilliseconds >= 0, voiceMilliseconds <= firstVisibleMilliseconds else { return false }
+            }
+            return firstVisibleMilliseconds >= 0
+                && firstVisibleMilliseconds <= landedMilliseconds
+                && landedMilliseconds <= Self.maximumElapsedMilliseconds
         case .failed:
-            guard reason != nil else { return false }
+            guard !timed, reason != nil else { return false }
             guard let elapsedMilliseconds else { return true }
             return elapsedMilliseconds >= 0 && elapsedMilliseconds <= Self.maximumElapsedMilliseconds
         }
