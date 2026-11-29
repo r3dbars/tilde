@@ -5493,44 +5493,27 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
-    @Test("Calm hosts show only the armed hint, once `@@ ` is typed and after the calm delay, and skip the runway")
+    @Test("Calm hosts keep a hint marked from `@@` to Return, so the page never sees Return before the input method")
     func calmHostHint() async throws {
         try await withCloudPause {
-            let feel = ManualSleepClock()
-            let h = makeHarness(text: "", bundle: "com.google.Chrome", feelClock: feel)
+            let h = makeHarness(text: "", bundle: "com.google.Chrome")
+            let armed = InstructedReplyFeel.armedHintFrame(host: .calm, cloudPauseEnabled: true).text
+            let rest = InstructedReplyFeel.runwayRestFrame(host: .calm).text
             type("@@", h)
-            #expect(h.client.markedText.isEmpty)
-            #expect(h.controller.instructedReplyHintTextForTesting == nil)
-            type(" ", h)
-            // Nothing is marked right after the key (the calm cadence).
-            #expect(h.client.markedText.isEmpty)
-            await feel.waitForSleeps(count: 1)
-            readopt()
-            #expect(feel.fireNext() == ServedConfiguration.interaction.calmRevealDelays.postSpaceNanoseconds)
-            let calmHint = InstructedReplyFeel.armedHintFrame(host: .calm, cloudPauseEnabled: true).text
-            await eventually("calm hint") { h.client.markedText == calmHint }
-            // Calm hosts always get an underline of our own.
+            // Marked synchronously with the key, not after a calm delay.
+            #expect(h.client.markedText == armed)
             #expect(h.client.lastSetMarkedTextAttributes?[.underlineStyle] != nil)
-            type("t", h)
-            #expect(h.client.markedText.isEmpty)
-            #expect(h.client.text == "@@ t")
-            type("ell", h)
-            #expect(h.client.markedText.isEmpty)
-            #expect(h.controller.instructedReplyHintTextForTesting == nil)
-        }
-
-        // A key before the calm delay ends cancels the hint without touching the host.
-        try await withCloudPause {
-            let feel = ManualSleepClock()
-            let h = makeHarness(text: "", bundle: "com.google.Chrome", feelClock: feel)
-            type("@@ ", h)
-            let marksBefore = h.client.setMarkedTextCalls.count
-            type("t", h)
-            feel.fireAll()
-            for _ in 0..<20 { await Task.yield() }
-            #expect(h.client.setMarkedTextCalls.count == marksBefore)
-            #expect(h.client.markedText.isEmpty)
-            #expect(h.client.text == "@@ t")
+            type(" ", h)
+            #expect(h.client.markedText == armed)
+            type("tell her", h)
+            #expect(h.client.markedText == rest)
+            #expect(h.client.text == "@@ tell her" + rest)
+            // Nothing the writer typed was ever committed with a hint in it.
+            #expect(!h.client.insertTextCalls.contains { Self.hasAnimationArtifact($0) })
+            // Return arrives while the composition exists: it starts the job.
+            #expect(h.controller.handle(returnKey, client: h.client))
+            #expect(h.controller.isInstructedReplyWritingForTesting)
+            #expect(h.client.markedText == InstructedReplyFeel.warpFrames(host: .calm)[0].text)
         }
     }
 
@@ -5774,6 +5757,36 @@ struct GhostInputControllerInstructedReplyTests {
             gate.release(with: defaultSuccessResponse(replyID: replyID))
             #expect(await waitUntilDone(h) == "inserted")
             #expect(h.cues() == [.launch, .wait, .arrive])
+        }
+    }
+
+    @Test("While the flip label is up, ↑ and ↓ flip the takes; without it the arrows stay the host's")
+    func arrowKeysFlipWhileLabelIsUp() async throws {
+        let primary = "Thursday works, but I'll be a bit late!"
+        let alternate = "Thursday's fine, I'll just be a little late."
+        let twoTakes: @Sendable (String) -> GhostBrainResponse = { id in
+            Self.stamped(GhostBrainResponse.suggestion(primary, register: .chat, source: .cloudPause, alternates: [alternate])
+                .stamped(opportunityID: id, reason: .shown, generated: true))
+        }
+        let down = key("", keyCode: 125, modifiers: [.function, .numericPad])
+        let up = key("", keyCode: 126, modifiers: [.function, .numericPad])
+        try await withCloudPause {
+            let h = makeHarness(reply: twoTakes)
+            #expect(h.controller.handle(returnKey, client: h.client))
+            _ = await h.stages.waitFor { $0 == "flip-label" }
+            readopt()
+            #expect(h.controller.handle(down, client: h.client))
+            #expect(h.client.insertTextCalls.last == alternate)
+            #expect(h.controller.freshInstructedReplyTakeForTesting == alternate)
+            #expect(h.controller.handle(up, client: h.client))
+            #expect(h.controller.freshInstructedReplyTakeForTesting == primary)
+            #expect(h.client.text == "Hey Maya, " + primary
+                + InstructedReplyFeel.flipLabel(index: 0, count: 2, justFlipped: true, host: .native).text)
+            // A typed key takes the label down; arrows are caret keys again.
+            #expect(h.controller.handle(key("!", keyCode: 18), client: h.client))
+            let insertsBefore = h.client.insertTextCalls.count
+            #expect(!h.controller.handle(down, client: h.client))
+            #expect(h.client.insertTextCalls.count == insertsBefore)
         }
     }
 

@@ -895,7 +895,13 @@ final class GhostInputController: IMKInputController {
         let chordModifiers = event.modifierFlags
             .intersection(.deviceIndependentFlagsMask)
             .intersection([.shift, .option, .command, .control, .function])
-        let isFlipChord = event.keyCode == 48 && chordModifiers == [.option]
+        // ⌥Tab flips a fresh reply's takes; while the `1/2 ⇅` label is up,
+        // plain ↑/↓ flip too (arrow keys always carry `.function`). Without
+        // the label, arrows stay the host's caret keys.
+        let isArrowFlip = (event.keyCode == 126 || event.keyCode == 125)
+            && chordModifiers.subtracting(.function).isEmpty
+            && (instructedReplyFlipLabel != nil || pendingInstructedReplyFlip != nil)
+        let isFlipChord = (event.keyCode == 48 && chordModifiers == [.option]) || isArrowFlip
         if isFlipChord, pendingInstructedReplyFlip != nil {
             // The last flip is still settling on a calm host.
             return true
@@ -1251,7 +1257,15 @@ final class GhostInputController: IMKInputController {
                 observation: insertionObservation
             )
             if let hintPlan {
-                showInstructedReplyHint(hintPlan, frames: instructedReplyHintFrames(for: hintPlan), client: client)
+                // Marked right after the typed key on every host: on calm
+                // hosts the composition must already exist when Return
+                // arrives, or the page sees Return first.
+                showInstructedReplyHint(
+                    hintPlan,
+                    frames: instructedReplyHintFrames(for: hintPlan),
+                    client: client,
+                    delaysOnCalmHost: false
+                )
             }
             return true
         }
@@ -6549,15 +6563,16 @@ final class GhostInputController: IMKInputController {
         }
         guard Self.pendingInstructedReplyCommandSuffix(commandText) == commandText else { return nil }
         let instruction = String(commandText.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-        let calm = usesCalmReveal(for: bundle)
         let kind: InstructedReplyHint.Kind
         if instruction.isEmpty {
-            // Calm hosts get one hint per command, once `@@ ` is complete.
-            if calm, commandText.last != " " { return nil }
             kind = ServedConfiguration.cloudPauseEnabled ? .armed : .needsCloudPause
         } else {
-            // The live runway re-marks after every key; calm hosts skip it.
-            guard ServedConfiguration.cloudPauseEnabled, !calm else { return nil }
+            // The live runway re-marks after every key. Calm (Chromium /
+            // Electron) hosts need it most: they hand a key to the page
+            // BEFORE the input method unless a composition is already
+            // marked, so without the runway a chat composer sends the
+            // literal command on Return before Tilde can swallow it.
+            guard ServedConfiguration.cloudPauseEnabled else { return nil }
             kind = .runway
         }
         return InstructedReplyHintPlan(
