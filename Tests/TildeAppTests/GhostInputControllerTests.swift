@@ -1193,7 +1193,15 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
             return
         }
         applyMarkedText(marked, selectionRange: selectionRange, replacementRange: replacementRange)
+        // Like IMKit, the host can deliver the next key while a synchronous
+        // `setMarkedText` call is still in flight.
+        if let hook = duringSetMarkedTextHook {
+            duringSetMarkedTextHook = nil
+            hook(self, marked)
+        }
     }
+    /// One-shot hook run inside `setMarkedText`, after the mark applies.
+    var duringSetMarkedTextHook: ((FakeIMKTextInputClient, String) -> Void)?
 
     private func applyMarkedText(_ marked: String, selectionRange: NSRange, replacementRange: NSRange) {
         guard let current = text else {
@@ -5551,6 +5559,32 @@ struct GhostInputControllerInstructedReplyTests {
         #expect(!GhostInputController.caretMatchesOverlay(reported: 4, expected: 10, lowerBound: 5, overlayLength: 4, calm: true))
         #expect(!GhostInputController.caretMatchesOverlay(reported: 15, expected: 10, lowerBound: 5, overlayLength: 4, calm: true))
         #expect(!GhostInputController.caretMatchesOverlay(reported: NSNotFound, expected: 10, lowerBound: 5, overlayLength: 4, calm: true))
+    }
+
+    @Test("A key IMKit delivers while a pulse frame is being marked never loses the command")
+    func reentrantKeyDuringPulseKeepsRunway() async throws {
+        try await withCloudPause {
+            let feel = ManualSleepClock()
+            let h = makeHarness(text: "", feelClock: feel)
+            let rest = InstructedReplyFeel.runwayRestFrame(host: .native).text
+            type("@@ tell", h)
+            type(" ", h)
+            // The space's later pulse frame is marked by a timer; the next key
+            // arrives while that synchronous mark is in flight.
+            h.client.duringSetMarkedTextHook = { [controller = h.controller] client, _ in
+                _ = controller.handle(self.key("h", keyCode: 4), client: client)
+            }
+            await feel.waitForSleeps(count: 1)
+            readopt()
+            #expect(feel.fireNext() != nil)
+            await eventually("reentrant key handled") { h.client.text?.hasPrefix("@@ tell h") == true }
+            feel.fireAll()
+            for _ in 0..<20 { await Task.yield() }
+            type("er", h)
+            #expect(h.client.markedText == rest)
+            #expect(h.client.text == "@@ tell her" + rest)
+            #expect(h.controller.instructedReplyHintTextForTesting == rest)
+        }
     }
 
     @Test("Calm hosts schedule no ghost request while the instruction is typed, but ordinary typing still does")

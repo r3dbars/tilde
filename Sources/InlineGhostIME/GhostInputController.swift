@@ -5672,15 +5672,19 @@ final class GhostInputController: IMKInputController {
             guard marked.location != NSNotFound, marked.length > 0 else { return .fallBack }
         }
         let frame = reveal.frames[index]
+        // State first (see `markInstructedReplyHintFrame`): a key delivered
+        // during the synchronous call may restore or land this job, and a
+        // stale write-back afterwards would resurrect it.
+        reveal.index = index
+        job.reveal = reveal
+        job.spinnerFrame = frame.text
+        instructedReplyJob = job
         client.setMarkedText(
             FeelMarkedText.attributedString(frame, base: job.style, calm: job.isCalmHost),
             selectionRange: NSRange(location: frame.text.utf16.count, length: 0),
             replacementRange: Self.unset
         )
-        reveal.index = index
-        job.reveal = reveal
-        job.spinnerFrame = frame.text
-        instructedReplyJob = job
+        guard instructedReplyJob?.id == jobID, instructedReplyJob?.reveal != nil else { return .aborted }
         playFeel(frame)
         return .shown
     }
@@ -6785,13 +6789,18 @@ final class GhostInputController: IMKInputController {
                 guard marked.location != NSNotFound, marked.length > 0 else { return false }
             }
         }
+        // State first: `setMarkedText` is a synchronous call into the host,
+        // and IMKit can deliver the writer's next key while it is in flight.
+        // Writing a stale copy back afterwards would resurrect a hint that
+        // key already replaced and lose the command for the rest of the line.
+        hint.frameText = frame.text
+        instructedReplyHint = hint
         client.setMarkedText(
             FeelMarkedText.attributedString(frame, base: hint.style, calm: hint.isCalmHost),
             selectionRange: NSRange(location: 0, length: 0),
             replacementRange: Self.unset
         )
-        hint.frameText = frame.text
-        instructedReplyHint = hint
+        guard instructedReplyHint?.id == hintID else { return false }
         playFeel(frame)
         return true
     }
@@ -7110,12 +7119,6 @@ final class GhostInputController: IMKInputController {
             justFlipped: justFlipped,
             host: host
         )
-        client.setMarkedText(
-            FeelMarkedText.attributedString(frame, base: style, calm: calm),
-            selectionRange: NSRange(location: 0, length: 0),
-            replacementRange: Self.unset
-        )
-        playFeel(frame)
         let labelID = UUID()
         var label = InstructedReplyFlipLabel(
             id: labelID,
@@ -7152,7 +7155,16 @@ final class GhostInputController: IMKInputController {
             guard !Task.isCancelled, let self, self.instructedReplyFlipLabel?.id == labelID else { return }
             self.clearInstructedReplyFlipLabel(self.activeClient())
         }
+        // Stored before the synchronous mark, so a key IMKit delivers while
+        // it is in flight sees the label and takes it down.
         instructedReplyFlipLabel = label
+        client.setMarkedText(
+            FeelMarkedText.attributedString(frame, base: style, calm: calm),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        guard instructedReplyFlipLabel?.id == labelID else { return }
+        playFeel(frame)
         installClickMonitorIfNeeded(bundle: fresh.bundleIdentifier)
         recordInstructedReplyStage(justFlipped ? "flip-label-flipped" : "flip-label")
     }
@@ -7165,13 +7177,13 @@ final class GhostInputController: IMKInputController {
               (client.bundleIdentifier() ?? "") == label.bundleIdentifier else { return }
         let marked = client.markedRange()
         guard marked.location != NSNotFound, marked.length > 0 else { return }
+        label.text = frame.text
+        instructedReplyFlipLabel = label
         client.setMarkedText(
             FeelMarkedText.attributedString(frame, base: label.style, calm: label.isCalmHost),
             selectionRange: NSRange(location: 0, length: 0),
             replacementRange: Self.unset
         )
-        label.text = frame.text
-        instructedReplyFlipLabel = label
     }
 
     private func clearInstructedReplyFlipLabel(_ client: IMKTextInput?) {
