@@ -95,6 +95,8 @@ TIMING_FIELDS = (
     "cleanMilliseconds",
     "providerMilliseconds",
     "takeOneMilliseconds",
+    "promptSentMilliseconds",
+    "lastTokenMilliseconds",
     "postMilliseconds",
     # voice-timing / voice-transcribe-timing: Talk to @@.
     "startMilliseconds",

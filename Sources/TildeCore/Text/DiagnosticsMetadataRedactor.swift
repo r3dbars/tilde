@@ -163,6 +163,7 @@ public enum DiagnosticsMetadataRedactor {
              "sceneMilliseconds", "prepMilliseconds", "providerMilliseconds", "postMilliseconds",
              "memoryMilliseconds", "promptBuildMilliseconds", "clientMilliseconds",
              "cloudMilliseconds", "cleanMilliseconds", "sessionMilliseconds", "takeOneMilliseconds",
+             "promptSentMilliseconds", "lastTokenMilliseconds",
              "memories", "promptChars", "outputChars",
              // `voice-timing` / `voice-transcribe-timing` (Talk to `@@`): mic
              // start, talk length, final transcript after release, model load,

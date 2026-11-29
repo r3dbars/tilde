@@ -263,6 +263,10 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
     /// Whether this turn finished on the reply's end marker instead of the
     /// CLI's own (slower) "turn done".
     private var turnEndedAtMarker = false
+    /// When this turn's prompt went out and its last chunk arrived, to tell
+    /// app-side queueing from CLI and network time.
+    private var turnPromptSentNanos: UInt64?
+    private var turnLastChunkNanos: UInt64?
     /// Per-turn text observers, by generation, so a superseded turn never
     /// receives a newer turn's observer.
     private var textObservers: [UInt64: @Sendable (String) -> Void] = [:]
@@ -505,6 +509,8 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
         turnSessionMilliseconds = nil
         turnSessionKind = nil
         turnEndedAtMarker = false
+        turnPromptSentNanos = nil
+        turnLastChunkNanos = nil
 
         while true {
             if Task.isCancelled || abortedGenerations.contains(generation) {
@@ -1543,6 +1549,7 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
 
         do {
             try await activeProcess.sendLine(encoded)
+            turnPromptSentNanos = nowNanoseconds()
         } catch {
             if let early = earlyTurnOutcomes.removeValue(forKey: generation) {
                 await finalizeTurnCloseIfNeeded(outcome: early, acpSessionId: acpSessionId)
@@ -1874,6 +1881,7 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
         }
         turn.streamedText += text
         activeTurn = turn
+        turnLastChunkNanos = nowNanoseconds()
         turn.onText?(turn.streamedText)
         if let body = Self.bodyBeforeReplyEndMarker(turn.streamedText) {
             endTurnAtMarker(turn, body: body)
@@ -2088,6 +2096,9 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
             InstructedReplyTimingTrace.current?.set("sessionMilliseconds", milliseconds: turnSessionMilliseconds)
         }
         metadata["endedAtMarker"] = turnEndedAtMarker ? "true" : "false"
+        let sinceStart: (UInt64) -> String = { String(Int(($0 &- startedAtNanos) / 1_000_000)) }
+        if let turnPromptSentNanos { metadata["promptSentMilliseconds"] = sinceStart(turnPromptSentNanos) }
+        if let turnLastChunkNanos { metadata["lastTokenMilliseconds"] = sinceStart(turnLastChunkNanos) }
         if let turnSessionKind {
             metadata["sessionKind"] = turnSessionKind
             InstructedReplyTimingTrace.current?.set("sessionKind", token: turnSessionKind)
