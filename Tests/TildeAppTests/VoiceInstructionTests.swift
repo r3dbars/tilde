@@ -544,6 +544,94 @@ struct VoiceInstructionTests {
         #expect(sent.instruction?.contains("maya@example.com") == false)
     }
 
+    // MARK: - Written ahead
+
+    /// The request the keyboard builds from a terminal transcript line
+    /// (`endVoiceListening` → `launchInstructedReply`), mirrored here.
+    private func keyboardRequest(for line: GhostBrainResponse, draft: String, field: String?) -> GhostBrainRequest {
+        let transcript = line.suggestion!.trimmingCharacters(in: .whitespacesAndNewlines)
+        let instruction = VoiceInstructionPolicy.boundedTranscript(transcript)
+        let replyID = UUID().uuidString
+        let fitted = GhostBrainRequest.fittedInstructedReplyDraft(
+            draft, instruction: instruction, app: app, fieldSessionIdentifier: field,
+            opportunityID: replyID, refineText: nil, streamResponses: true, instructionIsSpoken: true
+        )
+        return GhostBrainRequest(
+            context: fitted, app: app, fieldSessionIdentifier: field, opportunityID: replyID,
+            requestKind: .instructedReply, instruction: instruction, refineText: nil,
+            streamResponses: true, instructionIsSpoken: true
+        )
+    }
+
+    @Test("Written ahead: a listen may carry the reply's draft and field; the app's request matches the keyboard's exactly")
+    func writtenAheadRequestMatchesKeyboard() throws {
+        let field = UUID().uuidString
+        let command = VoiceInstructionCommand(action: .listen, sessionID: session, replyDraft: "Hey Maya, ", fieldSessionIdentifier: field)
+        #expect(command.isValid)
+        let listen = GhostBrainRequest(voiceInstruction: command, app: app)
+        #expect(GhostBrainServerHost.parseWireRequest(try JSONEncoder().encode(listen)) == .voiceInstruction(command, app: app))
+        // Finish carries neither; a field without a draft, a bad field, or
+        // an oversized draft is malformed.
+        #expect(VoiceInstructionCommand(action: .finish, sessionID: session, replyDraft: "x").replyDraft == nil)
+        let base: [String: Any] = ["v": 1, "context": "", "app": app, "streamResponses": true]
+        for bad: [String: Any] in [
+            ["action": "listen", "sessionID": session, "fieldSessionIdentifier": field],
+            ["action": "listen", "sessionID": session, "replyDraft": "hi", "fieldSessionIdentifier": "nope"],
+            ["action": "listen", "sessionID": session, "replyDraft": String(repeating: "d", count: 3_001)],
+            ["action": "finish", "sessionID": session, "replyDraft": "hi"],
+        ] {
+            var object = base
+            object["voiceInstruction"] = bad
+            if bad["action"] as? String == "finish" {
+                object.removeValue(forKey: "app")
+                object.removeValue(forKey: "streamResponses")
+            }
+            #expect(try wire(object) == nil)
+        }
+
+        for (draft, said) in [("Hey Maya, ", "  tell her thursday works  "),
+                              ("", "say yes"),
+                              (String(repeating: "long draft ", count: 300), String(repeating: "and then ", count: 600))] {
+            let line = GhostBrainResponse.voiceTranscript(said, elapsedMilliseconds: 2_000)
+            let command = VoiceInstructionCommand(action: .listen, sessionID: session, replyDraft: draft, fieldSessionIdentifier: field)
+            let ahead = try #require(GhostBrainServerHost.spokenReplyRequest(for: line, command: command, app: app))
+            #expect(ahead.speculative == true)
+            #expect(ahead.hasValidInstructionForKind)
+            let real = keyboardRequest(for: line, draft: draft, field: field)
+            #expect(InstructedReplySpeculations.key(for: ahead) == InstructedReplySpeculations.key(for: real))
+        }
+        // No draft (a steering follow-up) or no transcript: nothing to write.
+        let line = GhostBrainResponse.voiceTranscript("say yes", elapsedMilliseconds: 1)
+        #expect(GhostBrainServerHost.spokenReplyRequest(for: line, command: VoiceInstructionCommand(action: .listen, sessionID: session), app: app) == nil)
+        #expect(GhostBrainServerHost.spokenReplyRequest(for: .voiceStopped(.noSpeech), command: command, app: app) == nil)
+    }
+
+    @Test("Written ahead: the transcript starts the reply before the keyboard asks, and its request is served from it with one cloud turn")
+    func writtenAheadServesRealRequest() async throws {
+        let calls = CallCounter()
+        let host = makeHost(cloudPauseProvider: { _ in
+            calls.increment()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            return CloudPauseProviderResponse(text: "Thursday works for me.")
+        })
+        let field = UUID().uuidString
+        let command = VoiceInstructionCommand(action: .listen, sessionID: session, replyDraft: "Hey Maya, ", fieldSessionIdentifier: field)
+        let line = GhostBrainResponse.voiceTranscript("tell her thursday works", elapsedMilliseconds: 2_000)
+        host.writeAheadSpokenReply(line, command: command, app: app)
+        // The keyboard's request arrives after its round trip.
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let response = await host.handleInstructedReply(keyboardRequest(for: line, draft: "Hey Maya, ", field: field))
+        #expect(response.outcome == .suggestion)
+        #expect(response.suggestion?.contains("Thursday") == true)
+        #expect(calls.value == 1)
+
+        // A cancelled listen drops what it wrote ahead.
+        host.writeAheadSpokenReplyWhileHolding("tell her friday", command: command, app: app)
+        #expect(host.instructedReplySpeculations.startsBeforeTake == 1)
+        host.writeAheadSpokenReply(.voiceStopped(.failed), command: command, app: app)
+        #expect(host.instructedReplySpeculations.startsBeforeTake == 0)
+    }
+
     // MARK: - Prompt
 
     @Test("The prompt tells the model a spoken instruction is a brain dump, and allows its length")
@@ -829,6 +917,13 @@ struct ParakeetTests {
         let range = try #require(data.range(of: Data("data".utf8)))
         return data[(range.upperBound + 4)...].withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
     }
+}
+
+private final class CallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.withLock { count += 1 } }
+    var value: Int { lock.withLock { count } }
 }
 
 private final class RequestLog: @unchecked Sendable {

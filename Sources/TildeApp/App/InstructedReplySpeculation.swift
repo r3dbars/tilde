@@ -52,6 +52,11 @@ final class InstructedReplySpeculations: @unchecked Sendable {
     private var latest: Entry?
     private var startsSinceLastTake = 0
 
+    /// How many speculations started since the last real request.
+    var startsBeforeTake: Int {
+        lock.withLock { startsSinceLastTake }
+    }
+
     /// Whether another speculation may start before the next real request.
     var canStart: Bool {
         lock.withLock { startsSinceLastTake < Self.maximumStartsPerReply }

@@ -6586,6 +6586,10 @@ struct GhostInputControllerInstructedReplyTests {
             #expect(h.controller.isVoiceListeningForTesting)
             #expect(h.stages.stages.contains("listening-hold"))
             #expect(h.client.markedText == InstructedReplyFeel.listeningStartFrame(host: .native, mode: .hold).text)
+            // The listen carries the reply's draft and field, so the app can
+            // start writing it the moment the transcript is final.
+            #expect(h.controller.voiceListenRequestForTesting?.replyDraft == "Hey Maya, ")
+            #expect(h.controller.voiceListenRequestForTesting?.fieldSessionIdentifier.map { UUID(uuidString: $0) != nil } == true)
             let sessionID = await voice.waitForListen()
             readoptVoice()
 

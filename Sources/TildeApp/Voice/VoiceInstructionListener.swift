@@ -150,6 +150,7 @@ enum VoiceInstructionListener {
         isDisconnected: @Sendable () -> Bool,
         record: @Sendable (_ stage: String) -> Void = { _ in },
         recordTiming: @Sendable (_ metadata: [String: String]) -> Void = { _ in },
+        onSettledRead: (@Sendable (String) -> Void)? = nil,
         maximumListeningMilliseconds: Int = VoiceInstructionPolicy.maximumListeningMilliseconds,
         pollNanoseconds: UInt64 = pollNanoseconds,
         sleep: @escaping @Sendable (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) },
@@ -169,6 +170,9 @@ enum VoiceInstructionListener {
         let loudest = LockedLevel()
         var bars = LevelBars()
         let transcriber = makeTranscriber()
+        if let onSettledRead, let settling = transcriber as? VoiceInstructionSettledReads {
+            settling.onSettledRead(onSettledRead)
+        }
         let startBeganAt = uptime()
         do {
             try await transcriber.start(

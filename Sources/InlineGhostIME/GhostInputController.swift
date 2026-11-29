@@ -386,6 +386,8 @@ final class GhostInputController: IMKInputController {
     var onInstructedReplySpeculationForTesting: ((InstructedReplyTestRequest) -> Void)?
     /// Test seam: waits out the typing pause before a typed speculation.
     var speculationSleepForTesting: (@Sendable (UInt64) async -> Void)?
+    /// The draft and field the last listen asked the app to write ahead.
+    var voiceListenRequestForTesting: (replyDraft: String?, fieldSessionIdentifier: String?)?
     /// Test seam: answers `@@` instructed-reply requests instead of the
     /// socket. `onPartial` takes the app's non-final lines (progress tokens)
     /// exactly as the socket client forwards them. Always `nil` in production.
@@ -6787,6 +6789,12 @@ final class GhostInputController: IMKInputController {
         installClickMonitorIfNeeded(bundle: bundle)
         recordInstructedReplyStage(mode == .hold ? "listening-hold" : "listening")
         let listen = voiceListenForTesting
+        // The draft the reply will carry, so the app can start writing it
+        // the moment the transcript is final. A steering follow-up of a
+        // fresh reply is sent differently: never written ahead.
+        let replyDraft: String? = freshInstructedReply == nil ? voiceListening?.draft : nil
+        let fieldSessionIdentifier = suggestionSessionIdentifier
+        voiceListenRequestForTesting = (replyDraft, fieldSessionIdentifier)
         let onPartial: @Sendable (GhostBrainResponse) -> Void = { [weak self] line in
             Task { @MainActor [weak self] in
                 self?.noteVoiceListening(line, id: id)
@@ -6800,6 +6808,8 @@ final class GhostInputController: IMKInputController {
                 response = await GhostBrainClient.listenForVoiceInstruction(
                     sessionID: id,
                     app: bundle,
+                    replyDraft: replyDraft,
+                    fieldSessionIdentifier: fieldSessionIdentifier,
                     onPartial: onPartial
                 )
             }

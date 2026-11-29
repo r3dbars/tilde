@@ -359,13 +359,35 @@ public struct VoiceInstructionCommand: Codable, Equatable, Sendable {
     public let action: Action
     /// Random UUID the keyboard minted for this listening session.
     public let sessionID: String
+    /// `.listen` only: the text before the `@@` exactly as the keyboard will
+    /// send it as the reply's draft once the transcript arrives. Present
+    /// (even empty) asks the app to start writing that same reply the
+    /// moment the transcript is final, so the keyboard's request is served
+    /// from it; absent means the keyboard will not ask for a plain reply
+    /// (a steering follow-up) and nothing is written ahead. Memory only.
+    public let replyDraft: String?
+    /// `.listen` with `replyDraft` only: the field the reply is for.
+    public let fieldSessionIdentifier: String?
 
-    public init(action: Action, sessionID: String) {
+    public init(
+        action: Action,
+        sessionID: String,
+        replyDraft: String? = nil,
+        fieldSessionIdentifier: String? = nil
+    ) {
         self.action = action
         self.sessionID = sessionID
+        self.replyDraft = action == .listen ? replyDraft : nil
+        self.fieldSessionIdentifier = action == .listen && replyDraft != nil ? fieldSessionIdentifier : nil
     }
 
-    public var isValid: Bool { UUID(uuidString: sessionID) != nil }
+    public var isValid: Bool {
+        guard UUID(uuidString: sessionID) != nil else { return false }
+        guard let replyDraft else { return fieldSessionIdentifier == nil }
+        return action == .listen
+            && replyDraft.count <= GhostBrainRequest.maximumContextCharacters
+            && (fieldSessionIdentifier.map { UUID(uuidString: $0) != nil } ?? true)
+    }
 }
 
 /// Fixed bounds for the `@@` voice option, shared by the app and the input

@@ -86,10 +86,17 @@ enum GhostBrainClient {
     static func listenForVoiceInstruction(
         sessionID: String,
         app: String,
+        replyDraft: String? = nil,
+        fieldSessionIdentifier: String? = nil,
         onPartial: @escaping @Sendable (GhostBrainResponse) -> Void
     ) async -> GhostBrainResponse {
         let request = GhostBrainRequest(
-            voiceInstruction: VoiceInstructionCommand(action: .listen, sessionID: sessionID),
+            voiceInstruction: VoiceInstructionCommand(
+                action: .listen,
+                sessionID: sessionID,
+                replyDraft: replyDraft,
+                fieldSessionIdentifier: fieldSessionIdentifier
+            ),
             app: app
         )
         return await send(

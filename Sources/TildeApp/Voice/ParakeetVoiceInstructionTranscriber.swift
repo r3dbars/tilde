@@ -10,7 +10,7 @@ import TildeCore
 /// than a window is cut at its quietest moment and the closed part is
 /// transcribed once. Audio is never written anywhere; `finish` and
 /// `cancel` drop it.
-final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @unchecked Sendable {
+final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, VoiceInstructionSettledReads, @unchecked Sendable {
     static let livePassNanoseconds: UInt64 = 350_000_000
     /// A window is closed once it holds this much audio…
     static let closeWindowSamples = 12 * ParakeetRecognizer.sampleRate
@@ -37,6 +37,8 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
     private var tapInstalled = false
     private var worker: Task<Void, Never>?
     private var onText: (@Sendable (String) -> Void)?
+    private var onSettled: (@Sendable (String) -> Void)?
+    private var lastSettledText: String?
     /// Numbers for `voice-transcribe-timing`, one line per session.
     private var loadMilliseconds: Int?
     private var livePasses = 0
@@ -99,6 +101,10 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
             await self?.runLivePasses()
         }
         lock.withLock { self.worker = worker }
+    }
+
+    func onSettledRead(_ handler: @escaping @Sendable (String) -> Void) {
+        lock.withLock { onSettled = handler }
     }
 
     /// Tests only: the live passes without a microphone; audio arrives
@@ -234,6 +240,7 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
                 me.live = read ?? ""
                 me.liveTextSampleCount = read == nil ? 0 : snapshot.samples.count
             }
+            reportSettledRead()
         }
     }
 
@@ -264,6 +271,24 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
             }
             return open
         }
+    }
+
+    /// Tells the settled-read handler when everything heard so far is read
+    /// and only quiet followed, once per distinct transcript.
+    private func reportSettledRead() {
+        let settled = lock.withLock { () -> (String, @Sendable (String) -> Void)? in
+            guard let onSettled,
+                  open.count <= ParakeetRecognizer.maximumSamples,
+                  liveTextSampleCount > 0,
+                  liveTextSampleCount == liveSampleCount,
+                  !live.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  ParakeetEndpoint.isSettled(open, covered: liveTextSampleCount) else { return nil }
+            let text = wholeText
+            guard text != lastSettledText else { return nil }
+            lastSettledText = text
+            return (text, onSettled)
+        }
+        if let (text, handler) = settled { handler(text) }
     }
 
     private func publish(_ change: (ParakeetVoiceInstructionTranscriber) -> Void) {
@@ -299,6 +324,8 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, @
         liveSampleCount = 0
         liveTextSampleCount = 0
         onText = nil
+        onSettled = nil
+        lastSettledText = nil
         return text
     }
 

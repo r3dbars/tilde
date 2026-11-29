@@ -597,6 +597,10 @@ final class GhostBrainServerHost: @unchecked Sendable {
                     var sendTimeout = timeval(tv_sec: 2, tv_usec: 0)
                     setsockopt(connection, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
                     let terminal = await self.handleVoiceListen(command, app: app, connection: connection)
+                    // Start the reply the keyboard is about to ask for before
+                    // handing it the transcript: its request is served from
+                    // this one instead of waiting on the round trip.
+                    self.writeAheadSpokenReply(terminal, command: command, app: app)
                     _ = self.writeStamped(terminal, to: connection)
                 }
                 return
@@ -2499,6 +2503,12 @@ final class GhostBrainServerHost: @unchecked Sendable {
         pollNanoseconds: UInt64 = VoiceInstructionListener.pollNanoseconds
     ) async -> GhostBrainResponse {
         let diagnostics = self.diagnostics
+        var onSettledRead: (@Sendable (String) -> Void)?
+        if command.replyDraft != nil {
+            onSettledRead = { [weak self] text in
+                self?.writeAheadSpokenReplyWhileHolding(text, command: command, app: app)
+            }
+        }
         return await VoiceInstructionListener.run(
             sessionID: command.sessionID,
             sessions: voiceSessions,
@@ -2529,6 +2539,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             recordTiming: { metadata in
                 diagnostics.record("voice-timing", metadata: metadata)
             },
+            onSettledRead: onSettledRead,
             pollNanoseconds: pollNanoseconds
         )
     }
@@ -3514,6 +3525,75 @@ final class GhostBrainServerHost: @unchecked Sendable {
 // MARK: - Speculative @@ replies
 
 extension GhostBrainServerHost {
+    /// Whether a settled read while the writer still holds Space may start
+    /// writing the reply ahead (the terminal transcript always may). Off
+    /// means only letting go starts it.
+    static let writesAheadWhileHolding = true
+
+    /// The exact `@@` request the keyboard sends once `line` (a terminal
+    /// transcript) reaches it, for a listen that asked to be written ahead:
+    /// same draft fitting, instruction bounding, field, and flags, so the
+    /// real request matches it. `nil` for anything but a transcript.
+    static func spokenReplyRequest(
+        for line: GhostBrainResponse,
+        command: VoiceInstructionCommand,
+        app: String?
+    ) -> GhostBrainRequest? {
+        guard line.final, line.outcome == .suggestion,
+              let app, let draft = command.replyDraft,
+              let transcript = line.suggestion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !transcript.isEmpty else { return nil }
+        let instruction = VoiceInstructionPolicy.boundedTranscript(transcript)
+        let opportunityID = UUID().uuidString
+        let fitted = GhostBrainRequest.fittedInstructedReplyDraft(
+            draft,
+            instruction: instruction,
+            app: app,
+            fieldSessionIdentifier: command.fieldSessionIdentifier,
+            opportunityID: opportunityID,
+            streamResponses: true,
+            instructionIsSpoken: true
+        )
+        return GhostBrainRequest(
+            context: fitted,
+            app: app,
+            fieldSessionIdentifier: command.fieldSessionIdentifier,
+            opportunityID: opportunityID,
+            requestKind: .instructedReply,
+            instruction: instruction,
+            streamResponses: true,
+            instructionIsSpoken: true,
+            speculative: true
+        )
+    }
+
+    /// The terminal line of a listen: a transcript starts its reply now
+    /// (a no-op if a settled read already started this exact one); anything
+    /// else cancels what this listen wrote ahead.
+    func writeAheadSpokenReply(_ line: GhostBrainResponse, command: VoiceInstructionCommand, app: String?) {
+        guard command.replyDraft != nil else { return }
+        guard let request = Self.spokenReplyRequest(for: line, command: command, app: app) else {
+            instructedReplySpeculations.clear()
+            return
+        }
+        _ = startInstructedReplySpeculation(request)
+    }
+
+    /// A settled read while the writer still holds Space: start writing
+    /// the reply for those words, leaving one start for the terminal
+    /// transcript in case the writer keeps talking.
+    func writeAheadSpokenReplyWhileHolding(_ text: String, command: VoiceInstructionCommand, app: String?) {
+        guard Self.writesAheadWhileHolding,
+              instructedReplySpeculations.startsBeforeTake < InstructedReplySpeculations.maximumStartsPerReply - 1,
+              voiceInstructionBlockedReason(app: app) == nil,
+              let request = Self.spokenReplyRequest(
+                  for: .voiceTranscript(text, elapsedMilliseconds: 0),
+                  command: command,
+                  app: app
+              ) else { return }
+        _ = startInstructedReplySpeculation(request)
+    }
+
     /// Starts writing a `@@` reply ahead of the writer's send, through the
     /// exact same pipeline (gates, scrubbing, prompt, filters) as the real
     /// request; its Reply Lab writes wait for the real reply's ID. Returns

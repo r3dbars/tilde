@@ -40,6 +40,15 @@ protocol VoiceInstructionTranscribing: AnyObject, Sendable {
     func cancel() async
 }
 
+/// A transcriber that can tell when its words are final while the writer
+/// is still holding: everything heard so far has been read, and only
+/// quiet followed. `finish` would return exactly that text if the writer
+/// let go now.
+protocol VoiceInstructionSettledReads: AnyObject {
+    /// Called with the whole transcript each time a read settles.
+    func onSettledRead(_ handler: @escaping @Sendable (String) -> Void)
+}
+
 /// Microphone authorization for the voice option. The prompt is shown at
 /// most once, by macOS, the first time the writer turns the option on or
 /// talks to `@@`.
