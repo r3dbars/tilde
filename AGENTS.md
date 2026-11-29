@@ -216,6 +216,12 @@ safer, or simpler.
     Speculation outcomes and every stage timing are logged as numbers and
     fixed tokens only (`instructed-reply-speculation`,
     `instructed-reply-timing`, `instructed-reply-latency`).
+  - **The command owns the caret:** while an `@@` hint or runway, a reply
+    being written, a listening line, or a tap-or-hold Space is up, no ghost
+    suggestion may be shown (a suggestion that arrives is dismissed, stage
+    `ghost-blocked`). If the runway is ever lost mid-command, the next typed
+    key reads the field and brings it back. On Chromium/Electron hosts the
+    runway is what keeps Return from reaching the page before Tilde.
   - **End marker:** every instructed reply ends on a line containing only
     `<end>`; the Antigravity client finishes the turn the moment it streams
     in (the CLI's own turn-done lags ~0.6 s on Claude models), never reuses

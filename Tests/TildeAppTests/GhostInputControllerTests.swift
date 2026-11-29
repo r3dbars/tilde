@@ -6541,6 +6541,26 @@ struct GhostInputControllerInstructedReplyTests {
         #expect(InstructedReplyFeel.listeningFinishingFrame(tail: "ok", host: .native).text.hasSuffix(" ok  ✦"))
     }
 
+    @Test("Chrome-like host: each level bar reaches the host with a thick underline in its own heat color")
+    func calmHostBarsCarryHeatUnderlineColors() throws {
+        let frame = InstructedReplyFeel.listeningFrame(tail: "hi", elapsedMilliseconds: 0, levels: [8, 4, 1], host: .calm, mode: .hold)
+        let marked = FeelMarkedText.attributedString(frame, base: [:], calm: true)
+        var colors: [NSColor] = []
+        marked.enumerateAttributes(in: NSRange(location: 0, length: marked.length)) { attributes, _, _ in
+            guard (attributes[.underlineStyle] as? Int) == NSUnderlineStyle.thick.rawValue,
+                  let color = attributes[.underlineColor] as? NSColor else { return }
+            colors.append(color)
+        }
+        #expect(colors.count == InstructedReplyFeel.levelBarCount)
+        func rgb(_ role: FeelRole) throws -> [Int] {
+            let c = try #require(FeelPalette.inlineRGB(role))
+            return [c.r, c.g, c.b].map { Int(($0 * 255).rounded()) }
+        }
+        let seen = colors.map { c in [c.redComponent, c.greenComponent, c.blueComponent].map { Int(($0 * 255).rounded()) } }
+        // Bars mirror the bands: teal, indigo, rose (the loudest), indigo, teal.
+        #expect(seen == [try rgb(.success), try rgb(.accent), try rgb(.error), try rgb(.accent), try rgb(.success)])
+    }
+
     @Test("Level bars: five mirrored bars, eight heights, warmer and brighter when louder, and a drifting bump while quiet")
     func levelBarsShape() {
         let bars = InstructedReplyFeel.levelBars([8, 5, 2], elapsedMilliseconds: 0)
@@ -6827,6 +6847,65 @@ struct GhostInputControllerInstructedReplyTests {
             #expect(real.replyID != ahead.replyID)
         }
     }
+
+    @Test("Chrome-like host: a typing pause in an @@ instruction never lets autocomplete replace the runway, and Return still starts the reply")
+    func calmHostPauseKeepsRunwayAndReturn() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let speculations = InstructedCallRecorder()
+            let ghostCalls = InstructedCallRecorder()
+            let h = makeHarness(text: "", bundle: "com.google.Chrome", recorder: recorder)
+            h.controller.speculationSleepForTesting = { _ in }
+            h.controller.onInstructedReplySpeculationForTesting = { speculations.record($0) }
+            h.controller.localCompletionForTesting = { context, _, _, _, _, _ in
+                ghostCalls.record(GhostInputController.InstructedReplyTestRequest(
+                    draft: context, instruction: "", refineText: nil, app: "", replyID: "", streamResponses: false
+                ))
+                return GhostBrainResponse.suggestion(" sure", register: .chat, source: .baseModel)
+            }
+            type(Self.calmPauseTyped, h)
+            readoptVoice()
+            // The writer pauses: speculation and any pending suggestion work fire.
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            readoptVoice()
+            #expect(speculations.calls.count == 1)
+            #expect(ghostCalls.calls.isEmpty)
+            let runway = InstructedReplyFeel.runwayRestFrame(host: .calm).text
+            #expect(h.client.markedText == runway)
+            // Return is caught by Tilde and starts the reply.
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await eventually("reply requested") { recorder.calls.count == 1 }
+            readoptVoice()
+            #expect(recorder.calls.first?.instruction == Self.calmPauseInstruction)
+        }
+    }
+
+    @Test("Chrome-like host: a suggestion that arrives mid-command never covers the @@ runway; Return still starts the reply")
+    func calmHostSuggestionNeverCoversRunway() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let h = makeHarness(text: "", bundle: "com.google.Chrome", recorder: recorder)
+            type("@@ tell her thursday works", h)
+            readoptVoice()
+            let runway = InstructedReplyFeel.runwayRestFrame(host: .calm).text
+            #expect(h.client.markedText == runway)
+            // A suggestion lands (as one did live) while the command is typed.
+            h.controller.presentGhostForTesting(" for me", client: h.client)
+            #expect(!h.controller.isGhostVisibleForTesting)
+            #expect(h.client.markedText == runway)
+            // Typing on keeps the runway, and Return is caught.
+            type(" but not before two", h)
+            readoptVoice()
+            #expect(h.client.markedText == runway)
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await eventually("reply requested") { recorder.calls.count == 1 }
+            readoptVoice()
+            #expect(recorder.calls.first?.instruction == "tell her thursday works but not before two")
+        }
+    }
+
+    static let calmPauseInstruction = "I am trying this right now, help me tell this system what I think of it?"
+    static let calmPauseTyped = "@@" + calmPauseInstruction
 
     @Test("Speculative @@: short instructions never speculate")
     func shortInstructionDoesNotSpeculate() async throws {

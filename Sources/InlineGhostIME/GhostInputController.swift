@@ -2249,6 +2249,14 @@ final class GhostInputController: IMKInputController {
                     )
                 }
             case let .show(text):
+                // An @@ command, reply, or listening line owns the caret: a
+                // suggestion never covers it (on Chromium/Electron hosts the
+                // runway is also what keeps Return from reaching the page).
+                if instructedReplyOwnsCaret {
+                    _ = state.reduce(.dismiss)
+                    recordInstructedReplyStage("ghost-blocked")
+                    continue
+                }
                 suppressPendingCalmFailureNote()
                 discardInstructedReplyDeclinedNote()
                 discardInstructedReplyOverlays()
@@ -7556,7 +7564,11 @@ final class GhostInputController: IMKInputController {
             commandLocation = previous.commandLocation
             commandText = previous.commandText + grapheme
         } else if (grapheme == "@" && (typedFallback.isEmpty || typedFallback.hasSuffix("@")))
-                    || (grapheme == " " && typedFallback.hasSuffix("@@")) {
+                    || (grapheme == " " && typedFallback.hasSuffix("@@"))
+                    // Mid-command with no hint up (something drew over it):
+                    // read the field and bring the runway back.
+                    || (ServedConfiguration.cloudPauseEnabled
+                        && Self.pendingInstructedReplyCommandSuffix(typedFallback + grapheme) != nil) {
             guard let before = Self.readableReplyLabContext(
                 isSecureInput: false,
                 selection: selection,
@@ -7821,6 +7833,13 @@ final class GhostInputController: IMKInputController {
 
     /// A ghost's own `setMarkedText` replaced whatever hint or label was
     /// marked; forget them without touching the host again.
+    /// Whether an `@@` command (its armed hint or runway), a reply being
+    /// written, a listening line, or a Space deciding tap-or-hold owns the
+    /// caret right now.
+    private var instructedReplyOwnsCaret: Bool {
+        instructedReplyHint != nil || instructedReplyJob != nil || voiceListening != nil || voiceHoldPending != nil
+    }
+
     private func discardInstructedReplyOverlays() {
         if let hint = instructedReplyHint {
             instructedReplyHint = nil
