@@ -6543,6 +6543,11 @@ struct GhostInputControllerInstructedReplyTests {
         )!
     }
 
+    private func settle() async {
+        for _ in 0..<50 { await Task.yield() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+
     /// A harness with Talk to @@ wired to fakes, typed up to a bare `@@`
     /// with the hold-to-talk hint showing.
     private func holdHarness(
@@ -6638,6 +6643,8 @@ struct GhostInputControllerInstructedReplyTests {
             type("say yes", h)
             readoptVoice()
             #expect((h.client.text ?? "").hasPrefix("@@ say yes"))
+            // The runway (Return protection on calm hosts) survives the tap.
+            #expect(h.client.markedText == InstructedReplyFeel.runwayRestFrame(host: .native).text)
             #expect(voice.listenCount == 0)
             // Other key ups always go to the host.
             #expect(!h.controller.handle(spaceEvent(.keyUp), client: h.client))
@@ -6717,6 +6724,77 @@ struct GhostInputControllerInstructedReplyTests {
             #expect(h.client.text == "@@")
             #expect(voice.finishedSessionIDs.isEmpty)
             #expect(recorder.calls.isEmpty)
+        }
+    }
+
+    @Test("Speculative @@: a pause while typing the instruction sends one speculation built exactly like the real request")
+    func typedPauseSpeculatesMatchingRequest() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let speculations = InstructedCallRecorder()
+            let h = makeHarness(text: "", recorder: recorder)
+            h.controller.speculationSleepForTesting = { _ in }
+            h.controller.onInstructedReplySpeculationForTesting = { speculations.record($0) }
+            type("Hey Maya, @@ tell her thursday works", h)
+            await eventually("speculation") { speculations.calls.count == 1 }
+            readoptVoice()
+            let ahead = try #require(speculations.calls.first)
+            #expect(ahead.instruction == "tell her thursday works")
+            #expect(ahead.draft == "Hey Maya, ")
+            #expect(!ahead.instructionIsSpoken)
+            #expect(h.stages.stages.contains("speculate"))
+            // The same instruction again is never re-sent.
+            type(" ", h)
+            await settle()
+            #expect(speculations.calls.count == 1)
+            // The real request carries the same draft and instruction.
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await eventually("real request") { recorder.calls.count == 1 }
+            readoptVoice()
+            let real = try #require(recorder.calls.first)
+            #expect(real.instruction == ahead.instruction)
+            #expect(real.draft == ahead.draft)
+            #expect(real.instructionIsSpoken == ahead.instructionIsSpoken)
+            #expect(real.replyID != ahead.replyID)
+        }
+    }
+
+    @Test("Speculative @@: short instructions never speculate")
+    func shortInstructionDoesNotSpeculate() async throws {
+        try await withVoice {
+            let speculations = InstructedCallRecorder()
+            let h = makeHarness(text: "")
+            h.controller.speculationSleepForTesting = { _ in }
+            h.controller.onInstructedReplySpeculationForTesting = { speculations.record($0) }
+            type("@@ say yes", h)
+            await settle()
+            readoptVoice()
+            #expect(speculations.calls.isEmpty)
+        }
+    }
+
+    @Test("Speculative @@: while talking, words that hold still send one spoken speculation")
+    func spokenPauseSpeculates() async throws {
+        try await withVoice {
+            let speculations = InstructedCallRecorder()
+            let voice = VoiceListenGate()
+            let h = await holdHarness("Hey Maya, @@", voice: voice)
+            h.controller.onInstructedReplySpeculationForTesting = { speculations.record($0) }
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            voice.send(.listening(tail: "tell her thursday works", elapsedMilliseconds: 300, levels: [4]))
+            await eventually("live words") { h.client.markedText.contains("tell her thursday works") }
+            readoptVoice()
+            #expect(speculations.calls.isEmpty)
+            voice.send(.listening(tail: "tell her thursday works", elapsedMilliseconds: 750, levels: [1]))
+            await eventually("spoken speculation") { speculations.calls.count == 1 }
+            readoptVoice()
+            let ahead = try #require(speculations.calls.first)
+            #expect(ahead.instruction == "tell her thursday works")
+            #expect(ahead.instructionIsSpoken)
+            #expect(ahead.draft == "Hey Maya, ")
         }
     }
 

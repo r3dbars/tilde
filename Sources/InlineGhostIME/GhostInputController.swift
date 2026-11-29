@@ -382,6 +382,10 @@ final class GhostInputController: IMKInputController {
     var voiceHoldSleepForTesting: (@Sendable (UInt64) async -> Void)?
     /// Test seam: the clock that times the held Space's repeats.
     var voiceUptimeForTesting: (() -> TimeInterval)?
+    /// Test seam: observes speculative `@@` requests instead of the socket.
+    var onInstructedReplySpeculationForTesting: ((InstructedReplyTestRequest) -> Void)?
+    /// Test seam: waits out the typing pause before a typed speculation.
+    var speculationSleepForTesting: (@Sendable (UInt64) async -> Void)?
     /// Test seam: answers `@@` instructed-reply requests instead of the
     /// socket. `onPartial` takes the app's non-final lines (progress tokens)
     /// exactly as the socket client forwards them. Always `nil` in production.
@@ -458,6 +462,12 @@ final class GhostInputController: IMKInputController {
     /// A Space pressed after a bare `@@` with Talk to `@@` on, waiting to
     /// learn whether it is a tap (a space) or a hold (listen).
     private var voiceHoldPending: VoiceHoldPending?
+    /// Speculative `@@`: the pending typing-pause timer, the last
+    /// instruction sent ahead, and how many were sent for the current
+    /// command (at most `maximumSpeculationsPerCommand`).
+    private var speculationTimer: Task<Void, Never>?
+    private var lastSpeculationKey: String?
+    private var speculationCount: (command: String, count: Int)?
     /// Deferred post-insert verification state for async (`usesCalmReveal`)
     /// hosts, probed synchronously at the top of `handle()` if a key arrives
     /// inside the 100 ms window so Reply Lab attribution never lags Return.
@@ -602,6 +612,7 @@ final class GhostInputController: IMKInputController {
         instructedReplyJob?.cancelTasks()
         voiceListening?.task?.cancel()
         voiceHoldPending?.task?.cancel()
+        speculationTimer?.cancel()
         pendingInstructedReplyVerification?.task.cancel()
         pendingCalmArtifactCleanup?.task?.cancel()
         instructedReplyDeclinedNote?.dismissTask?.cancel()
@@ -5353,6 +5364,8 @@ final class GhostInputController: IMKInputController {
         instructionIsSpoken: Bool,
         requestedAt: Date? = nil
     ) {
+        speculationTimer?.cancel()
+        speculationTimer = nil
         cancelPendingInstructedReplyVerification()
         cancelPendingCalmArtifactCleanup()
         clearInstructedReplyDeclinedNote(client)
@@ -6673,6 +6686,9 @@ final class GhostInputController: IMKInputController {
         var tail = ""
         var elapsedMilliseconds = 0
         var levels: [Int] = []
+        /// When the live words last changed (listening clock): a pause in
+        /// the words is when a speculative reply is worth starting.
+        var tailStableSince = 0
         /// Hold mode: when the held Space last repeated. Repeats stopping
         /// means it was let go (key ups never reach an input method).
         var lastSpaceRepeatUptime: TimeInterval?
@@ -6804,9 +6820,15 @@ final class GhostInputController: IMKInputController {
             cancelVoiceListening(activeClient(), reason: .secureInput)
             return
         }
+        if live.tail != listening.tail {
+            listening.tailStableSince = live.elapsedMilliseconds
+        }
         listening.tail = live.tail
         listening.elapsedMilliseconds = live.elapsedMilliseconds
         listening.levels = live.levels
+        if live.elapsedMilliseconds - listening.tailStableSince >= Self.spokenSpeculationStableMilliseconds {
+            speculateSpokenInstruction(listening)
+        }
         if listening.mode == .hold, isHeldSpaceReleased(listening), let client = activeClient() {
             // Space was let go without a key up reaching this keyboard.
             voiceListening = listening
@@ -6987,6 +7009,131 @@ final class GhostInputController: IMKInputController {
         playFeelCue(cue)
     }
 
+    // MARK: Speculative @@ (write the reply before the send)
+
+    static let maximumSpeculationsPerCommand = 3
+    static let typedSpeculationDelayNanoseconds: UInt64 = 450_000_000
+    static let spokenSpeculationStableMilliseconds = 400
+    /// An instruction this short is rarely the final one.
+    static let minimumSpeculationWords = 3
+
+    /// A pause while typing the instruction: after a short wait with no
+    /// further key, ask the app to start writing the reply.
+    private func scheduleTypedSpeculation(bundle: String) {
+        speculationTimer?.cancel()
+        let sleep = speculationSleepForTesting
+        speculationTimer = Task { @MainActor [weak self] in
+            if let sleep {
+                await sleep(Self.typedSpeculationDelayNanoseconds)
+            } else {
+                try? await Task.sleep(nanoseconds: Self.typedSpeculationDelayNanoseconds)
+            }
+            guard !Task.isCancelled else { return }
+            self?.speculateTypedInstruction(bundle: bundle)
+        }
+    }
+
+    @MainActor
+    private func speculateTypedInstruction(bundle: String) {
+        guard instructedReplyJob == nil, voiceListening == nil,
+              let client = activeClient(),
+              (client.bundleIdentifier() ?? "") == bundle else { return }
+        let selection = client.selectedRange()
+        guard selection.location != NSNotFound, selection.length == 0,
+              let text = Self.readableReplyLabContext(
+                  isSecureInput: isSecureEventInputEnabled(),
+                  selection: selection,
+                  readSubstring: { client.attributedSubstring(from: $0)?.string }
+              ),
+              let command = Self.instructedReplyCommand(textBeforeCaret: text, caretLocation: selection.location),
+              refinableInstructedReply(command: command, textBeforeCaret: text, caretLocation: selection.location, bundle: bundle, client: client) == nil else { return }
+        speculateInstructedReply(command, bundle: bundle, spoken: false)
+    }
+
+    /// The live words have held still for a moment while listening.
+    private func speculateSpokenInstruction(_ listening: VoiceListening) {
+        let heard = listening.tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A cut tail is not the whole instruction; never speculate on it.
+        guard !heard.isEmpty, !heard.hasPrefix("…"),
+              let client = activeClient(),
+              (client.bundleIdentifier() ?? "") == listening.bundleIdentifier else { return }
+        let command = InstructedReplyCommand(
+            instruction: VoiceInstructionPolicy.boundedTranscript(heard),
+            draft: listening.draft,
+            commandText: listening.command.commandText,
+            commandRange: listening.commandRange
+        )
+        guard refinableInstructedReply(
+            command: command,
+            textBeforeCaret: listening.textBeforeCaret,
+            caretLocation: listening.selection.location,
+            bundle: listening.bundleIdentifier,
+            client: client
+        ) == nil else { return }
+        speculateInstructedReply(command, bundle: listening.bundleIdentifier, spoken: true)
+    }
+
+    /// Sends one speculative request built exactly like the real one would
+    /// be for `command` (same draft fitting, field session, and flags), so
+    /// the app can serve the real request from it when they match.
+    private func speculateInstructedReply(_ command: InstructedReplyCommand, bundle: String, spoken: Bool) {
+        guard ServedConfiguration.cloudPauseEnabled,
+              !isSecureEventInputEnabled(),
+              instructedReplyJob == nil,
+              Self.isInstructedReplyEligible(
+                  cloudPauseEnabled: ServedConfiguration.cloudPauseEnabled,
+                  suggestionsActive: Self.suggestionsActiveInDefaults(),
+                  isSecureInput: false,
+                  bundleIdentifier: bundle
+              ),
+              command.instruction.split(whereSeparator: { $0.isWhitespace }).count >= Self.minimumSpeculationWords else {
+            return
+        }
+        let commandKey = "\(bundle)|\(replyLabFieldGeneration)|\(command.commandRange.location)|\(spoken)"
+        let key = commandKey + "|" + command.instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard key != lastSpeculationKey else { return }
+        let sent = speculationCount?.command == commandKey ? speculationCount?.count ?? 0 : 0
+        guard sent < Self.maximumSpeculationsPerCommand else { return }
+        speculationCount = (commandKey, sent + 1)
+        lastSpeculationKey = key
+        let fieldSessionIdentifier = suggestionSessionIdentifier
+        let opportunityID = UUID().uuidString
+        let draft = GhostBrainRequest.fittedInstructedReplyDraft(
+            command.draft,
+            instruction: command.instruction,
+            app: bundle,
+            fieldSessionIdentifier: fieldSessionIdentifier,
+            opportunityID: opportunityID,
+            refineText: nil,
+            streamResponses: true,
+            instructionIsSpoken: spoken ? true : nil
+        )
+        recordInstructedReplyStage(spoken ? "speculate-spoken" : "speculate")
+        if let onInstructedReplySpeculationForTesting {
+            onInstructedReplySpeculationForTesting(InstructedReplyTestRequest(
+                draft: draft,
+                instruction: command.instruction,
+                refineText: nil,
+                app: bundle,
+                replyID: opportunityID,
+                streamResponses: true,
+                instructionIsSpoken: spoken
+            ))
+            return
+        }
+        let instruction = command.instruction
+        Task.detached(priority: .userInitiated) {
+            _ = await GhostBrainClient.speculateInstructedReply(
+                context: draft,
+                app: bundle,
+                fieldSessionIdentifier: fieldSessionIdentifier,
+                opportunityID: opportunityID,
+                instruction: instruction,
+                instructionIsSpoken: spoken
+            )
+        }
+    }
+
     // MARK: Hold Space to talk
 
     /// A Space after a bare `@@`, swallowed until it proves to be a tap or
@@ -7135,6 +7282,10 @@ final class GhostInputController: IMKInputController {
         guard !isSecureEventInputEnabled(),
               (client.bundleIdentifier() ?? "") == pending.hint.bundleIdentifier else { return }
         client.insertText(" ", replacementRange: Self.unset)
+        // Record it exactly as a typed space, or the next key reads the
+        // caret one ahead of what this keyboard expects, treats it as a field
+        // switch, and drops the runway (and its Return protection).
+        appendFallback(" ", for: client)
         recordInstructedReplyStage("hold-tap")
         showArmedHint(for: pending.hint, commandText: pending.hint.commandText + " ", client: client)
     }
@@ -7442,6 +7593,11 @@ final class GhostInputController: IMKInputController {
         client: IMKTextInput,
         delaysOnCalmHost: Bool = true
     ) {
+        if plan.kind == .runway {
+            scheduleTypedSpeculation(bundle: plan.bundleIdentifier)
+        } else {
+            speculationTimer?.cancel()
+        }
         guard let first = frames.first,
               !state.isVisible,
               instructedReplyJob == nil,
