@@ -71,6 +71,22 @@ public enum CloudPausePromptBuilder {
     public static let maxRefineCharacters = 1_000
     /// The line a fresh instructed reply puts between its two takes.
     public static let instructedReplyTakeDelimiter = "==="
+    /// The last line of every instructed reply. The cloud client finishes
+    /// the turn the moment it streams in (the CLI's own "turn done" can lag
+    /// ~0.6 s behind the last word on some models) and the cleaners always
+    /// strip it, so it never reaches the writer.
+    public static let replyEndMarker = "<end>"
+
+    /// `raw` without any line that is only the end marker (and anything a
+    /// model wrote after it).
+    public static func strippingReplyEndMarker(_ raw: String) -> String {
+        var kept: [Substring] = []
+        for line in raw.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.trimmingCharacters(in: .whitespaces) == replyEndMarker { break }
+            kept.append(line)
+        }
+        return kept.joined(separator: "\n")
+    }
     /// At most this many delimiter-separated segments are considered.
     public static let maxInstructedReplyTakeSegments = 4
 
@@ -155,10 +171,10 @@ public enum CloudPausePromptBuilder {
                 )
                 sections.append("PreviousMessage (the message you just wrote for the writer): \(jsonQuoted(scrubbedRefine))")
                 sections.append("Instruction: \(jsonQuoted(scrubbedInstruction))")
-                sections.append("Rewrite the whole PreviousMessage following Instruction. Return ONLY the rewritten message text to insert after Draft:")
+                sections.append("Rewrite the whole PreviousMessage following Instruction. Return ONLY the rewritten message text to insert after Draft, then a final line containing only \(replyEndMarker):")
             } else {
                 sections.append("Instruction: \(jsonQuoted(scrubbedInstruction))")
-                sections.append("Return ONLY two clearly different versions of the message text to insert after Draft, with a line containing only \(instructedReplyTakeDelimiter) between them:")
+                sections.append("Return ONLY two clearly different versions of the message text to insert after Draft, with a line containing only \(instructedReplyTakeDelimiter) between them, then a final line containing only \(replyEndMarker):")
             }
             return CloudPausePrompt(
                 targetModel: targetModel,
@@ -328,7 +344,7 @@ public enum CloudPausePromptBuilder {
         richContext: Bool = false
     ) -> String? {
         guard !containsUnsafeCharacter(raw) else { return nil }
-        var working = raw
+        var working = strippingReplyEndMarker(raw)
             .replacingOccurrences(of: #"(?is)<think>[\s\S]*?</think>"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"(?is)<think>[\s\S]*"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"(?i)</think>"#, with: "", options: .regularExpression)
@@ -414,7 +430,7 @@ public enum CloudPausePromptBuilder {
     /// and output without a delimiter is exactly one take, so a missing
     /// delimiter never costs the writer the message.
     public static func splitInstructedReplyTakes(_ raw: String) -> [String] {
-        var working = raw
+        var working = strippingReplyEndMarker(raw)
             .replacingOccurrences(of: #"(?is)<think>[\s\S]*?</think>"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"(?is)<think>[\s\S]*"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"(?i)</think>"#, with: "", options: .regularExpression)
@@ -625,6 +641,7 @@ public enum CloudPausePromptBuilder {
         - If Draft is non-empty, write only the text that comes after Draft; never repeat Draft.
         - Write TWO clearly different versions of the message (for example different wording, length, or warmth), each complete on its own and each following the Instruction, with a line containing only \(instructedReplyTakeDelimiter) between them. NO numbering and NO labels like "Version 1:".
         - Output ONLY the message text of each version: NO quotes, NO markdown, NO preamble, NO labels like "Reply:" or "Message:", and never restate the Instruction.
+        - End with one final line containing only \(replyEndMarker), and write nothing after it.
         - Length is whatever the Instruction implies; by default 1-3 sentences per version.
         - Ground any names, dates, or commitments ONLY in Instruction, Conversation, Memories, or Draft; do not invent facts.
         - Always write your best message following the Instruction; if a detail is unknown, phrase around it naturally; never use placeholders or brackets.

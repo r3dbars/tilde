@@ -178,6 +178,9 @@ public enum DiagnosticsMetadataRedactor {
              "spoken",
              // `instructed-reply-timing`: whether the run was speculative.
              "speculative",
+             // `cloud-pause-timing`: whether the turn finished on the reply's
+             // end marker rather than the CLI's own "turn done".
+             "endedAtMarker",
              // `llama-completion-timing`: whether the stream was cut once the
              // display cap had settled the visible text. A bare flag, no text.
              "stoppedAtCap",

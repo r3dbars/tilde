@@ -258,6 +258,9 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
     /// reported on `cloud-pause-timing` and the `@@` speed scoreboard.
     private var turnSessionMilliseconds: Int?
     private var turnSessionKind: String?
+    /// Whether this turn finished on the reply's end marker instead of the
+    /// CLI's own (slower) "turn done".
+    private var turnEndedAtMarker = false
     private let transport: any CodexProcessTransport
     private let executablePathProvider: @Sendable () -> String?
     private let isEnabledProvider: @Sendable () -> Bool
@@ -477,6 +480,7 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
         var rotatedThread = false
         turnSessionMilliseconds = nil
         turnSessionKind = nil
+        turnEndedAtMarker = false
 
         while true {
             if Task.isCancelled || abortedGenerations.contains(generation) {
@@ -822,7 +826,8 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
                 if let scopeKey,
                    generation == latestGeneration,
                    processSession?.isRunning == true,
-                   initialized {
+                   initialized,
+                   !discardedSessionIds.contains(acpSessionId) {
                     activeWarmSession = ActiveWarmSession(
                         acpSessionId: acpSessionId,
                         scopeKey: scopeKey,
@@ -1430,7 +1435,8 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
                !Task.isCancelled,
                isEnabledProvider(),
                standbyPrimedSessionId == nil,
-               activeUserCompletions == 0 {
+               activeUserCompletions == 0,
+               !discardedSessionIds.contains(acpSessionId) {
                 standbyPrimedSessionId = acpSessionId
             } else if processSessionID == expectedProcessID {
                 await sendBestEffortSessionClose(acpSessionId: acpSessionId)
@@ -1843,6 +1849,36 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
         }
         turn.streamedText += text
         activeTurn = turn
+        if let body = Self.bodyBeforeReplyEndMarker(turn.streamedText) {
+            endTurnAtMarker(turn, body: body)
+        }
+    }
+
+    /// The reply wrote its end marker: it is complete. Finish now instead of
+    /// waiting for the CLI's "turn done" (~0.6 s later on some models). The
+    /// CLI is still wrapping that session up, so it is never reused: it is
+    /// cancelled and closed in the background, and late updates for it are
+    /// ignored.
+    private func endTurnAtMarker(_ turn: ActiveTurn, body: String) {
+        recordDiscardedSessionId(turn.acpSessionId)
+        turnEndedAtMarker = true
+        finishActiveTurn(turn, with: .completed(text: body, firstTokenNanos: turn.firstTokenAtNanos))
+        let sessionId = turn.acpSessionId
+        Task { [weak self] in
+            await self?.sendBestEffortSessionCancel(acpSessionId: sessionId)
+            await self?.sendBestEffortSessionClose(acpSessionId: sessionId)
+        }
+    }
+
+    /// The text before a final line that is only the reply end marker, or
+    /// `nil` while the marker has not arrived.
+    static func bodyBeforeReplyEndMarker(_ streamed: String) -> String? {
+        let marker = CloudPausePromptBuilder.replyEndMarker
+        let trimmed = streamed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix(marker) else { return nil }
+        let body = trimmed.dropLast(marker.count)
+        guard body.isEmpty || body.last?.isNewline == true else { return nil }
+        return String(body).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func handleProcessEnded(processSessionID endedProcessID: UInt64) async {
@@ -2025,6 +2061,7 @@ actor AntigravityCloudPauseClient: CloudPauseCompletionServing {
             metadata["sessionMilliseconds"] = String(turnSessionMilliseconds)
             InstructedReplyTimingTrace.current?.set("sessionMilliseconds", milliseconds: turnSessionMilliseconds)
         }
+        metadata["endedAtMarker"] = turnEndedAtMarker ? "true" : "false"
         if let turnSessionKind {
             metadata["sessionKind"] = turnSessionKind
             InstructedReplyTimingTrace.current?.set("sessionKind", token: turnSessionKind)

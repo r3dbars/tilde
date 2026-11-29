@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Testing
 @testable import TildeApp
+import TildeCore
 
 @Suite("Antigravity ACP cloud pause client")
 struct AntigravityCloudPauseClientTests {
@@ -48,6 +49,75 @@ struct AntigravityCloudPauseClientTests {
         #expect(afterOff.text == nil)
         #expect(session.terminated)
         #expect(transport.launches.count == 1)
+    }
+
+    @Test("A reply that ends with its end marker finishes at once, without waiting for the CLI's turn-done, and its session is never reused")
+    func endMarkerFinishesTurnEarly() async throws {
+        let env = try AntigravityIsolatedTestEnv()
+        let clock = AntigravityControlledClock(initialNanos: 1_000_000_000)
+        let sessionCounter = AntigravityCounter()
+        let transport = MockAntigravityTransport { session, _ in
+            session.onMessage = { session, msg in
+                guard let method = msg["method"] as? String else { return }
+                let id = msg["id"]
+                switch method {
+                case "initialize":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["protocolVersion": 1]])
+                case "session/new":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": ["sessionId": "acp-sess-\(sessionCounter.next())"]])
+                case "session/set_config_option", "session/close", "session/cancel":
+                    session.emit(["jsonrpc": "2.0", "id": id as Any, "result": [:]])
+                case "session/prompt":
+                    let sid = (msg["params"] as? [String: Any])?["sessionId"] as? String ?? ""
+                    clock.advance(milliseconds: 80)
+                    for chunk in ["Thursday works for me.\n===\nThursday's good", " with me.\n<e", "nd>\n"] {
+                        session.emit([
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": [
+                                "sessionId": sid,
+                                "update": ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": chunk]],
+                            ],
+                        ])
+                    }
+                    // The CLI's own "turn done" never comes in time.
+                default:
+                    break
+                }
+            }
+        }
+        let client = AntigravityCloudPauseClient(
+            modelId: AntigravityCloudPauseClient.sonnetModel,
+            transport: transport,
+            executablePathProvider: { "/mock/bin/agy" },
+            isEnabledProvider: { true },
+            cwdURL: env.cwdURL,
+            geminiDirURL: env.geminiDirURL,
+            enableStandbyPriming: false,
+            nowNanoseconds: { clock.now },
+            diagnostics: .disabled
+        )
+        let result = await client.complete(prompt: "write it", timeoutNanoseconds: 5_000_000_000, scopeKey: "field-1")
+        #expect(result.outcome == .completed)
+        #expect(result.text == "Thursday works for me.\n===\nThursday's good with me.")
+        // The finished session is cancelled and closed, never kept warm.
+        let session = try #require(transport.sessions.first)
+        for _ in 0..<100 where session.sentMessages(forMethod: "session/close").isEmpty {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(!session.sentMessages(forMethod: "session/cancel").isEmpty)
+        #expect(!session.sentMessages(forMethod: "session/close").isEmpty)
+        await client.stop()
+    }
+
+    @Test("The end marker counts only on its own line, and every cleaner strips it")
+    func endMarkerParsing() {
+        #expect(AntigravityCloudPauseClient.bodyBeforeReplyEndMarker("A\n===\nB\n<end>\n") == "A\n===\nB")
+        #expect(AntigravityCloudPauseClient.bodyBeforeReplyEndMarker("<end>") == "")
+        #expect(AntigravityCloudPauseClient.bodyBeforeReplyEndMarker("see you <end>") == nil)
+        #expect(AntigravityCloudPauseClient.bodyBeforeReplyEndMarker("A\n<en") == nil)
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes("A one.\n===\nB two.\n<end>\nstray") == ["A one.", "B two."])
+        #expect(CloudPausePromptBuilder.cleanInstructedReplyOutput(raw: "Sounds good, see you then.\n<end>") == "Sounds good, see you then.")
     }
 
     @Test("Full ACP handshake, sandboxed launch args, 0700 empty cwd, model config, and ignores agent_thought_chunk")

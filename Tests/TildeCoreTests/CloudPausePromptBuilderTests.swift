@@ -198,7 +198,7 @@ struct CloudPausePromptBuilderTakesTests {
         #expect(prompt.systemInstructions.contains("a line containing only ==="))
         #expect(prompt.systemInstructions.contains("Always write your best message following the Instruction"))
         #expect(!prompt.systemInstructions.contains("<no_suggestion>"))
-        #expect(prompt.userPrompt.hasSuffix("Return ONLY two clearly different versions of the message text to insert after Draft, with a line containing only === between them:"))
+        #expect(prompt.userPrompt.hasSuffix("Return ONLY two clearly different versions of the message text to insert after Draft, with a line containing only === between them, then a final line containing only <end>:"))
         #expect(!prompt.userPrompt.contains("PreviousMessage"))
         #expect(CloudPausePromptBuilder.instructedReplyTakeDelimiter == "===")
     }
@@ -227,7 +227,7 @@ struct CloudPausePromptBuilderTakesTests {
             let instruction = try #require(user.range(of: "Instruction: \"shorter\""))
             #expect(draft.lowerBound < previous.lowerBound)
             #expect(previous.lowerBound < instruction.lowerBound)
-            #expect(user.hasSuffix("Rewrite the whole PreviousMessage following Instruction. Return ONLY the rewritten message text to insert after Draft:"))
+            #expect(user.hasSuffix("Rewrite the whole PreviousMessage following Instruction. Return ONLY the rewritten message text to insert after Draft, then a final line containing only <end>:"))
             #expect(!user.contains("==="))
             // Scrubbed exactly like the instruction: secrets always gone,
             // the email only kept under rich context.
