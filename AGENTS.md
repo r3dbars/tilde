@@ -170,6 +170,25 @@ safer, or simpler.
       everything heard. Excluded apps and Secure Input fail closed.
     - Listening stops on its own after 5 minutes and sends what it heard
       (a countdown shows in the last 30 s); silence never ends it.
+  - **Speculative `@@` (owner-approved, 2026-11-29):** to have the reply
+    ready when the writer sends, the instruction may be written ahead:
+    after a 0.45 s pause while typing an `@@` instruction, when live words
+    hold still for 0.4 s while talking, and when the transcript settles
+    while Space is still held (`writesAheadWhileHolding`). Each runs the
+    exact `@@` pipeline (same gates, scrubbing, sources, prompt, and
+    filters) through the same selected local CLI, at most 3 per `@@`, one
+    at a time, memory only, 60 s lifetime. The real request is served from
+    one only when app, field, draft, refine text, spoken flag, and
+    instruction match (ignoring whitespace runs and trailing punctuation),
+    after re-checking Cloud Pause, Secure Input, and excluded apps.
+    Consequence the owner accepted: words written ahead have reached the
+    cloud provider even if the writer then cancels (nothing is shown or
+    inserted). Reply Lab writes a speculation only if it is used, under the
+    real reply's ID. Never for a refine of a fresh reply.
+  - **End marker:** every instructed reply ends on a line containing only
+    `<end>`; the Antigravity client finishes the turn the moment it streams
+    in (the CLI's own turn-done lags ~0.6 s on Claude models), never reuses
+    that session, and every cleaner strips the marker.
     - The transcript becomes the instruction of an ordinary instructed
       reply (`instructionIsSpoken`, up to 6,000 characters instead of
       1,000), scrubbed exactly like a typed instruction. The prompt treats it

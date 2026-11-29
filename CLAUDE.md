@@ -76,6 +76,12 @@ downloaded from huggingface.co only when the option is turned on; Apple's
 heard so far in the marked line, never saves or sends audio, and sends only the scrubbed
 transcript as a spoken instruction (`instructionIsSpoken`, up to 6,000
 characters).
+**Speculative `@@`** (owner-approved): the instruction may be written ahead
+on a typing pause, while talking, and while Space is still held, through the
+exact same pipeline, at most 3 per `@@`, memory only; the real request is
+served from one only on an exact match, and words written ahead reach the
+provider even if the writer cancels. Replies end on an `<end>` line that the
+client finishes on and every cleaner strips.
 **Rich
 context** (`CloudPauseSendsRichContext`, owner opt-in, OFF by default, effective
 only with Cloud Pause ON): every cloud prompt surface is scrubbed with
