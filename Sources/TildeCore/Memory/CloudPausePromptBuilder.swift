@@ -351,10 +351,47 @@ public enum CloudPausePromptBuilder {
         return bounded.isEmpty ? nil : bounded
     }
 
+    /// A take label such as "Version 1:" or "**Option B** -". The
+    /// punctuation must be followed by whitespace or the end of the line, so
+    /// real words ("Version 2.0 ships", "Option-wise") are never eaten.
     private static let takeLabelRegex = try! NSRegularExpression(
-        pattern: #"^\s*(?:\*\*)?(?:version|option|take|alternative)\s*(?:[0-9]+|one|two|a|b)?\s*(?:\*\*)?\s*[:.)\-–—]\s*(?:\*\*)?\s*"#,
+        pattern: #"^\s*(?:\*\*)?(?:version|option|take|alternative)\s*(?:[0-9]+|one|two|a|b)?\s*(?:\*\*)?\s*(?:[:.)\-–—])(?:\*\*)?(?=\s|$)\s*"#,
         options: [.caseInsensitive]
     )
+
+    /// A line that starts a numbered take even without punctuation
+    /// ("Version 2", "**Option 1:** text"). Used only to split output that
+    /// has no delimiter line but two or more such labels.
+    private static let numberedTakeLineRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:\*\*)?(?:version|option|take|alternative)\s+(?:[0-9]+|one|two|a|b)\s*(?:\*\*)?\s*(?:[:.)\-–—](?:\*\*)?(?=\s|$)|$)"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Model chatter around the takes ("Here are two versions:", "Let me
+    /// know if you want a different tone!"). Only dropped when the output
+    /// really is several takes.
+    private static let takeChatterRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:(?:sure|okay|ok|absolutely|of course|got it)[!,.\s]*)?(?:here(?:'s| is| are)\b.*\b(?:versions?|options?|takes?|drafts?|alternatives?|replies|ways?)\b.*|let me know\b.*|hope (?:this|these|that) helps?\b.*|feel free\b.*|(?:i )?can (?:also )?(?:adjust|tweak|change)\b.*)$"#,
+        options: [.caseInsensitive]
+    )
+
+    /// A line that is only a take label ("Version 2", "**Option B:**").
+    private static let bareTakeLabelLineRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:\*\*)?(?:version|option|take|alternative)\s*(?:[0-9]+|one|two|a|b)?\s*(?:\*\*)?\s*[:.)\-–—]?\s*(?:\*\*)?\s*$"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
+    /// A delimiter line: three or more of only `=`, `-`, `*`, or `_`
+    /// (spaces allowed between them, as in `* * *`).
+    private static func isTakeDelimiterLine(_ line: String) -> Bool {
+        let compact = line.filter { !$0.isWhitespace }
+        guard compact.count >= 3, let first = compact.first, "=-*_".contains(first) else { return false }
+        return compact.allSatisfy { $0 == first }
+    }
 
     /// Splits a raw instructed-reply output into its raw takes, in order,
     /// before any per-take cleaning. Reasoning blocks are removed first (so a
@@ -382,21 +419,51 @@ public enum CloudPausePromptBuilder {
         }
         working = lines.joined(separator: "\n")
 
+        let allLines = working.components(separatedBy: .newlines)
         var segments: [[String]] = [[]]
-        for line in working.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.count >= 3, trimmed.allSatisfy({ $0 == "=" }) {
+        for line in allLines {
+            if isTakeDelimiterLine(line) {
                 segments.append([])
             } else {
                 segments[segments.count - 1].append(line)
             }
         }
-        // Take labels are only stripped when the output really is several
-        // takes; a single message that opens with "Option A:" is left alone.
+        // No delimiter line, but two or more numbered labels ("Version 1",
+        // "**Option 2:**"): split at each label instead of gluing the takes
+        // into one inserted message.
+        if segments.count == 1,
+           allLines.filter({ matches(numberedTakeLineRegex, $0) }).count >= 2 {
+            segments = [[]]
+            for line in allLines {
+                if matches(numberedTakeLineRegex, line), !segments[segments.count - 1].isEmpty {
+                    segments.append([])
+                }
+                segments[segments.count - 1].append(line)
+            }
+        }
+        // Take labels and chatter are only stripped when the output really
+        // is several takes; a single message that opens with "Option A:" is
+        // left alone.
         let isMultiTake = segments.count > 1
+        if isMultiTake {
+            segments = segments.map { segment in
+                var lines = segment.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                while let first = lines.first,
+                      matches(takeChatterRegex, first) || matches(bareTakeLabelLineRegex, first) {
+                    lines.removeFirst()
+                }
+                while let last = lines.last, matches(takeChatterRegex, last) { lines.removeLast() }
+                return lines
+            }
+        }
         var takes: [String] = []
         for segment in segments {
             var text = segment.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if isMultiTake, let lastCharacter = text.last, lastCharacter == ":",
+               !text.contains("\n"), text.count <= 80 {
+                // A lone lead-in line such as "Two options:" is never a message.
+                continue
+            }
             let range = NSRange(location: 0, length: (text as NSString).length)
             if isMultiTake,
                let match = takeLabelRegex.firstMatch(in: text, range: range),

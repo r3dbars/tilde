@@ -262,6 +262,42 @@ struct CloudPausePromptBuilderTakesTests {
         ).count == CloudPausePromptBuilder.maxInstructedReplyTakeSegments)
     }
 
+    @Test("Model chatter around the takes is never served as a take")
+    func splitDropsChatter() {
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "Here are two versions:\n===\nSounds good, see you at five.\n===\nPerfect, I'll be there."
+        ) == ["Sounds good, see you at five.", "Perfect, I'll be there."])
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "Sure! Here are two options:\nSounds good.\n===\nWorks for me.\nLet me know if you want a different tone!"
+        ) == ["Sounds good.", "Works for me."])
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "Two options:\n===\nSounds good.\n===\nWorks for me."
+        ) == ["Sounds good.", "Works for me."])
+        // A single message is never trimmed.
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "Let me know if Thursday works for you."
+        ) == ["Let me know if Thursday works for you."])
+    }
+
+    @Test("Other rules and numbered labels split takes; real words that look like labels survive")
+    func splitAlternateDelimiters() {
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "Sounds good, see you then.\n---\nPerfect, I'll be there."
+        ) == ["Sounds good, see you then.", "Perfect, I'll be there."])
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "Sounds good.\n* * *\nWorks for me."
+        ) == ["Sounds good.", "Works for me."])
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "**Version 1:** Sounds good.\n**Version 2:** Works for me."
+        ) == ["Sounds good.", "Works for me."])
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "Version 1\nSounds good.\nVersion 2\nWorks for me."
+        ) == ["Sounds good.", "Works for me."])
+        #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
+            "Version 2.0 ships tomorrow.\n===\nOption-wise, the blue one."
+        ) == ["Version 2.0 ships tomorrow.", "Option-wise, the blue one."])
+    }
+
     @Test("Reasoning and an outer code fence are removed before splitting, so a delimiter inside reasoning never becomes a take")
     func splitStripsReasoningAndFence() {
         #expect(CloudPausePromptBuilder.splitInstructedReplyTakes(
