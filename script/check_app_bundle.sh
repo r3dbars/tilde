@@ -391,11 +391,17 @@ done
   || fail "unused Accessibility usage description is present"
 [[ -z "$(plist_value NSAppleEventsUsageDescription)" ]] \
   || fail "unused Apple Events usage description is present"
+# Talk to @@ (off by default) needs the microphone under hardened runtime.
+[[ -n "$(plist_value NSMicrophoneUsageDescription)" ]] \
+  || fail "missing microphone usage description for Talk to @@"
 
 codesign --verify --deep --strict "$APP_BUNDLE" >/dev/null 2>&1 || fail "codesign verification failed"
 
 SIGNATURE_DETAILS="$(codesign --display --verbose=4 "$APP_BUNDLE" 2>&1 || true)"
 grep -F "runtime" <<<"$SIGNATURE_DETAILS" >/dev/null || fail "hardened runtime flag is missing"
+codesign --display --entitlements - "$APP_BUNDLE" 2>/dev/null \
+  | grep -F "com.apple.security.device.audio-input" >/dev/null \
+  || fail "audio-input entitlement for Talk to @@ is missing"
 
 if [[ "$RELEASE_MODE" == "1" ]]; then
   validate_release_helper "$LLAMA_SERVER"

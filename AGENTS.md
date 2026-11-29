@@ -118,6 +118,65 @@ safer, or simpler.
     `InstructedReplyEvent` (fixed tokens and an elapsed time only), so the
     menu bar can flash a check or show a red dot and
     `Last @@: <reason> (<n> s, <backend>)`.
+  - **Talk to @@ (owner-approved voice option, 2026-11-28):**
+    `InstructedReplyVoiceEnabled` (menu and Settings "Talk to @@"),
+    strictly OFF by default and effective only while Cloud Pause Thinker is
+    ON. With it on, holding Space after an empty `@@` listens until Space
+    is let go (owner-approved push-to-talk, 2026-11-29), and a plain Return
+    on an empty `@@` listens hands-free until the next Return; the armed
+    hint says "hold space to talk". This is the only microphone use in
+    Tilde:
+    - Tap or hold: input methods never receive key ups in practice, and
+      the window server reports Space as up to them, so a hold is read
+      from macOS key repeat. Space after an empty `@@` is swallowed; its
+      first auto-repeat starts listening, and listening sends once the
+      repeats stop for max(150 ms, 4 × the writer's repeat interval). No
+      repeat within the writer's initial repeat delay + 150 ms, a key up,
+      or any other key makes it a tap that types the space as usual. A
+      delivered Space key up or a window server reading of "down" is
+      still honored where available. Only Space key ups are ever claimed;
+      every other key up goes to the host.
+    - The app (never the keyboard) holds the microphone, only between the
+      start and the session's end, never ahead of time, and never while
+      reading ahead. The listen connection closing turns it off.
+    - Speech is transcribed on this Mac by NVIDIA Parakeet TDT 0.6B v2
+      (English, CC-BY-4.0, Core ML conversion by FluidInference) through
+      Tilde's own small runner (`ParakeetRecognizer`; no third-party
+      package). Turning the option on downloads exactly the 21 pinned files
+      (464,413,247 bytes) of `FluidInference/parakeet-tdt-0.6b-v2-coreml`
+      at commit `ee09c569f73759e6d44c9bd16766f477b2b36d39` from
+      huggingface.co into the app-owned model folder, each checked by size
+      and SHA-256 and promoted only once all verify. The download carries
+      no user data and never happens while the option is OFF. Until it
+      lands, Apple's on-device `SpeechAnalyzer` / `SpeechTranscriber` is the
+      fallback (macOS may download its own speech model; no user data).
+      Audio stays in memory, is never written to disk, and never leaves the
+      Mac. Speech past 12 s is cut at its quietest 100 ms and each part is
+      transcribed once; live words re-read the open window.
+    - The keyboard marks a live line after the untouched `@@`: a five-bar
+      level meter (block elements ▁–█, the voice's five speech bands from
+      one small on-device FFT mirrored out from the middle bar, height from
+      loudness: the room sits at the baseline and ordinary speech reaches
+      the top; bars jump up and fall back gently; 20 frames a second; a
+      small bump drifts along the baseline while quiet; numbers only on the
+      wire, never text or audio), everything heard so far (live lines carry
+      the whole transcript up to 6,000 UTF-8 bytes, then its newest words;
+      the marked line grows and wraps with the field), and (hands-free
+      only) `⏎`.
+      Letting go of Space or Return sends, Escape cancels, and any other
+      key, a click, focus loss, or Secure Input cancels and drops
+      everything heard. Excluded apps and Secure Input fail closed.
+    - Listening stops on its own after 5 minutes and sends what it heard
+      (a countdown shows in the last 30 s); silence never ends it.
+    - The transcript becomes the instruction of an ordinary instructed
+      reply (`instructionIsSpoken`, up to 6,000 characters instead of
+      1,000), scrubbed exactly like a typed instruction. The prompt treats it
+      as a brain dump: intent and facts, not wording. Reply Lab keeps only
+      that scrubbed instruction, never audio.
+    - Nothing heard, no microphone access, or no on-device speech shows a
+      brief gray note after the `@@`, never inserted.
+    - Diagnostics carry fixed stage tokens only, never audio or transcript
+      text.
   - **Rich context (owner opt-in, 2026-11-28):** `CloudPauseSendsRichContext`,
     strictly OFF by default and effective only while Cloud Pause Thinker is
     ON. When ON, every cloud prompt surface (text before cursor, scene and

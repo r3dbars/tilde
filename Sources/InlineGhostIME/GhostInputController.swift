@@ -363,7 +363,25 @@ final class GhostInputController: IMKInputController {
         let app: String
         let replyID: String
         let streamResponses: Bool
+        var instructionIsSpoken = false
     }
+    /// Test seam: answers the `@@` voice option's listen request instead of
+    /// the socket. `onPartial` takes the app's live listening lines.
+    typealias VoiceListenHandler = @Sendable (
+        _ sessionID: String,
+        _ app: String,
+        _ onPartial: @escaping @Sendable (GhostBrainResponse) -> Void
+    ) async -> GhostBrainResponse
+    var voiceListenForTesting: VoiceListenHandler?
+    /// Test seam: observes the voice option's finish request.
+    var onVoiceFinishForTesting: ((String) -> Void)?
+    /// Test seam: whether Space is physically down, instead of asking the
+    /// window server.
+    var spaceKeyIsDownForTesting: (() -> Bool)?
+    /// Test seam: waits out the tap-or-hold delay after Space.
+    var voiceHoldSleepForTesting: (@Sendable (UInt64) async -> Void)?
+    /// Test seam: the clock that times the held Space's repeats.
+    var voiceUptimeForTesting: (() -> TimeInterval)?
     /// Test seam: answers `@@` instructed-reply requests instead of the
     /// socket. `onPartial` takes the app's non-final lines (progress tokens)
     /// exactly as the socket client forwards them. Always `nil` in production.
@@ -435,6 +453,11 @@ final class GhostInputController: IMKInputController {
     var instructedReplyDeclinedNoteNanoseconds: UInt64 = GhostInputController.defaultInstructedReplyDeclinedNoteNanoseconds
     /// The one `@@` instructed reply this controller is writing, if any.
     private var instructedReplyJob: InstructedReplyJob?
+    /// The `@@` voice option listening after a bare `@@`, if any.
+    private var voiceListening: VoiceListening?
+    /// A Space pressed after a bare `@@` with Talk to `@@` on, waiting to
+    /// learn whether it is a tap (a space) or a hold (listen).
+    private var voiceHoldPending: VoiceHoldPending?
     /// Deferred post-insert verification state for async (`usesCalmReveal`)
     /// hosts, probed synchronously at the top of `handle()` if a key arrives
     /// inside the 100 ms window so Reply Lab attribution never lags Return.
@@ -577,6 +600,8 @@ final class GhostInputController: IMKInputController {
         modelTask?.cancel()
         speculativeChain?.task?.cancel()
         instructedReplyJob?.cancelTasks()
+        voiceListening?.task?.cancel()
+        voiceHoldPending?.task?.cancel()
         pendingInstructedReplyVerification?.task.cancel()
         pendingCalmArtifactCleanup?.task?.cancel()
         instructedReplyDeclinedNote?.dismissTask?.cancel()
@@ -598,7 +623,9 @@ final class GhostInputController: IMKInputController {
     }
 
     static var recognizedEventMask: Int {
-        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        // Key ups only matter for Talk to `@@`: letting go of a held Space
+        // sends what was said. Every other key up goes to the host untouched.
+        let mask: NSEvent.EventTypeMask = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         return Int(truncatingIfNeeded: mask.rawValue)
     }
 
@@ -631,6 +658,7 @@ final class GhostInputController: IMKInputController {
     func handleMouseDown(client: IMKTextInput?) {
         // The host is about to place the caret and may finalize marked text:
         // the writer's command goes back first, never the spinner or note.
+        cancelVoiceListening(client, reason: .click)
         restoreInstructedReply(client, reason: .click)
         suppressPendingCalmFailureNote()
         clearInstructedReplyDeclinedNote(client)
@@ -725,6 +753,7 @@ final class GhostInputController: IMKInputController {
     private var hasMarkedTextOwner: Bool {
         state.isVisible
             || instructedReplyJob != nil
+            || voiceListening != nil
             || instructedReplyDeclinedNote != nil
             || instructedReplyHint != nil
             || instructedReplyFlipLabel != nil
@@ -775,8 +804,25 @@ final class GhostInputController: IMKInputController {
             handleMouseDown(client: (sender as? IMKTextInput) ?? activeClient())
             return false
         }
+        if let event, event.type == .keyUp {
+            return handleKeyUp(event, client: sender as? IMKTextInput)
+        }
         guard let event, event.type == .keyDown, let client = sender as? IMKTextInput else {
             return false
+        }
+        // A key pressed while a Space after `@@` is still deciding between
+        // tap and hold settles it as a tap (fast typists roll into the
+        // next key before letting go); the held Space's own repeats are
+        // swallowed.
+        if voiceHoldPending != nil {
+            if event.keyCode == 49 {
+                // macOS repeats a held key: the first repeat means "hold".
+                if event.isARepeat {
+                    confirmVoiceHold(client: client, byRepeat: true)
+                }
+                return true
+            }
+            resolveVoiceHoldAsSpace(client)
         }
         let isCommitKey = event.keyCode == 36 || event.keyCode == 76 // Return, keypad Enter
         let commitModifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -810,6 +856,36 @@ final class GhostInputController: IMKInputController {
         // also swallows the next plain Return/keypad Enter under Secure Input
         // until any other key or 10 s.
         var swallowSecureInputReturn = false
+        // While the voice option listens after a bare `@@`: Return sends what
+        // was heard, Escape cancels (the `@@` stays), and any other key
+        // cancels first, then runs normally. Under Secure Input listening
+        // stops at once and a plain Return is swallowed.
+        if voiceListening != nil {
+            if isSecureEventInputEnabled() {
+                cancelVoiceListening(client, reason: .secureInput)
+                if isPlainReturn {
+                    swallowSecureInputReturn = true
+                }
+            } else {
+                switch event.keyCode {
+                case 53:
+                    cancelVoiceListening(client, reason: .escape)
+                    playFeelCue(.cancel)
+                    return true
+                case 36, 76:
+                    finishVoiceListening(client)
+                    return true
+                case 49 where voiceListening?.mode == .hold:
+                    // The held Space repeating: still held.
+                    if event.isARepeat {
+                        voiceListening?.lastSpaceRepeatUptime = voiceUptime()
+                    }
+                    return true
+                default:
+                    cancelVoiceListening(client, reason: .typed)
+                }
+            }
+        }
         if let job = instructedReplyJob {
             if isSecureEventInputEnabled() {
                 restoreInstructedReply(client, reason: .secureInput)
@@ -909,6 +985,14 @@ final class GhostInputController: IMKInputController {
         let chordModifiers = event.modifierFlags
             .intersection(.deviceIndependentFlagsMask)
             .intersection([.shift, .option, .command, .control, .function])
+        // Talk to `@@`: Space right after a bare `@@` waits a moment. Let go
+        // quickly and it is a space; keep holding and Tilde listens until
+        // it is let go.
+        if event.keyCode == 49, chordModifiers.isEmpty, !event.isARepeat,
+           let hint = suspendedHint,
+           beginVoiceHoldIfArmed(hint, client: client) {
+            return true
+        }
         // ⌥Tab flips a fresh reply's takes; while the `1/2 ⇅` label is up,
         // plain ↑/↓ flip too (arrow keys always carry `.function`). Without
         // the label, arrows stay the host's caret keys.
@@ -1319,6 +1403,7 @@ final class GhostInputController: IMKInputController {
     /// Client-driven composition endings must never commit an unaccepted ghost.
     override func commitComposition(_ sender: Any!) {
         let liveClient = (sender as? IMKTextInput) ?? activeClient()
+        cancelVoiceListening(liveClient, reason: .commitComposition)
         restoreInstructedReply(liveClient, reason: .commitComposition)
         suppressPendingCalmFailureNote()
         clearInstructedReplyDeclinedNote(liveClient)
@@ -1343,6 +1428,14 @@ final class GhostInputController: IMKInputController {
         // Deactivation normally restored any `@@` command already; a host that
         // re-activates without one gets the command back in the same app,
         // and nothing is ever written into a different app.
+        dropVoiceHold()
+        if let listening = voiceListening {
+            let liveClient = (sender as? IMKTextInput) ?? activeClient()
+            cancelVoiceListening(
+                liveClient?.bundleIdentifier() == listening.bundleIdentifier ? liveClient : nil,
+                reason: .focusLost
+            )
+        }
         if let job = instructedReplyJob {
             let liveClient = (sender as? IMKTextInput) ?? activeClient()
             if let liveClient, liveClient.bundleIdentifier() == job.bundleIdentifier {
@@ -1401,6 +1494,7 @@ final class GhostInputController: IMKInputController {
     }
 
     func handleDeactivateServer(client: IMKTextInput?) {
+        cancelVoiceListening(client, reason: .focusLost)
         restoreInstructedReply(client, reason: .focusLost)
         suppressPendingCalmFailureNote()
         clearInstructedReplyDeclinedNote(client)
@@ -3847,6 +3941,7 @@ final class GhostInputController: IMKInputController {
         // The `@@` spinner, armed hint, and flip label own the composition
         // until they resolve.
         guard instructedReplyJob == nil,
+              voiceListening == nil,
               instructedReplyHint == nil,
               instructedReplyFlipLabel == nil else { return }
         guard let liveClient = activeClient() else { return }
@@ -4311,6 +4406,7 @@ final class GhostInputController: IMKInputController {
     @MainActor
     private func beginEmptyCursorPrefetchIfEligible(focusedAt: Date, revision: Int) {
         guard instructedReplyJob == nil,
+              voiceListening == nil,
               instructedReplyHint == nil,
               instructedReplyFlipLabel == nil,
               ServedConfiguration.cloudPauseEnabled,
@@ -4490,6 +4586,7 @@ final class GhostInputController: IMKInputController {
         guard !Task.isCancelled, cloudPauseRevision == revision else { return }
         ServedConfiguration.adopt(result)
         guard instructedReplyJob == nil,
+              voiceListening == nil,
               instructedReplyHint == nil,
               instructedReplyFlipLabel == nil else { return }
         guard result.outcome == .suggestion,
@@ -5162,7 +5259,7 @@ final class GhostInputController: IMKInputController {
     /// mismatch; `.notRequested` leaves Return as it always was and carries
     /// any already-read snapshot so `noteCommitKey` need not repeat the read.
     private func beginInstructedReplyIfRequested(_ client: IMKTextInput) -> InstructedReplyStartOutcome {
-        guard instructedReplyJob == nil, !isSecureEventInputEnabled() else {
+        guard instructedReplyJob == nil, voiceListening == nil, !isSecureEventInputEnabled() else {
             return .notRequested(prefetchedSnapshot: nil)
         }
         let bundle = client.bundleIdentifier() ?? ""
@@ -5193,6 +5290,11 @@ final class GhostInputController: IMKInputController {
                    caretLocation: selection.location
                ),
                pending.instruction.isEmpty {
+                // With the voice option on, a bare `@@` + Return listens.
+                if ServedConfiguration.instructedReplyVoice,
+                   startVoiceListening(pending, textBeforeCaret: text, bundle: bundle, selection: selection, client: client) {
+                    return .swallowed
+                }
                 showArmedHintAfterSwallowedReturn(pending, bundle: bundle, selection: selection, client: client)
                 recordInstructedReplyStage("armed-return")
                 return .swallowed
@@ -5220,6 +5322,30 @@ final class GhostInputController: IMKInputController {
             return .swallowed
         }
         lastSwallowedOffsetMismatch = nil
+        launchInstructedReply(
+            command,
+            textBeforeCaret: text,
+            selection: selection,
+            bundle: bundle,
+            client: client,
+            instructionIsSpoken: false
+        )
+        return .started
+    }
+
+    /// Starts writing the message for a verified `command`: the launch
+    /// frames go after the untouched command at the caret, and the app is
+    /// asked for the reply. Shared by a typed `@@ <instruction>` + Return and
+    /// a spoken instruction (the voice option), whose transcript arrives as
+    /// `command.instruction` over a bare `@@`.
+    private func launchInstructedReply(
+        _ command: InstructedReplyCommand,
+        textBeforeCaret text: String,
+        selection: NSRange,
+        bundle: String,
+        client: IMKTextInput,
+        instructionIsSpoken: Bool
+    ) {
         cancelPendingInstructedReplyVerification()
         cancelPendingCalmArtifactCleanup()
         clearInstructedReplyDeclinedNote(client)
@@ -5290,11 +5416,11 @@ final class GhostInputController: IMKInputController {
             bundle: bundle,
             instruction: command.instruction,
             draft: jobDraft,
-            refineText: refine?.previousReply
+            refineText: refine?.previousReply,
+            instructionIsSpoken: instructionIsSpoken
         )
         installClickMonitorIfNeeded(bundle: bundle)
-        recordInstructedReplyStage("writing")
-        return .started
+        recordInstructedReplyStage(instructionIsSpoken ? "writing-spoken" : "writing")
     }
 
     private func startInstructedReplyTasks(
@@ -5303,7 +5429,8 @@ final class GhostInputController: IMKInputController {
         bundle: String,
         instruction: String,
         draft rawDraft: String,
-        refineText: String?
+        refineText: String?,
+        instructionIsSpoken: Bool = false
     ) {
         guard var job = instructedReplyJob, job.id == jobID else { return }
         let sleep = sleepNanosecondsForTesting
@@ -5343,7 +5470,8 @@ final class GhostInputController: IMKInputController {
             fieldSessionIdentifier: fieldSessionIdentifier,
             opportunityID: replyID,
             refineText: refineText,
-            streamResponses: streamResponses
+            streamResponses: streamResponses,
+            instructionIsSpoken: instructionIsSpoken ? true : nil
         )
         let completion = instructedReplyCompletionForTesting
         let onPartial: @Sendable (GhostBrainResponse) -> Void = { [weak self] partial in
@@ -5362,7 +5490,8 @@ final class GhostInputController: IMKInputController {
                         refineText: refineText,
                         app: bundle,
                         replyID: replyID,
-                        streamResponses: streamResponses
+                        streamResponses: streamResponses,
+                        instructionIsSpoken: instructionIsSpoken
                     ),
                     onPartial
                 )
@@ -5376,6 +5505,7 @@ final class GhostInputController: IMKInputController {
                     instruction: instruction,
                     refineText: refineText,
                     streamResponses: streamResponses,
+                    instructionIsSpoken: instructionIsSpoken ? true : nil,
                     onPartial: onPartial
                 )
             }
@@ -6504,6 +6634,556 @@ final class GhostInputController: IMKInputController {
         recordInstructedReplyStage("discarded")
     }
 
+    // MARK: - Voice option (a bare `@@` + Return listens)
+
+    /// One listening session after a bare `@@`. Memory-only: the `@@` stays
+    /// untouched in the field, the listening line is marked after it at the
+    /// caret, and the app holds the microphone only while the session's
+    /// connection is open. `textBeforeCaret` and `selection` are the field
+    /// as it stood when listening began; any key other than Return or Escape
+    /// ends listening, so the writer cannot change it in between.
+    private struct VoiceListening {
+        let id: String
+        let bundleIdentifier: String
+        let command: PendingInstructedReplyCommand
+        let textBeforeCaret: String
+        let selection: NSRange
+        let fieldGeneration: Int
+        let style: [NSAttributedString.Key: Any]
+        let isCalmHost: Bool
+        /// Holding Space (let go to send) or hands-free after Return.
+        let mode: InstructedReplyFeel.ListeningMode
+        /// Hold mode only: Space read as down when listening began, so its
+        /// physical state is trusted to notice the let-go even if a host
+        /// never delivers the key up.
+        let pollsSpaceKey: Bool
+        var frameText: String
+        var tail = ""
+        var elapsedMilliseconds = 0
+        var levels: [Int] = []
+        /// Hold mode: when the held Space last repeated. Repeats stopping
+        /// means it was let go (key ups never reach an input method).
+        var lastSpaceRepeatUptime: TimeInterval?
+        var finishing = false
+        /// Set once the host stops reporting the marked line: never re-mark.
+        var framesStopped = false
+        var task: Task<Void, Never>?
+
+        var host: FeelHost { isCalmHost ? .calm : .native }
+        var caretLocation: Int { command.commandLocation + command.commandText.utf16.count }
+        var commandRange: NSRange { NSRange(location: command.commandLocation, length: command.commandText.utf16.count) }
+
+        /// The text typed before `@@` inside the read window.
+        var draft: String {
+            let ns = textBeforeCaret as NSString
+            let windowStart = selection.location - ns.length
+            let local = command.commandLocation - windowStart
+            guard local >= 0, local <= ns.length else { return "" }
+            return ns.substring(to: local)
+        }
+    }
+
+    /// Brief notes shown after the `@@` when listening ends with nothing to
+    /// send. Never inserted as real text.
+    static let voiceNoSpeechGhostNote = " — didn't catch that, hold space to try again"
+    static let voiceMicrophoneGhostNote = " — Tilde needs the microphone · System Settings › Privacy"
+    static let voiceSpeechUnavailableGhostNote = " — on-device speech isn't ready yet, try again soon"
+    static let voiceFailedGhostNote = " — couldn't listen"
+
+    /// The note for a terminal listening line without a transcript, or `nil`
+    /// when the armed hint should come back instead (the option was turned
+    /// off mid-listen).
+    static func voiceListeningNote(for response: GhostBrainResponse) -> String? {
+        switch response.voiceStopReason {
+        case .off: nil
+        case .noSpeech: voiceNoSpeechGhostNote
+        case .microphoneDenied: voiceMicrophoneGhostNote
+        case .speechUnavailable: voiceSpeechUnavailableGhostNote
+        case .blocked, .busy, .failed, nil: voiceFailedGhostNote
+        }
+    }
+
+    /// Starts listening after a bare `@@` + Return (hands-free) or a held
+    /// Space (hold). Returns `false` (and changes nothing) when the caret is
+    /// not at the field's growing edge.
+    private func startVoiceListening(
+        _ pending: PendingInstructedReplyCommand,
+        textBeforeCaret text: String,
+        bundle: String,
+        selection: NSRange,
+        client: IMKTextInput,
+        mode: InstructedReplyFeel.ListeningMode = .handsFree,
+        pollsSpaceKey: Bool = false
+    ) -> Bool {
+        guard voiceListening == nil, instructedReplyJob == nil else { return false }
+        // Any visible ghost goes first and is never committed.
+        dismiss(client, reason: .replaced)
+        guard SuggestionActivationPolicy.isAtGrowingEdge(
+            trailingTextAfterCaret: trailingTextAfterCaret(client, selection: selection)
+        ) else { return false }
+        discardInstructedReplyHint()
+        cancelPendingWork()
+        cancelCloudPauseWork(cancelInFlight: true)
+        let style = ghostStyle(client)
+        cachedGhostStyle = nil
+        let calm = usesCalmReveal(for: bundle)
+        let first = InstructedReplyFeel.listeningStartFrame(host: calm ? .calm : .native, mode: mode)
+        client.setMarkedText(
+            FeelMarkedText.attributedString(first, base: style, calm: calm),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        playFeel(first)
+        let id = UUID().uuidString
+        voiceListening = VoiceListening(
+            id: id,
+            bundleIdentifier: bundle,
+            command: pending,
+            textBeforeCaret: text,
+            selection: selection,
+            fieldGeneration: replyLabFieldGeneration,
+            style: style,
+            isCalmHost: calm,
+            mode: mode,
+            pollsSpaceKey: pollsSpaceKey,
+            frameText: first.text
+        )
+        installClickMonitorIfNeeded(bundle: bundle)
+        recordInstructedReplyStage(mode == .hold ? "listening-hold" : "listening")
+        let listen = voiceListenForTesting
+        let onPartial: @Sendable (GhostBrainResponse) -> Void = { [weak self] line in
+            Task { @MainActor [weak self] in
+                self?.noteVoiceListening(line, id: id)
+            }
+        }
+        voiceListening?.task = Task { [weak self] in
+            let response: GhostBrainResponse
+            if let listen {
+                response = await listen(id, bundle, onPartial)
+            } else {
+                response = await GhostBrainClient.listenForVoiceInstruction(
+                    sessionID: id,
+                    app: bundle,
+                    onPartial: onPartial
+                )
+            }
+            guard !Task.isCancelled else { return }
+            await self?.endVoiceListening(response, id: id)
+        }
+        return true
+    }
+
+    /// One live listening line from the app: re-mark the line with the
+    /// latest words and the elapsed time.
+    @MainActor
+    private func noteVoiceListening(_ line: GhostBrainResponse, id: String) {
+        ServedConfiguration.adopt(line)
+        guard var listening = voiceListening, listening.id == id, !listening.finishing,
+              let live = line.voiceListening else { return }
+        guard !isSecureEventInputEnabled() else {
+            cancelVoiceListening(activeClient(), reason: .secureInput)
+            return
+        }
+        listening.tail = live.tail
+        listening.elapsedMilliseconds = live.elapsedMilliseconds
+        listening.levels = live.levels
+        if listening.mode == .hold, isHeldSpaceReleased(listening), let client = activeClient() {
+            // Space was let go without a key up reaching this keyboard.
+            voiceListening = listening
+            finishVoiceListening(client)
+            return
+        }
+        defer { voiceListening = listening }
+        guard !listening.framesStopped,
+              let client = activeClient(),
+              (client.bundleIdentifier() ?? "") == listening.bundleIdentifier else { return }
+        let marked = client.markedRange()
+        guard marked.location != NSNotFound, marked.length > 0 else {
+            // The host no longer shows the line; never mark a second copy.
+            listening.framesStopped = true
+            return
+        }
+        let frame = InstructedReplyFeel.listeningFrame(
+            tail: live.tail,
+            elapsedMilliseconds: live.elapsedMilliseconds,
+            levels: live.levels,
+            tick: live.elapsedMilliseconds / VoiceListeningPulse.milliseconds,
+            host: listening.host,
+            mode: listening.mode
+        )
+        client.setMarkedText(
+            FeelMarkedText.attributedString(frame, base: listening.style, calm: listening.isCalmHost),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        listening.frameText = frame.text
+    }
+
+    private enum VoiceListeningPulse {
+        static let milliseconds = 500
+    }
+
+    /// Return (or letting go of a held Space) while listening: ask the app
+    /// to stop and send what it heard.
+    /// The transcript arrives as the listen connection's terminal line.
+    private func finishVoiceListening(_ client: IMKTextInput) {
+        guard var listening = voiceListening, !listening.finishing else { return }
+        listening.finishing = true
+        if !listening.framesStopped {
+            let marked = client.markedRange()
+            if marked.location != NSNotFound, marked.length > 0 {
+                let frame = InstructedReplyFeel.listeningFinishingFrame(tail: listening.tail, host: listening.host)
+                client.setMarkedText(
+                    FeelMarkedText.attributedString(frame, base: listening.style, calm: listening.isCalmHost),
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: Self.unset
+                )
+                listening.frameText = frame.text
+            }
+        }
+        voiceListening = listening
+        recordInstructedReplyStage("listening-finish")
+        let id = listening.id
+        if let onVoiceFinishForTesting {
+            onVoiceFinishForTesting(id)
+        } else {
+            Task.detached(priority: .userInitiated) {
+                _ = await GhostBrainClient.finishVoiceInstruction(sessionID: id)
+            }
+        }
+    }
+
+    /// The listen connection's terminal line: a transcript becomes the
+    /// instruction over the untouched `@@` and the reply is written exactly
+    /// like a typed `@@ <instruction>`; anything else shows a brief note.
+    @MainActor
+    private func endVoiceListening(_ response: GhostBrainResponse, id: String) {
+        ServedConfiguration.adopt(response)
+        guard let listening = voiceListening, listening.id == id else { return }
+        voiceListening = nil
+        removeClickMonitorIfIdle()
+        guard let client = activeClient(),
+              !isSecureEventInputEnabled(),
+              (client.bundleIdentifier() ?? "") == listening.bundleIdentifier,
+              listening.fieldGeneration == replyLabFieldGeneration else {
+            clearVoiceListeningLine(listening, client: activeClient())
+            recordInstructedReplyStage("listening-lost")
+            return
+        }
+        let commandIntact = client.attributedSubstring(from: listening.commandRange)?.string
+            == listening.command.commandText
+        if response.final,
+           response.outcome == .suggestion,
+           let transcript = response.suggestion?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !transcript.isEmpty {
+            guard commandIntact, ServedConfiguration.cloudPauseEnabled else {
+                clearVoiceListeningLine(listening, client: client)
+                recordInstructedReplyStage("listening-lost")
+                return
+            }
+            let command = InstructedReplyCommand(
+                instruction: VoiceInstructionPolicy.boundedTranscript(transcript),
+                draft: listening.draft,
+                commandText: listening.command.commandText,
+                commandRange: listening.commandRange
+            )
+            launchInstructedReply(
+                command,
+                textBeforeCaret: listening.textBeforeCaret,
+                selection: listening.selection,
+                bundle: listening.bundleIdentifier,
+                client: client,
+                instructionIsSpoken: true
+            )
+            return
+        }
+        clearVoiceListeningLine(listening, client: client)
+        recordInstructedReplyStage("listening-" + (response.voiceStopReason?.rawValue ?? "failed"))
+        guard commandIntact else { return }
+        guard let note = Self.voiceListeningNote(for: response) else {
+            showArmedHintAfterSwallowedReturn(
+                listening.command,
+                bundle: listening.bundleIdentifier,
+                selection: listening.selection,
+                client: client
+            )
+            return
+        }
+        showVoiceListeningNote(note, listening: listening, client: client, cue: response.voiceStopReason == .noSpeech ? .declined : .fail)
+    }
+
+    private func showVoiceListeningNote(
+        _ note: String,
+        listening: VoiceListening,
+        client: IMKTextInput,
+        cue: FeelSoundCue
+    ) {
+        discardInstructedReplyDeclinedNote()
+        client.setMarkedText(
+            NSAttributedString(string: note, attributes: listening.style),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        let noteID = UUID()
+        let delay = instructedReplyDeclinedNoteNanoseconds
+        let sleep = sleepNanosecondsForTesting
+        let dismissTask = Task { @MainActor [weak self] in
+            if let sleep {
+                try? await sleep(delay)
+            } else {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.instructedReplyDeclinedNote?.id == noteID else {
+                return
+            }
+            self.clearInstructedReplyDeclinedNote(self.activeClient())
+        }
+        instructedReplyDeclinedNote = InstructedReplyDeclinedNote(
+            id: noteID,
+            bundleIdentifier: listening.bundleIdentifier,
+            commandRange: listening.commandRange,
+            commandText: listening.command.commandText,
+            startLocation: listening.caretLocation,
+            text: note,
+            dismissTask: dismissTask
+        )
+        installClickMonitorIfNeeded(bundle: listening.bundleIdentifier)
+        playFeelCue(cue)
+    }
+
+    // MARK: Hold Space to talk
+
+    /// A Space after a bare `@@`, swallowed until it proves to be a tap or
+    /// a hold. `hint` is the armed hint the Space arrived over.
+    private struct VoiceHoldPending {
+        let id: UUID
+        let hint: InstructedReplyHint
+        var task: Task<Void, Never>?
+    }
+
+    /// The writer's key repeat timing (System Settings › Keyboard), read
+    /// once: macOS starts repeating a held key after `initial` and then
+    /// every `interval`. Hold-to-talk is built on those repeats because an
+    /// input method never receives key ups.
+    static let keyRepeat: (initial: TimeInterval, interval: TimeInterval) = {
+        let defaults = UserDefaults.standard
+        let initialTicks = defaults.object(forKey: "InitialKeyRepeat") as? Int ?? 25
+        let intervalTicks = defaults.object(forKey: "KeyRepeat") as? Int ?? 6
+        return (
+            initial: min(2.0, max(0.1, Double(initialTicks) * 0.015)),
+            interval: min(1.0, max(0.015, Double(intervalTicks) * 0.015))
+        )
+    }()
+
+    /// How long a Space after a bare `@@` may wait for its first repeat
+    /// before it counts as a tap.
+    static var voiceHoldNanoseconds: UInt64 {
+        UInt64((keyRepeat.initial + 0.15) * 1_000_000_000)
+    }
+
+    /// Repeats stopping for this long means Space was let go.
+    static var voiceHoldReleaseGap: TimeInterval {
+        max(0.15, keyRepeat.interval * 4)
+    }
+    /// Whether this keyboard has ever received a Space key up; once it has,
+    /// a missing key up means Space is still held.
+    private var observedSpaceKeyUp = false
+
+    /// Starts the tap-or-hold wait when Space arrives over the armed hint of
+    /// a bare `@@` with Talk to `@@` on. The hint goes back up meanwhile.
+    private func beginVoiceHoldIfArmed(_ hint: InstructedReplyHint, client: IMKTextInput) -> Bool {
+        guard ServedConfiguration.instructedReplyVoice,
+              voiceListening == nil,
+              voiceHoldPending == nil,
+              instructedReplyJob == nil,
+              !isSecureEventInputEnabled(),
+              hint.kind == .armed,
+              hint.bundleIdentifier == (client.bundleIdentifier() ?? ""),
+              hint.fieldGeneration == replyLabFieldGeneration,
+              String(hint.commandText.dropFirst(2)).trimmingCharacters(in: .whitespaces).isEmpty else {
+            return false
+        }
+        showArmedHint(for: hint, commandText: hint.commandText, client: client)
+        let id = UUID()
+        let sleep = voiceHoldSleepForTesting
+        voiceHoldPending = VoiceHoldPending(id: id, hint: hint)
+        voiceHoldPending?.task = Task { @MainActor [weak self] in
+            if let sleep {
+                await sleep(Self.voiceHoldNanoseconds)
+            } else {
+                try? await Task.sleep(nanoseconds: Self.voiceHoldNanoseconds)
+            }
+            guard !Task.isCancelled else { return }
+            self?.voiceHoldDelayElapsed(id: id)
+        }
+        recordInstructedReplyStage("hold-wait")
+        return true
+    }
+
+    /// No repeat arrived in time. If neither a key up nor the window server
+    /// can confirm Space is held, it was a tap.
+    @MainActor
+    private func voiceHoldDelayElapsed(id: UUID) {
+        guard let pending = voiceHoldPending, pending.id == id else { return }
+        guard let client = activeClient(),
+              (client.bundleIdentifier() ?? "") == pending.hint.bundleIdentifier else {
+            dropVoiceHold()
+            return
+        }
+        guard spaceKeyIsDown() || observedSpaceKeyUp else {
+            resolveVoiceHoldAsSpace(client)
+            return
+        }
+        confirmVoiceHold(client: client, byRepeat: false)
+    }
+
+    /// Space is held: listen until it is let go.
+    private func confirmVoiceHold(client: IMKTextInput, byRepeat: Bool) {
+        guard let pending = voiceHoldPending,
+              (client.bundleIdentifier() ?? "") == pending.hint.bundleIdentifier else {
+            dropVoiceHold()
+            return
+        }
+        pending.task?.cancel()
+        let physicallyDown = spaceKeyIsDown()
+        voiceHoldPending = nil
+        suspendInstructedReplyHint(client)
+        let selection = client.selectedRange()
+        guard selection.location != NSNotFound, selection.length == 0,
+              let text = Self.readableReplyLabContext(
+                  isSecureInput: isSecureEventInputEnabled(),
+                  selection: selection,
+                  readSubstring: { client.attributedSubstring(from: $0)?.string }
+              ),
+              let command = Self.pendingInstructedReplyCommand(textBeforeCaret: text, caretLocation: selection.location),
+              command.instruction.isEmpty,
+              startVoiceListening(
+                  command,
+                  textBeforeCaret: text,
+                  bundle: pending.hint.bundleIdentifier,
+                  selection: selection,
+                  client: client,
+                  mode: .hold,
+                  pollsSpaceKey: physicallyDown
+              ) else {
+            showArmedHint(for: pending.hint, commandText: pending.hint.commandText, client: client)
+            return
+        }
+        if byRepeat {
+            voiceListening?.lastSpaceRepeatUptime = voiceUptime()
+        }
+    }
+
+    /// Whether a held Space has been let go, from whichever signal this
+    /// session can trust: repeats that stopped, or the window server.
+    private func isHeldSpaceReleased(_ listening: VoiceListening) -> Bool {
+        if listening.pollsSpaceKey, !spaceKeyIsDown() { return true }
+        if let last = listening.lastSpaceRepeatUptime,
+           voiceUptime() - last > Self.voiceHoldReleaseGap {
+            return true
+        }
+        return false
+    }
+
+    private func voiceUptime() -> TimeInterval {
+        voiceUptimeForTesting?() ?? ProcessInfo.processInfo.systemUptime
+    }
+
+    /// The Space was a tap: type it now, after the `@@`, and bring the
+    /// armed hint back after `@@ `.
+    private func resolveVoiceHoldAsSpace(_ client: IMKTextInput) {
+        guard let pending = voiceHoldPending else { return }
+        voiceHoldPending = nil
+        pending.task?.cancel()
+        suspendInstructedReplyHint(client)
+        guard !isSecureEventInputEnabled(),
+              (client.bundleIdentifier() ?? "") == pending.hint.bundleIdentifier else { return }
+        client.insertText(" ", replacementRange: Self.unset)
+        recordInstructedReplyStage("hold-tap")
+        showArmedHint(for: pending.hint, commandText: pending.hint.commandText + " ", client: client)
+    }
+
+    /// Forgets a pending tap-or-hold Space without typing it.
+    private func dropVoiceHold() {
+        guard let pending = voiceHoldPending else { return }
+        voiceHoldPending = nil
+        pending.task?.cancel()
+    }
+
+    private func showArmedHint(for hint: InstructedReplyHint, commandText: String, client: IMKTextInput) {
+        let plan = InstructedReplyHintPlan(
+            kind: .armed,
+            bundleIdentifier: hint.bundleIdentifier,
+            commandLocation: hint.commandLocation,
+            commandText: commandText,
+            previous: hint,
+            typed: nil
+        )
+        showInstructedReplyHint(
+            plan,
+            frames: [InstructedReplyFeel.armedHintFrame(
+                host: hint.isCalmHost ? .calm : .native,
+                cloudPauseEnabled: true,
+                voiceEnabled: ServedConfiguration.instructedReplyVoice
+            )],
+            client: client,
+            delaysOnCalmHost: false
+        )
+    }
+
+    /// Key ups reach this keyboard only for Talk to `@@`: letting go of a
+    /// held Space sends, and a quick one types the space. Every other key
+    /// up goes to the host.
+    private func handleKeyUp(_ event: NSEvent, client: IMKTextInput?) -> Bool {
+        guard event.keyCode == 49 else { return false }
+        observedSpaceKeyUp = true
+        guard let client = client ?? activeClient() else { return false }
+        if isSecureEventInputEnabled() {
+            dropVoiceHold()
+            cancelVoiceListening(client, reason: .secureInput)
+            return false
+        }
+        if voiceHoldPending != nil {
+            resolveVoiceHoldAsSpace(client)
+            return true
+        }
+        if let listening = voiceListening, listening.mode == .hold, !listening.finishing {
+            finishVoiceListening(client)
+            return true
+        }
+        return false
+    }
+
+    private func spaceKeyIsDown() -> Bool {
+        if let spaceKeyIsDownForTesting { return spaceKeyIsDownForTesting() }
+        return CGEventSource.keyState(.combinedSessionState, key: 49)
+    }
+
+    /// Ends listening without sending: the app turns the microphone off when
+    /// the connection closes, and only the marked line is removed.
+    private func cancelVoiceListening(_ client: IMKTextInput?, reason: InstructedReplyRestoreReason) {
+        dropVoiceHold()
+        guard let listening = voiceListening else { return }
+        voiceListening = nil
+        listening.task?.cancel()
+        removeClickMonitorIfIdle()
+        clearVoiceListeningLine(listening, client: client)
+        recordInstructedReplyStage("listening-cancelled", reason: reason)
+    }
+
+    private func clearVoiceListeningLine(_ listening: VoiceListening, client: IMKTextInput?) {
+        clearInstructedReplyOverlay(
+            client,
+            bundle: listening.bundleIdentifier,
+            anchorRange: listening.commandRange,
+            anchorText: listening.command.commandText,
+            startLocation: listening.caretLocation,
+            text: listening.frameText
+        )
+    }
+
     // MARK: - Instructed reply feel (armed hint, flip, steering, menu bar)
 
     /// Sound for one `@@` cue: only while the app stamps `@@` sounds on (the
@@ -6584,6 +7264,7 @@ final class GhostInputController: IMKInputController {
     ) -> InstructedReplyHintPlan? {
         guard !secureInput,
               instructedReplyJob == nil,
+              voiceListening == nil,
               instructedReplyDeclinedNote == nil else { return nil }
         let bundle = observation.bundle
         guard !bundle.isEmpty, !Self.isOutcomeExcluded(bundleIdentifier: bundle) else { return nil }
@@ -6657,10 +7338,11 @@ final class GhostInputController: IMKInputController {
         case .needsCloudPause:
             return [InstructedReplyFeel.armedHintFrame(host: host, cloudPauseEnabled: false)]
         case .armed:
+            let voice = ServedConfiguration.instructedReplyVoice
             if plan.previous?.kind == .armed {
-                return [InstructedReplyFeel.armedHintFrame(host: host, cloudPauseEnabled: true)]
+                return [InstructedReplyFeel.armedHintFrame(host: host, cloudPauseEnabled: true, voiceEnabled: voice)]
             }
-            return InstructedReplyFeel.armFrames(host: host, cloudPauseEnabled: true)
+            return InstructedReplyFeel.armFrames(host: host, cloudPauseEnabled: true, voiceEnabled: voice)
         case .runway:
             if plan.typed == " " {
                 return InstructedReplyFeel.runwayPulseFrames(host: host)
@@ -6691,7 +7373,11 @@ final class GhostInputController: IMKInputController {
         let host: FeelHost = usesCalmReveal(for: bundle) ? .calm : .native
         showInstructedReplyHint(
             plan,
-            frames: [InstructedReplyFeel.armedHintFrame(host: host, cloudPauseEnabled: true)],
+            frames: [InstructedReplyFeel.armedHintFrame(
+                host: host,
+                cloudPauseEnabled: true,
+                voiceEnabled: ServedConfiguration.instructedReplyVoice
+            )],
             client: client,
             delaysOnCalmHost: false
         )
@@ -6710,6 +7396,7 @@ final class GhostInputController: IMKInputController {
         guard let first = frames.first,
               !state.isVisible,
               instructedReplyJob == nil,
+              voiceListening == nil,
               instructedReplyDeclinedNote == nil,
               instructedReplyFlipLabel == nil,
               !isSecureEventInputEnabled() else { return }
@@ -7119,6 +7806,7 @@ final class GhostInputController: IMKInputController {
         guard let fresh = freshInstructedReply,
               fresh.takes.count > 1,
               instructedReplyJob == nil,
+              voiceListening == nil,
               instructedReplyHint == nil,
               instructedReplyDeclinedNote == nil,
               !state.isVisible,
@@ -7339,6 +8027,7 @@ final class GhostInputController: IMKInputController {
     var instructedReplyPhaseForTesting: WritingPhase? { instructedReplyJob?.phase }
 
     var isInstructedReplyWritingForTesting: Bool { instructedReplyJob != nil }
+    var isVoiceListeningForTesting: Bool { voiceListening != nil }
     var isInstructedReplyDeclinedNoteVisibleForTesting: Bool { instructedReplyDeclinedNote != nil }
     var instructedReplyIDForTesting: String? { instructedReplyJob?.replyID }
     var scheduleRevisionForTesting: Int { scheduleRevision }

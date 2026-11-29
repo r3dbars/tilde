@@ -287,6 +287,10 @@ public struct ServedInteractionPolicy: Equatable, Sendable {
     /// stays `false` when an older app omits the field. Ghost-suggestion
     /// accept sounds remain banned; this covers only `@@`.
     public private(set) var instructedReplySounds: Bool
+    /// Whether the app last stamped the `@@` voice option on (the
+    /// "Talk to @@" setting and Cloud Pause both on). Starts `false` and
+    /// stays `false` when an older app omits the field.
+    public private(set) var instructedReplyVoice: Bool
 
     public init(default policy: InteractionPolicy) {
         self.policy = policy
@@ -294,6 +298,7 @@ public struct ServedInteractionPolicy: Equatable, Sendable {
         cloudPauseEnabled = false
         replyLabEnabled = false
         instructedReplySounds = false
+        instructedReplyVoice = false
     }
 
     /// Returns true when the policy changed.
@@ -310,6 +315,9 @@ public struct ServedInteractionPolicy: Equatable, Sendable {
         }
         if let enabled = response.instructedReplySounds {
             instructedReplySounds = enabled
+        }
+        if let enabled = response.instructedReplyVoice {
+            instructedReplyVoice = enabled
         }
         guard let served = response.interaction, served != policy else { return false }
         policy = served

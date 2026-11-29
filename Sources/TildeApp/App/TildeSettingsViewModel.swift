@@ -84,6 +84,8 @@ final class TildeSettingsViewModel: ObservableObject {
     @Published private(set) var cloudPauseThinkerEnabled = false
     @Published private(set) var cloudPauseBackend: CloudPauseBackendChoice = .antigravityHydrogen
     @Published private(set) var instructedReplySoundsEnabled = true
+    @Published private(set) var instructedReplyVoiceEnabled = false
+    @Published private(set) var instructedReplyVoiceStatus: String?
     @Published private(set) var selectedProductionModel: TildeModelChoice?
     @Published private(set) var selectedPreviewModel: PreviewModelChoice?
     @Published private(set) var hasLocalOCREvaluationSamples = false
@@ -190,6 +192,9 @@ final class TildeSettingsViewModel: ObservableObject {
         cloudPauseThinkerEnabled = settings.cloudPauseThinkerEnabled
         cloudPauseBackend = settings.cloudPauseBackend
         instructedReplySoundsEnabled = settings.instructedReplySoundsEnabled
+        instructedReplyVoiceEnabled = settings.instructedReplyVoiceEnabled
+        instructedReplyVoiceStatus = Self.voiceStatus(enabled: instructedReplyVoiceEnabled, model: ParakeetModelStore.shared.status)
+        if instructedReplyVoiceEnabled { observeSpeechModelIfNeeded() }
         selectedProductionModel = appDelegate?.selectedProductionModel()
         selectedPreviewModel = appDelegate?.selectedPreviewModel()
         Task { [weak self] in
@@ -375,6 +380,65 @@ final class TildeSettingsViewModel: ObservableObject {
     func setInstructedReplySoundsEnabled(_ enabled: Bool) {
         settings.instructedReplySoundsEnabled = enabled
         instructedReplySoundsEnabled = enabled
+    }
+
+    /// "Talk to @@": turning it on asks macOS for microphone access once
+    /// and downloads the pinned Parakeet speech model (about 465 MB) into
+    /// Tilde's model folder. It never listens until the writer holds Space
+    /// (or presses Return) after a bare `@@`.
+    func setInstructedReplyVoiceEnabled(_ enabled: Bool) {
+        settings.instructedReplyVoiceEnabled = enabled
+        instructedReplyVoiceEnabled = enabled
+        instructedReplyVoiceStatus = Self.voiceStatus(enabled: enabled, model: ParakeetModelStore.shared.status)
+        guard enabled else { return }
+        observeSpeechModelIfNeeded()
+        Task { @MainActor [weak self] in
+            let granted = await VoiceInstructionMicrophone.requestIfNeeded()
+            guard let self, self.instructedReplyVoiceEnabled else { return }
+            guard granted else {
+                self.refreshInstructedReplyVoiceStatus()
+                return
+            }
+            // Apple's recognizer covers the minutes until Parakeet lands.
+            _ = await OnDeviceVoiceInstructionTranscriber.prepareSpeechModel()
+            _ = await VoiceInstructionTranscriberFactory.prepare()
+            self.refreshInstructedReplyVoiceStatus()
+        }
+    }
+
+    private var speechModelObservation: UUID?
+
+    private func observeSpeechModelIfNeeded() {
+        guard speechModelObservation == nil else { return }
+        speechModelObservation = ParakeetModelStore.shared.observe { _ in
+            Task { @MainActor [weak self] in self?.refreshInstructedReplyVoiceStatus() }
+        }
+    }
+
+    private func refreshInstructedReplyVoiceStatus() {
+        instructedReplyVoiceStatus = Self.voiceStatus(
+            enabled: instructedReplyVoiceEnabled,
+            model: ParakeetModelStore.shared.status
+        )
+    }
+
+    private static func voiceStatus(enabled: Bool, model: ParakeetModelStore.Status) -> String? {
+        guard enabled else { return nil }
+        if VoiceInstructionMicrophone.status == .denied {
+            return "Microphone access is off. Turn on Tilde in System Settings › Privacy & Security › Microphone."
+        }
+        switch model {
+        case .downloading(let fraction):
+            return "Downloading the Parakeet speech model… \(Int((fraction * 100).rounded()))% of 465 MB. Talk to @@ uses Apple's recognizer until it's done."
+        case .failed:
+            return "Couldn't download the Parakeet speech model. Tilde will try again the next time you talk to @@; Apple's recognizer works meanwhile."
+        case .missing, .installed:
+            return nil
+        }
+    }
+
+    var instructedReplyVoiceExplanation: String {
+        "Type @@, then hold Space to talk and let go to send (or press Return to talk hands-free, up to 5 minutes). Parakeet transcribes on this Mac, audio is never saved or sent, and only the scrubbed transcript goes to your Cloud Pause model, like a typed @@."
     }
 
     var cloudPauseThinkerExplanation: String {

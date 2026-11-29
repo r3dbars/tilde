@@ -53,6 +53,7 @@ struct TildeSettings {
         case cloudPauseSendsPersonalVoice = "CloudPauseSendsPersonalVoice"
         case cloudPauseSendsRichContext = "CloudPauseSendsRichContext"
         case instructedReplySoundsEnabled = "InstructedReplySoundsEnabled"
+        case instructedReplyVoiceEnabled = "InstructedReplyVoiceEnabled"
     }
 
     static let currentSetupVersion = 2
@@ -160,6 +161,15 @@ struct TildeSettings {
     var instructedReplySoundsEnabled: Bool {
         get { app.object(forKey: AppKey.instructedReplySoundsEnabled.rawValue) as? Bool ?? true }
         nonmutating set { app.set(newValue, forKey: AppKey.instructedReplySoundsEnabled.rawValue) }
+    }
+
+    /// The `@@` voice option ("Talk to @@"): a bare `@@` + Return listens
+    /// through the microphone and an on-device transcript becomes the
+    /// instruction. Strictly OFF by default, and effective only while Cloud
+    /// Pause Thinker is on. Audio never leaves the Mac and is never saved.
+    var instructedReplyVoiceEnabled: Bool {
+        get { app.object(forKey: AppKey.instructedReplyVoiceEnabled.rawValue) as? Bool ?? false }
+        nonmutating set { app.set(newValue, forKey: AppKey.instructedReplyVoiceEnabled.rawValue) }
     }
 
     /// Selected Tier-2 Cloud Pause Thinker backend when opt-in Cloud Pause

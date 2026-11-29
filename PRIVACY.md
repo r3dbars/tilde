@@ -277,6 +277,35 @@ that key is what makes the deletion irreversible, with the same caveats
 about backups, snapshots, and wear-leveling that apply to Personal History
 today.
 
+## Microphone (Talk to @@)
+
+Tilde uses the microphone only for the optional "Talk to @@" setting, which is
+off by default and works only while Cloud Pause Thinker is on. Turning it on
+asks macOS for microphone access once. After that, Tilde listens only after you
+type `@@` and then hold Space (it stops when you let go) or press Return (it
+stops when you press Return again). It also stops when you press Escape or any
+other key, click, switch away, or Secure Input turns on, and on its own after
+5 minutes.
+
+Speech is transcribed on this Mac by NVIDIA's Parakeet speech model running on
+the Neural Engine. Turning the setting on downloads that model once (21 files,
+about 465 MB) from this fixed Hugging Face revision:
+
+`https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v2-coreml/tree/ee09c569f73759e6d44c9bd16766f477b2b36d39`
+
+Each file is accepted only at its pinned size and SHA-256, and the requests
+carry none of your data. Until the download finishes, Apple's on-device speech
+recognizer is used instead; macOS may download its own speech model for your
+language, which also carries none of your data. Parakeet TDT 0.6B v2 is
+published by NVIDIA under CC-BY-4.0.
+
+Audio is kept in memory only while you talk. It is never saved, logged, or sent
+anywhere. While you talk, the field shows a small five-bar meter of your
+voice's loudness: levels only, never audio. The
+text transcript becomes your `@@` instruction and is treated exactly like a
+typed one: secrets are scrubbed on the Mac before it goes to your Cloud Pause
+model. Excluded apps never listen.
+
 ## Network behavior
 
 Autocomplete does not use the internet after setup. The signed app contains

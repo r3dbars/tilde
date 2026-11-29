@@ -26,6 +26,10 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     /// Bound for `.instructedReply`'s `refineText`: the previous fresh `@@`
     /// reply the writer is steering with a follow-up like `@@ shorter`.
     public static let maximumRefineCharacters = 1_000
+    /// Bound for a spoken `@@` instruction (`instructionIsSpoken == true`):
+    /// about five minutes of talking. Typed instructions keep
+    /// `maximumInstructionCharacters`.
+    public static let maximumSpokenInstructionCharacters = VoiceInstructionPolicy.maximumTranscriptCharacters
 
     public let v: Int
     public let context: String
@@ -70,6 +74,15 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     /// a fixed reason token and a duration). Local IPC only; the app drops it
     /// unless Cloud Pause is on. `nil` for every other request.
     public let instructedReplyEvent: InstructedReplyEvent?
+    /// `.instructedReply` only: `true` when `instruction` is an on-device
+    /// transcript of the writer talking (the `@@` voice option) rather than
+    /// typed text. It allows up to `maximumSpokenInstructionCharacters` and
+    /// tells the prompt to take intent and facts, not wording. Every other
+    /// request kind must omit it.
+    public let instructionIsSpoken: Bool?
+    /// The `@@` voice option's listen/finish control message. Local IPC only;
+    /// carries no audio and no text. `nil` for every other request.
+    public let voiceInstruction: VoiceInstructionCommand?
 
     public var supportsStreamingResponses: Bool { streamResponses == true }
     public var effectiveKind: GhostBrainRequestKind { requestKind ?? .standard }
@@ -83,7 +96,8 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         requestKind: GhostBrainRequestKind? = nil,
         instruction: String? = nil,
         refineText: String? = nil,
-        streamResponses: Bool? = nil
+        streamResponses: Bool? = nil,
+        instructionIsSpoken: Bool? = nil
     ) {
         self.v = Self.version
         self.context = context
@@ -103,16 +117,29 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instruction = instruction
         self.refineText = refineText
         self.instructedReplyEvent = nil
+        self.instructionIsSpoken = instructionIsSpoken
+        self.voiceInstruction = nil
+    }
+
+    /// The instruction bound for this request: spoken instructions get room
+    /// for a few minutes of talking.
+    public var maximumInstructionCharactersForRequest: Int {
+        instructionIsSpoken == true ? Self.maximumSpokenInstructionCharacters : Self.maximumInstructionCharacters
     }
 
     /// Wire validity of the `instruction` field: present, non-blank, and at
     /// most `maximumInstructionCharacters` exactly when the request is an
     /// `.instructedReply`; absent for every other kind.
     public var hasValidInstructionForKind: Bool {
-        guard effectiveKind == .instructedReply else { return instruction == nil }
-        guard let instruction,
+        guard effectiveKind == .instructedReply else {
+            return instruction == nil && instructionIsSpoken == nil
+        }
+        // `instructionIsSpoken` is either absent or `true`; `false` is not a
+        // separate wire state.
+        guard instructionIsSpoken != false,
+              let instruction,
               !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              instruction.count <= Self.maximumInstructionCharacters else {
+              instruction.count <= maximumInstructionCharactersForRequest else {
             return false
         }
         return true
@@ -145,7 +172,8 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         fieldSessionIdentifier: String? = nil,
         opportunityID: String? = nil,
         refineText: String? = nil,
-        streamResponses: Bool? = nil
+        streamResponses: Bool? = nil,
+        instructionIsSpoken: Bool? = nil
     ) -> String {
         func fits(_ candidate: String) -> Bool {
             guard candidate.count <= maximumContextCharacters else { return false }
@@ -157,7 +185,8 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
                 requestKind: .instructedReply,
                 instruction: instruction,
                 refineText: refineText,
-                streamResponses: streamResponses
+                streamResponses: streamResponses,
+                instructionIsSpoken: instructionIsSpoken
             )
             guard let data = try? JSONEncoder().encode(request) else { return false }
             return data.count + 1 <= maximumWireBytes
@@ -213,6 +242,8 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instruction = nil
         self.refineText = nil
         self.instructedReplyEvent = nil
+        self.instructionIsSpoken = nil
+        self.voiceInstruction = nil
     }
 
     public init(replyOutcomeEvent: ReplyOutcomeEvent) {
@@ -230,6 +261,8 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instruction = nil
         self.refineText = nil
         self.instructedReplyEvent = nil
+        self.instructionIsSpoken = nil
+        self.voiceInstruction = nil
     }
 
     public init(instructedReplyEvent: InstructedReplyEvent) {
@@ -247,6 +280,8 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instruction = nil
         self.refineText = nil
         self.instructedReplyEvent = instructedReplyEvent
+        self.instructionIsSpoken = nil
+        self.voiceInstruction = nil
     }
 
     public init(screenMemoryEvent: ScreenMemoryInputEvent) {
@@ -264,6 +299,155 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.instruction = nil
         self.refineText = nil
         self.instructedReplyEvent = nil
+        self.instructionIsSpoken = nil
+        self.voiceInstruction = nil
+    }
+
+    /// The `@@` voice option's control message. `app` is the host the
+    /// writer is talking into (checked against the excluded apps on
+    /// `.listen`); `.finish` carries none.
+    public init(voiceInstruction: VoiceInstructionCommand, app: String? = nil) {
+        self.v = Self.version
+        self.context = ""
+        self.app = voiceInstruction.action == .listen ? app : nil
+        self.personalHistoryEvents = nil
+        self.screenMemoryEvent = nil
+        self.streamResponses = voiceInstruction.action == .listen ? true : nil
+        self.fieldSessionIdentifier = nil
+        self.experimentArm = nil
+        self.opportunityID = nil
+        self.requestKind = nil
+        self.replyOutcomeEvent = nil
+        self.instruction = nil
+        self.refineText = nil
+        self.instructedReplyEvent = nil
+        self.instructionIsSpoken = nil
+        self.voiceInstruction = voiceInstruction
+    }
+}
+
+/// The `@@` voice option's control message from the input method to the
+/// app. `.listen` opens one streaming connection: the app turns the
+/// microphone on, transcribes on-device, and answers with non-final
+/// listening lines and one terminal transcript line. `.finish` (a separate,
+/// one-shot connection naming the same session) asks the app to stop
+/// listening and send what it heard. Closing the `.listen` connection
+/// cancels: the microphone stops and nothing is kept.
+public struct VoiceInstructionCommand: Codable, Equatable, Sendable {
+    public enum Action: String, Codable, Sendable {
+        case listen
+        case finish
+    }
+
+    public let action: Action
+    /// Random UUID the keyboard minted for this listening session.
+    public let sessionID: String
+
+    public init(action: Action, sessionID: String) {
+        self.action = action
+        self.sessionID = sessionID
+    }
+
+    public var isValid: Bool { UUID(uuidString: sessionID) != nil }
+}
+
+/// Fixed bounds for the `@@` voice option, shared by the app and the input
+/// method.
+public enum VoiceInstructionPolicy {
+    /// A safety net, not a budget: listening stops on its own after five
+    /// minutes and sends what it heard.
+    public static let maximumListeningMilliseconds = 300_000
+    /// The input method shows a countdown in the last 30 seconds.
+    public static let countdownMilliseconds = 30_000
+    /// About five minutes of talking.
+    public static let maximumTranscriptCharacters = 6_000
+    /// The terminal transcript line must fit the input method's 8 KB line,
+    /// so a long multibyte transcript keeps its first 7,000 UTF-8 bytes.
+    public static let maximumTranscriptUTF8Bytes = 7_000
+    /// Live listening lines carry everything heard so far, up to this many
+    /// UTF-8 bytes (about five minutes of talking), leaving room in the
+    /// 8 KB line for the dot strip and stamps; past it, the newest words.
+    public static let maximumLiveTextUTF8Bytes = 6_000
+    /// The most levels a listening line may carry (older keyboards drew a
+    /// scrolling history this wide).
+    public static let levelColumns = 28
+    /// The dot strip's speech bands, low to high: the app sends one level
+    /// per band, already smoothed, on every listening line.
+    public static let levelBands = 5
+    /// Levels run 0 (silence) through 8 (loud).
+    public static let maximumLevel = 8
+
+    /// `levels` when it is a dot strip this keyboard can draw; `nil`
+    /// otherwise, so a malformed strip never costs the listening line.
+    public static func validLevels(_ levels: [Int]?) -> [Int]? {
+        guard let levels, levels.count <= levelColumns,
+              levels.allSatisfy({ (0...maximumLevel).contains($0) }) else { return nil }
+        return levels
+    }
+
+    /// Quieter than this is the room, not the writer: level 0.
+    public static let levelFloorDecibels: Float = -55
+    /// Ordinary speech at laptop distance reaches the top (level 8) here.
+    public static let levelCeilingDecibels: Float = -30
+
+    /// One microphone RMS level (0...1) as a dot-strip level: the room is
+    /// 0, ordinary speech fills most of the strip, raised speech tops it.
+    public static func level(forRMS rms: Float) -> Int {
+        Int((levelFraction(forRMS: rms) * Float(maximumLevel)).rounded())
+    }
+
+    /// The same scale as a fraction, 0...1, before rounding.
+    public static func levelFraction(forRMS rms: Float) -> Float {
+        guard rms.isFinite, rms > 0 else { return 0 }
+        let decibels = 20 * log10(rms)
+        let fraction = (decibels - levelFloorDecibels) / (levelCeilingDecibels - levelFloorDecibels)
+        return min(1, max(0, fraction))
+    }
+
+    /// Why listening ended without a transcript. Fixed tokens.
+    public enum StopReason: String, Codable, Sendable, CaseIterable {
+        /// The voice option or Cloud Pause is off.
+        case off
+        /// Secure Input is on, or the app is excluded.
+        case blocked
+        /// Microphone access was denied or is restricted.
+        case microphoneDenied = "microphone-denied"
+        /// On-device speech recognition is unavailable for this language.
+        case speechUnavailable = "speech-unavailable"
+        /// Another listening session is already running.
+        case busy
+        /// Listening ended with nothing heard.
+        case noSpeech = "no-speech"
+        /// The audio engine or recognizer failed.
+        case failed
+    }
+
+    /// `text` bounded to `maximumTranscriptCharacters` and
+    /// `maximumTranscriptUTF8Bytes`, keeping its beginning and never
+    /// splitting a character.
+    public static func boundedTranscript(_ text: String) -> String {
+        var bounded = String(text.prefix(maximumTranscriptCharacters))
+        while bounded.utf8.count > maximumTranscriptUTF8Bytes {
+            bounded.removeLast()
+        }
+        return bounded
+    }
+
+    /// Everything heard so far, for the live listening line: the whole
+    /// transcript while it fits `maximumLiveTextUTF8Bytes`, else its newest
+    /// part after a leading ellipsis, starting at a word boundary.
+    public static func liveText(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count > maximumLiveTextUTF8Bytes else { return trimmed }
+        var tail = Substring(trimmed)
+        while tail.utf8.count > maximumLiveTextUTF8Bytes - 3 {
+            tail = tail.dropFirst()
+        }
+        if let space = tail.firstIndex(where: { $0.isWhitespace }) {
+            let afterSpace = tail[tail.index(after: space)...]
+            if !afterSpace.isEmpty { tail = afterSpace }
+        }
+        return "…" + tail
     }
 }
 
@@ -548,6 +732,20 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
     /// Absent from older apps (`nil`, treated as off). Ghost-suggestion
     /// accept sounds remain banned; this covers only `@@`.
     public let instructedReplySounds: Bool?
+    /// `@@` voice option lines only: how long the app has been listening.
+    /// A non-final line with this set is a live listening line (its
+    /// `suggestion` is the transcript's tail, or `nil` before any words);
+    /// the terminal line carries the whole transcript. Absent otherwise.
+    public let listeningMilliseconds: Int?
+    /// Whether an empty `@@` + Return should start listening: true only
+    /// while the `InstructedReplyVoiceEnabled` setting and Cloud Pause are
+    /// both on. Stamped on every line like `instructedReplySounds`. Absent
+    /// from older apps (`nil`, treated as off).
+    public let instructedReplyVoice: Bool?
+    /// Live `@@` listening lines only: the dot strip's current level per
+    /// speech band (`VoiceInstructionPolicy.levelBands`, low to high, each
+    /// 0...8). Never text or audio. Absent otherwise.
+    public let listeningLevels: [Int]?
 
     /// At most one alternate take rides on a terminal instructed reply.
     public static let maximumAlternates = 1
@@ -572,7 +770,10 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         replyLabEnabled: Bool? = nil,
         alternates: [String]? = nil,
         progress: String? = nil,
-        instructedReplySounds: Bool? = nil
+        instructedReplySounds: Bool? = nil,
+        listeningMilliseconds: Int? = nil,
+        instructedReplyVoice: Bool? = nil,
+        listeningLevels: [Int]? = nil
     ) {
         self.outcome = outcome
         self.suggestion = suggestion
@@ -591,13 +792,17 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         self.alternates = alternates
         self.progress = progress
         self.instructedReplySounds = instructedReplySounds
+        self.listeningMilliseconds = listeningMilliseconds
+        self.instructedReplyVoice = instructedReplyVoice
+        self.listeningLevels = listeningLevels
     }
 
     private enum CodingKeys: String, CodingKey {
         case outcome, suggestion, final, register, source
         case opportunityID, reason, generated, generatorMilliseconds, firstStableWordMilliseconds
         case configurationDigest, interaction, cloudPauseEnabled, replyLabEnabled
-        case alternates, progress, instructedReplySounds
+        case alternates, progress, instructedReplySounds, listeningMilliseconds
+        case instructedReplyVoice, listeningLevels
     }
 
     public init(from decoder: Decoder) throws {
@@ -622,6 +827,19 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         alternates = try? container.decodeIfPresent([String].self, forKey: .alternates)
         progress = try? container.decodeIfPresent(String.self, forKey: .progress)
         instructedReplySounds = try? container.decodeIfPresent(Bool.self, forKey: .instructedReplySounds)
+        listeningMilliseconds = try? container.decodeIfPresent(Int.self, forKey: .listeningMilliseconds)
+        instructedReplyVoice = try? container.decodeIfPresent(Bool.self, forKey: .instructedReplyVoice)
+        listeningLevels = VoiceInstructionPolicy.validLevels(
+            try? container.decodeIfPresent([Int].self, forKey: .listeningLevels)
+        )
+    }
+
+    /// A live `@@` listening line: everything heard so far (empty before
+    /// any words), how long the app has been listening, and the
+    /// microphone's recent levels. `nil` for every other line.
+    public var voiceListening: (tail: String, elapsedMilliseconds: Int, levels: [Int])? {
+        guard !final, let listeningMilliseconds else { return nil }
+        return (suggestion ?? "", listeningMilliseconds, listeningLevels ?? [])
     }
 
     /// The progress token on a non-final, text-free line; `nil` for every
@@ -660,7 +878,8 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         cloudPauseEnabled: Bool?? = nil,
         replyLabEnabled: Bool?? = nil,
         alternates: [String]?? = nil,
-        instructedReplySounds: Bool?? = nil
+        instructedReplySounds: Bool?? = nil,
+        instructedReplyVoice: Bool?? = nil
     ) -> Self {
         Self(
             outcome: outcome,
@@ -679,7 +898,10 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
             replyLabEnabled: replyLabEnabled ?? self.replyLabEnabled,
             alternates: alternates ?? self.alternates,
             progress: progress,
-            instructedReplySounds: instructedReplySounds ?? self.instructedReplySounds
+            instructedReplySounds: instructedReplySounds ?? self.instructedReplySounds,
+            listeningMilliseconds: listeningMilliseconds,
+            instructedReplyVoice: instructedReplyVoice ?? self.instructedReplyVoice,
+            listeningLevels: listeningLevels
         )
     }
 
@@ -689,14 +911,16 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
         configuration: TildeEffectiveConfiguration,
         cloudPauseEnabled: Bool? = nil,
         replyLabEnabled: Bool? = nil,
-        instructedReplySounds: Bool? = nil
+        instructedReplySounds: Bool? = nil,
+        instructedReplyVoice: Bool? = nil
     ) -> Self {
         with(
             configurationDigest: .some(configuration.digestSHA256),
             interaction: .some(configuration.interaction),
             cloudPauseEnabled: cloudPauseEnabled.map { .some($0) },
             replyLabEnabled: replyLabEnabled.map { .some($0) },
-            instructedReplySounds: instructedReplySounds.map { .some($0) }
+            instructedReplySounds: instructedReplySounds.map { .some($0) },
+            instructedReplyVoice: instructedReplyVoice.map { .some($0) }
         )
     }
 
@@ -705,12 +929,14 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
     public func stamped(
         cloudPauseEnabled: Bool,
         replyLabEnabled: Bool? = nil,
-        instructedReplySounds: Bool? = nil
+        instructedReplySounds: Bool? = nil,
+        instructedReplyVoice: Bool? = nil
     ) -> Self {
         with(
             cloudPauseEnabled: .some(cloudPauseEnabled),
             replyLabEnabled: replyLabEnabled.map { .some($0) },
-            instructedReplySounds: instructedReplySounds.map { .some($0) }
+            instructedReplySounds: instructedReplySounds.map { .some($0) },
+            instructedReplyVoice: instructedReplyVoice.map { .some($0) }
         )
     }
 
@@ -807,6 +1033,58 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
             opportunityID: opportunityID,
             firstStableWordMilliseconds: firstStableWordMilliseconds
         )
+    }
+
+    /// A non-final `@@` listening line carrying everything heard so far
+    /// and the dot strip's levels.
+    public static func listening(tail: String, elapsedMilliseconds: Int, levels: [Int] = []) -> Self {
+        let bounded = VoiceInstructionPolicy.liveText(tail)
+        let strip = levels.prefix(VoiceInstructionPolicy.levelColumns)
+            .map { min(VoiceInstructionPolicy.maximumLevel, max(0, $0)) }
+        return Self(
+            outcome: .suggestion,
+            suggestion: bounded.isEmpty ? nil : bounded,
+            final: false,
+            listeningMilliseconds: max(0, elapsedMilliseconds),
+            listeningLevels: strip.isEmpty ? nil : strip
+        )
+    }
+
+    /// The terminal `@@` listening line: the whole bounded transcript, or
+    /// silence with a fixed `VoiceInstructionPolicy.StopReason` when there
+    /// is nothing to send.
+    public static func voiceTranscript(_ transcript: String, elapsedMilliseconds: Int) -> Self {
+        let bounded = VoiceInstructionPolicy.boundedTranscript(
+            transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        guard !bounded.isEmpty else {
+            return voiceStopped(.noSpeech, elapsedMilliseconds: elapsedMilliseconds)
+        }
+        return Self(
+            outcome: .suggestion,
+            suggestion: bounded,
+            final: true,
+            listeningMilliseconds: max(0, elapsedMilliseconds)
+        )
+    }
+
+    public static func voiceStopped(
+        _ reason: VoiceInstructionPolicy.StopReason,
+        elapsedMilliseconds: Int? = nil
+    ) -> Self {
+        Self(
+            outcome: .silence,
+            suggestion: nil,
+            final: true,
+            reason: reason.rawValue,
+            listeningMilliseconds: elapsedMilliseconds.map { max(0, $0) }
+        )
+    }
+
+    /// The stop reason on a terminal voice line without a transcript.
+    public var voiceStopReason: VoiceInstructionPolicy.StopReason? {
+        guard final, outcome != .suggestion, let reason else { return nil }
+        return VoiceInstructionPolicy.StopReason(rawValue: reason)
     }
 
     public static let silence = Self(outcome: .silence, suggestion: nil)

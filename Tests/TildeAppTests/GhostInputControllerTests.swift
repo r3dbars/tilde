@@ -6296,5 +6296,560 @@ struct GhostInputControllerInstructedReplyTests {
         #expect(GhostBrainClient.forwardsPartial(.partial("see"), forwardsProgress: false))
         #expect(!GhostBrainClient.forwardsPartial(.suggestion("final"), forwardsProgress: true))
     }
+
+    // MARK: - Talk to @@ (the voice option)
+
+    private func withVoice(_ body: () async throws -> Void) async rethrows {
+        readoptVoice()
+        defer {
+            ServedConfiguration.adopt(GhostBrainResponse.recorded.stamped(
+                cloudPauseEnabled: false,
+                replyLabEnabled: false,
+                instructedReplyVoice: false
+            ))
+        }
+        try await body()
+    }
+
+    private func readoptVoice() {
+        ServedConfiguration.adopt(GhostBrainResponse.recorded.stamped(
+            cloudPauseEnabled: true,
+            replyLabEnabled: true,
+            instructedReplyVoice: true
+        ))
+    }
+
+    private func attachVoice(_ h: Harness, _ voice: VoiceListenGate) {
+        h.controller.voiceListenForTesting = { sessionID, app, onPartial in
+            await voice.listen(sessionID: sessionID, app: app, onPartial: onPartial)
+        }
+        h.controller.onVoiceFinishForTesting = { voice.noteFinish($0) }
+    }
+
+    @Test("Talk to @@: a bare @@ + Return listens, shows the words live, and Return sends the transcript as a spoken instruction over the untouched @@")
+    func voiceListensThenWritesFromTranscript() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let h = makeHarness(text: "", recorder: recorder)
+            let voice = VoiceListenGate()
+            attachVoice(h, voice)
+            type("Hey Maya, @@", h)
+            // The armed hint says Return talks.
+            let voiceHint = InstructedReplyFeel.armedHintFrame(host: .native, cloudPauseEnabled: true, voiceEnabled: true).text
+            await eventually("voice hint") { h.client.markedText == voiceHint }
+
+            #expect(h.controller.handle(returnKey, client: h.client))
+            #expect(h.controller.isVoiceListeningForTesting)
+            #expect(!h.controller.isInstructedReplyWritingForTesting)
+            #expect(recorder.calls.isEmpty)
+            let start = InstructedReplyFeel.listeningStartFrame(host: .native)
+            #expect(h.client.markedText == start.text)
+            #expect(h.client.text == "Hey Maya, @@" + start.text)
+            #expect(h.stages.stages.contains("listening"))
+            let sessionID = await voice.waitForListen()
+            readoptVoice()
+            #expect(voice.app == chat)
+
+            voice.send(.listening(tail: "so he wants thursday", elapsedMilliseconds: 1_200))
+            await eventually("live words") { h.client.markedText.contains("so he wants thursday") }
+            readoptVoice()
+            #expect((h.client.text ?? "").hasPrefix("Hey Maya, @@"))
+
+            // Return asks the app to stop and send; nothing is written yet.
+            #expect(h.controller.handle(returnKey, client: h.client))
+            #expect(voice.finishedSessionIDs == [sessionID])
+            #expect(h.client.markedText.contains("✦"))
+            #expect(recorder.calls.isEmpty)
+
+            let transcript = "so um he wants thursday, I can't, offer next week and say the draft is almost done"
+            voice.release(with: GhostBrainResponse.voiceTranscript(transcript, elapsedMilliseconds: 6_000)
+                .stamped(cloudPauseEnabled: true, replyLabEnabled: true, instructedReplyVoice: true))
+            #expect(await waitUntilDone(h) == "inserted")
+            readoptVoice()
+
+            let call = try #require(recorder.calls.first)
+            #expect(call.instruction == transcript)
+            #expect(call.instructionIsSpoken)
+            #expect(call.draft == "Hey Maya, ")
+            #expect(h.stages.stages.contains("writing-spoken"))
+            #expect(h.client.text == "Hey Maya, Thursday works, but I'll be a bit late!")
+            #expect(h.client.insertTextReplacementRanges.last == NSRange(location: 10, length: 2))
+            #expect(!h.controller.isVoiceListeningForTesting)
+        }
+    }
+
+    @Test("Talk to @@: Escape cancels listening, keeps the @@, sends nothing, and closes the listen connection")
+    func voiceEscapeCancels() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let h = makeHarness(text: "Hey Maya, @@", recorder: recorder)
+            h.client.selection = NSRange(location: ("Hey Maya, @@" as NSString).length, length: 0)
+            let voice = VoiceListenGate()
+            attachVoice(h, voice)
+            #expect(h.controller.handle(returnKey, client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            #expect(h.controller.isVoiceListeningForTesting)
+
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            #expect(!h.controller.isVoiceListeningForTesting)
+            #expect(h.client.text == "Hey Maya, @@")
+            #expect(h.client.markedText.isEmpty)
+            #expect(voice.finishedSessionIDs.isEmpty)
+            await voice.waitForCancel()
+            readoptVoice()
+            #expect(recorder.calls.isEmpty)
+            #expect(h.stages.stages.contains("listening-cancelled"))
+        }
+    }
+
+    @Test("Talk to @@: any other key cancels listening first, then types normally")
+    func voiceTypingCancels() async throws {
+        try await withVoice {
+            let h = makeHarness(text: "Hey Maya, @@")
+            h.client.selection = NSRange(location: ("Hey Maya, @@" as NSString).length, length: 0)
+            let voice = VoiceListenGate()
+            attachVoice(h, voice)
+            #expect(h.controller.handle(returnKey, client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            _ = h.controller.handle(key("x", keyCode: 7), client: h.client)
+            #expect(!h.controller.isVoiceListeningForTesting)
+            #expect(!Self.hasAnimationArtifact(h.client.text))
+            #expect(!h.client.markedText.contains("●"))
+            await voice.waitForCancel()
+            readoptVoice()
+        }
+    }
+
+    @Test("Talk to @@: nothing heard shows a brief note after the @@; it is never inserted and nothing is sent")
+    func voiceNoSpeechNote() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let h = makeHarness(text: "@@", recorder: recorder)
+            h.client.selection = NSRange(location: 2, length: 0)
+            let voice = VoiceListenGate()
+            attachVoice(h, voice)
+            #expect(h.controller.handle(returnKey, client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            #expect(h.controller.handle(returnKey, client: h.client))
+            voice.release(with: GhostBrainResponse.voiceTranscript("   ", elapsedMilliseconds: 900)
+                .stamped(cloudPauseEnabled: true, replyLabEnabled: true, instructedReplyVoice: true))
+            await eventually("no-speech note") { h.client.markedText == GhostInputController.voiceNoSpeechGhostNote }
+            readoptVoice()
+            #expect(h.client.text == "@@" + GhostInputController.voiceNoSpeechGhostNote)
+            #expect(h.controller.isInstructedReplyDeclinedNoteVisibleForTesting)
+            #expect(recorder.calls.isEmpty)
+            #expect(!h.client.insertTextCalls.contains { $0.contains("didn't catch") })
+            #expect(h.stages.stages.contains("listening-no-speech"))
+        }
+    }
+
+    @Test("Talk to @@ off: a bare @@ + Return keeps today's armed hint and never listens")
+    func voiceOffKeepsArmedHint() async throws {
+        try await withCloudPause {
+            let h = makeHarness(text: "@@")
+            h.client.selection = NSRange(location: 2, length: 0)
+            let voice = VoiceListenGate()
+            attachVoice(h, voice)
+            #expect(h.controller.handle(returnKey, client: h.client))
+            #expect(!h.controller.isVoiceListeningForTesting)
+            #expect(voice.listenCount == 0)
+            #expect(h.stages.stages.contains("armed-return"))
+        }
+    }
+
+    @Test("Listening frames: level bars, everything heard, a countdown only in the last 30 s, hold vs hands-free, and a calm-host underline")
+    func listeningFrames() {
+        let flat = InstructedReplyFeel.levelBars([], elapsedMilliseconds: nil).map(\.text).joined()
+        #expect(flat == ["▁", "▁", "▁", "▁", "▁"].joined(separator: "\u{2009}"))
+        let early = InstructedReplyFeel.listeningFrame(tail: "", elapsedMilliseconds: 1_000, host: .native)
+        #expect(early.text.hasSuffix(" listening… talk, then ⏎  ⏎"))
+        #expect(!early.text.contains("●"))
+        let held = InstructedReplyFeel.listeningFrame(tail: "", elapsedMilliseconds: 0, host: .native, mode: .hold)
+        #expect(held.text == "  " + flat + " listening…")
+        let words = InstructedReplyFeel.listeningFrame(tail: "tell him thursday", elapsedMilliseconds: 10_000, levels: [8, 4, 1], host: .native, mode: .hold)
+        #expect(words.text == "  ▁\u{2009}▄\u{2009}█\u{2009}▄\u{2009}▁ tell him thursday")
+        let late = InstructedReplyFeel.listeningFrame(tail: "ok", elapsedMilliseconds: 275_500, levels: [8], host: .native)
+        #expect(late.text.hasSuffix(" 0:25 ok  ⏎"))
+        // Everything heard shows; nothing is cut.
+        let said = String(repeating: "and then I said ", count: 20)
+        let long = InstructedReplyFeel.listeningFrame(tail: said, elapsedMilliseconds: 0, host: .native, mode: .hold)
+        #expect(long.text.hasSuffix(said.trimmingCharacters(in: .whitespaces)))
+        #expect(!long.text.contains("…"))
+        let calm = InstructedReplyFeel.listeningFrame(tail: "hi", elapsedMilliseconds: 0, host: .calm)
+        #expect(calm.runs.allSatisfy { $0.underline == .dotted })
+        #expect(InstructedReplyFeel.listeningStartFrame(host: .native).cue == .arm)
+        #expect(InstructedReplyFeel.listeningFinishingFrame(tail: "ok", host: .native).text.hasSuffix(" ok  ✦"))
+    }
+
+    @Test("Level bars: five mirrored bars, eight heights, brighter when louder, and a drifting bump while quiet")
+    func levelBarsShape() {
+        let bars = InstructedReplyFeel.levelBars([8, 5, 2], elapsedMilliseconds: 0)
+            .filter { $0.text != "\u{2009}" }
+        #expect(bars.map(\.text) == ["▂", "▅", "█", "▅", "▂"])
+        #expect(bars[2].alpha == 1)
+        #expect(bars[0].alpha < bars[1].alpha)
+        // Quiet: a baseline with one small bump that moves over time.
+        let quietA = InstructedReplyFeel.levelBars([0, 1, 0], elapsedMilliseconds: 120).map(\.text).joined()
+        let quietB = InstructedReplyFeel.levelBars([0, 1, 0], elapsedMilliseconds: 360).map(\.text).joined()
+        #expect(quietA.contains("▂"))
+        #expect(quietA != quietB)
+        #expect(!InstructedReplyFeel.levelBars([], elapsedMilliseconds: nil).map(\.text).joined().contains("▂"))
+        // The room stays at the baseline; ordinary speech reaches the top.
+        #expect(VoiceInstructionPolicy.level(forRMS: 0) == 0)
+        #expect(VoiceInstructionPolicy.level(forRMS: 0.002) == 0)
+        #expect(VoiceInstructionPolicy.level(forRMS: 0.01) == 5)
+        #expect(VoiceInstructionPolicy.level(forRMS: 0.02) >= 7)
+        #expect(VoiceInstructionPolicy.level(forRMS: 1) == 8)
+        #expect(VoiceInstructionPolicy.validLevels([0, 9]) == nil)
+        #expect(VoiceInstructionPolicy.validLevels([0, 8]) == [0, 8])
+    }
+
+    private func spaceEvent(_ type: NSEvent.EventType, isARepeat: Bool = false) -> NSEvent {
+        NSEvent.keyEvent(
+            with: type,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: " ",
+            charactersIgnoringModifiers: " ",
+            isARepeat: isARepeat,
+            keyCode: 49
+        )!
+    }
+
+    /// A harness with Talk to @@ wired to fakes, typed up to a bare `@@`
+    /// with the hold-to-talk hint showing.
+    private func holdHarness(
+        _ typed: String,
+        recorder: InstructedCallRecorder = InstructedCallRecorder(),
+        spaceDown: SpaceKeyState = SpaceKeyState(),
+        timer: HoldTimer = HoldTimer(),
+        voice: VoiceListenGate = VoiceListenGate()
+    ) async -> Harness {
+        let h = makeHarness(text: "", recorder: recorder)
+        attachVoice(h, voice)
+        h.controller.spaceKeyIsDownForTesting = { spaceDown.isDown }
+        h.controller.voiceHoldSleepForTesting = { _ in await timer.wait() }
+        type(typed, h)
+        let voiceHint = InstructedReplyFeel.armedHintFrame(host: .native, cloudPauseEnabled: true, voiceEnabled: true).text
+        await eventually("hold hint") { h.client.markedText == voiceHint }
+        readoptVoice()
+        return h
+    }
+
+    @Test("Talk to @@: hold Space after a bare @@ to talk (its first repeat starts listening); the dot strip and words show live, and the repeats stopping sends the transcript")
+    func holdSpaceListensAndLetGoSends() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let voice = VoiceListenGate()
+            let clock = UptimeBox()
+            // Key ups never reach an input method and the window server
+            // says Space is up: only repeats tell a hold from a tap.
+            let h = await holdHarness("Hey Maya, @@", recorder: recorder, voice: voice)
+            h.controller.voiceUptimeForTesting = { clock.now }
+
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect((h.client.text ?? "").hasPrefix("Hey Maya, @@  hold space"))
+            #expect(!h.controller.isVoiceListeningForTesting)
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            #expect(h.controller.isVoiceListeningForTesting)
+            #expect(h.stages.stages.contains("listening-hold"))
+            #expect(h.client.markedText == InstructedReplyFeel.listeningStartFrame(host: .native, mode: .hold).text)
+            let sessionID = await voice.waitForListen()
+            readoptVoice()
+
+            clock.now += 0.03
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            voice.send(.listening(tail: "tell her thursday", elapsedMilliseconds: 900, levels: [8, 4, 1]))
+            await eventually("level bars") { h.client.markedText.contains("█\u{2009}▄\u{2009}▁ tell her thursday") }
+            readoptVoice()
+            #expect(!h.client.markedText.contains("⏎"))
+            #expect(voice.finishedSessionIDs.isEmpty)
+
+            // The repeats stop: Space was let go.
+            clock.now += GhostInputController.voiceHoldReleaseGap + 0.05
+            voice.send(.listening(tail: "tell her thursday works", elapsedMilliseconds: 1_400, levels: [2]))
+            await eventually("finish") { voice.finishedSessionIDs == [sessionID] }
+            readoptVoice()
+            #expect(h.client.markedText.contains("✦"))
+
+            let transcript = "tell her thursday works but not before two"
+            voice.release(with: GhostBrainResponse.voiceTranscript(transcript, elapsedMilliseconds: 3_000)
+                .stamped(cloudPauseEnabled: true, replyLabEnabled: true, instructedReplyVoice: true))
+            #expect(await waitUntilDone(h) == "inserted")
+            readoptVoice()
+            let call = try #require(recorder.calls.first)
+            #expect(call.instruction == transcript)
+            #expect(call.instructionIsSpoken)
+            #expect(call.draft == "Hey Maya, ")
+        }
+    }
+
+    @Test("Talk to @@: where a host does deliver Space's key up, letting go sends at once")
+    func holdKeyUpSends() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let h = await holdHarness("@@", voice: voice)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            let sessionID = await voice.waitForListen()
+            readoptVoice()
+            #expect(h.controller.handle(spaceEvent(.keyUp), client: h.client))
+            #expect(voice.finishedSessionIDs == [sessionID])
+        }
+    }
+
+    @Test("Talk to @@: a quick tap of Space after @@ types the space and never listens")
+    func tapSpaceTypesSpace() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let h = await holdHarness("@@", voice: voice)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyUp), client: h.client))
+            #expect((h.client.text ?? "").hasPrefix("@@ "))
+            #expect(h.stages.stages.contains("hold-tap"))
+            #expect(!h.controller.isVoiceListeningForTesting)
+            type("say yes", h)
+            readoptVoice()
+            #expect((h.client.text ?? "").hasPrefix("@@ say yes"))
+            #expect(voice.listenCount == 0)
+            // Other key ups always go to the host.
+            #expect(!h.controller.handle(spaceEvent(.keyUp), client: h.client))
+        }
+    }
+
+    @Test("Talk to @@: rolling into the next key before letting go of Space types the space, then the key")
+    func rolloverTypesSpaceThenKey() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let h = await holdHarness("@@", voice: voice)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            type("h", h)
+            readoptVoice()
+            #expect((h.client.text ?? "").hasPrefix("@@ h"))
+            #expect(!h.controller.handle(spaceEvent(.keyUp), client: h.client))
+            #expect(!h.controller.isVoiceListeningForTesting)
+            #expect(voice.listenCount == 0)
+        }
+    }
+
+    @Test("Talk to @@: with no key up ever seen and Space not down when the wait ends, the Space was a tap")
+    func holdWithoutEvidenceIsTap() async throws {
+        try await withVoice {
+            let timer = HoldTimer()
+            let voice = VoiceListenGate()
+            let h = await holdHarness("@@", timer: timer, voice: voice)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            timer.fire()
+            await eventually("tap") { h.stages.stages.contains("hold-tap") }
+            readoptVoice()
+            #expect((h.client.text ?? "").hasPrefix("@@ "))
+            #expect(!h.controller.isVoiceListeningForTesting)
+            #expect(voice.listenCount == 0)
+        }
+    }
+
+    @Test("Talk to @@: if the key up never arrives, Space read as released still sends")
+    func holdLetGoWithoutKeyUp() async throws {
+        try await withVoice {
+            let spaceDown = SpaceKeyState()
+            let timer = HoldTimer()
+            let voice = VoiceListenGate()
+            let h = await holdHarness("@@", spaceDown: spaceDown, timer: timer, voice: voice)
+            spaceDown.isDown = true
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            timer.fire()
+            let sessionID = await voice.waitForListen()
+            readoptVoice()
+            spaceDown.isDown = false
+            voice.send(.listening(tail: "yes", elapsedMilliseconds: 700, levels: [4]))
+            await eventually("finish") { voice.finishedSessionIDs == [sessionID] }
+            readoptVoice()
+        }
+    }
+
+    @Test("Talk to @@: Escape while holding Space cancels and sends nothing")
+    func holdEscapeCancels() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let spaceDown = SpaceKeyState()
+            let timer = HoldTimer()
+            let voice = VoiceListenGate()
+            let h = await holdHarness("@@", recorder: recorder, spaceDown: spaceDown, timer: timer, voice: voice)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            #expect(!h.controller.isVoiceListeningForTesting)
+            #expect(h.client.text == "@@")
+            spaceDown.isDown = false
+            #expect(!h.controller.handle(spaceEvent(.keyUp), client: h.client))
+            await voice.waitForCancel()
+            readoptVoice()
+            #expect(voice.finishedSessionIDs.isEmpty)
+            #expect(recorder.calls.isEmpty)
+        }
+    }
+
+    @Test("Only a voice listen connection forwards live listening lines")
+    func clientForwardsListeningLinesOnlyWhenListening() {
+        let line = GhostBrainResponse.listening(tail: "", elapsedMilliseconds: 500)
+        #expect(GhostBrainClient.forwardsPartial(line, forwardsProgress: false, forwardsListening: true))
+        #expect(!GhostBrainClient.forwardsPartial(line, forwardsProgress: true, forwardsListening: false))
+        let words = GhostBrainResponse.listening(tail: "hello", elapsedMilliseconds: 500)
+        #expect(!GhostBrainClient.forwardsPartial(words, forwardsProgress: false))
+    }
 }
+}
+
+/// A settable clock for timing Space repeats.
+private final class UptimeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: TimeInterval = 1_000
+    var now: TimeInterval {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
+
+/// Whether Space is "physically" down, for hold-to-talk tests.
+private final class SpaceKeyState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var down = false
+    var isDown: Bool {
+        get { lock.withLock { down } }
+        set { lock.withLock { down = newValue } }
+    }
+}
+
+/// The tap-or-hold wait, ended only when a test says so.
+private final class HoldTimer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let ready = lock.withLock { () -> Bool in
+                if fired { return true }
+                waiter = continuation
+                return false
+            }
+            if ready { continuation.resume() }
+        }
+    }
+
+    func fire() {
+        let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            fired = true
+            defer { self.waiter = nil }
+            return self.waiter
+        }
+        waiter?.resume()
+    }
+}
+
+/// Deterministic stand-in for the app's listen connection in `@@` voice
+/// tests: records the session, forwards live lines on demand, and returns
+/// the terminal line only when released (or `.voiceStopped(.failed)` once
+/// the keyboard cancels the task).
+private final class VoiceListenGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var onPartial: (@Sendable (GhostBrainResponse) -> Void)?
+    private var sessionID: String?
+    private(set) var app: String?
+    private var listens = 0
+    private var finished: [String] = []
+    private var cancelled = false
+    private var startWaiters: [CheckedContinuation<String, Never>] = []
+    private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+    private var release: CheckedContinuation<GhostBrainResponse, Never>?
+    private var queued: GhostBrainResponse?
+
+    var listenCount: Int { lock.withLock { listens } }
+    var finishedSessionIDs: [String] { lock.withLock { finished } }
+
+    func noteFinish(_ id: String) {
+        lock.withLock { finished.append(id) }
+    }
+
+    func listen(
+        sessionID: String,
+        app: String,
+        onPartial: @escaping @Sendable (GhostBrainResponse) -> Void
+    ) async -> GhostBrainResponse {
+        let waiters: [CheckedContinuation<String, Never>] = lock.withLock {
+            self.sessionID = sessionID
+            self.app = app
+            self.onPartial = onPartial
+            listens += 1
+            defer { startWaiters = [] }
+            return startWaiters
+        }
+        waiters.forEach { $0.resume(returning: sessionID) }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let ready: GhostBrainResponse? = lock.withLock {
+                    if let queued { return queued }
+                    if cancelled { return .voiceStopped(.failed) }
+                    release = continuation
+                    return nil
+                }
+                if let ready { continuation.resume(returning: ready) }
+            }
+        } onCancel: {
+            let (pending, waiters) = lock.withLock { () -> (CheckedContinuation<GhostBrainResponse, Never>?, [CheckedContinuation<Void, Never>]) in
+                cancelled = true
+                defer { release = nil; cancelWaiters = [] }
+                return (release, cancelWaiters)
+            }
+            pending?.resume(returning: .voiceStopped(.failed))
+            waiters.forEach { $0.resume() }
+        }
+    }
+
+    func waitForListen() async -> String {
+        await withCheckedContinuation { continuation in
+            let id: String? = lock.withLock {
+                if let sessionID { return sessionID }
+                startWaiters.append(continuation)
+                return nil
+            }
+            if let id { continuation.resume(returning: id) }
+        }
+    }
+
+    func waitForCancel() async {
+        await withCheckedContinuation { continuation in
+            let done: Bool = lock.withLock {
+                if cancelled { return true }
+                cancelWaiters.append(continuation)
+                return false
+            }
+            if done { continuation.resume() }
+        }
+    }
+
+    func send(_ line: GhostBrainResponse) {
+        let handler = lock.withLock { onPartial }
+        handler?(line)
+    }
+
+    func release(with response: GhostBrainResponse) {
+        let pending: CheckedContinuation<GhostBrainResponse, Never>? = lock.withLock {
+            guard let release else {
+                queued = response
+                return nil
+            }
+            self.release = nil
+            return release
+        }
+        pending?.resume(returning: response)
+    }
 }

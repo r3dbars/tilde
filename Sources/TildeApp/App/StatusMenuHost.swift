@@ -226,6 +226,7 @@ final class StatusMenuHost: NSObject {
     private var pauseItem: NSMenuItem?
     private var ignoreAppItem: NSMenuItem?
     private var instructedReplySoundsItem: NSMenuItem?
+    private var instructedReplyVoiceItem: NSMenuItem?
 
     /// `@@` menu bar feel (check, red dot, explainer). `refreshIcon` is the
     /// only writer of the status item's image and consults `showsCheck`, so
@@ -321,6 +322,13 @@ final class StatusMenuHost: NSObject {
             #selector(toggleInstructedReplySounds(_:))
         )
         instructedReplySoundsItem?.isHidden = true
+        // The `@@` voice option (off by default), also Cloud Pause only.
+        instructedReplyVoiceItem = addAction(
+            to: menu,
+            "Talk to @@",
+            #selector(toggleInstructedReplyVoice(_:))
+        )
+        instructedReplyVoiceItem?.isHidden = true
         setupOrTildeItem = addAction(to: menu, "Open \(productName)", #selector(openTilde(_:)))
         menu.addItem(.separator())
         addAction(to: menu, "Quit \(productName)", #selector(quit(_:)), key: "q")
@@ -382,6 +390,8 @@ final class StatusMenuHost: NSObject {
         let cloudPauseOn = settings.cloudPauseThinkerEnabled
         instructedReplySoundsItem?.isHidden = !cloudPauseOn
         instructedReplySoundsItem?.state = settings.instructedReplySoundsEnabled ? .on : .off
+        instructedReplyVoiceItem?.isHidden = !cloudPauseOn
+        instructedReplyVoiceItem?.state = settings.instructedReplyVoiceEnabled ? .on : .off
         refreshInstructedReplyFeedback()
 
         refreshIcon(for: state.iconAppearance)
@@ -465,6 +475,20 @@ final class StatusMenuHost: NSObject {
     @objc private func toggleInstructedReplySounds(_ sender: Any?) {
         settings.instructedReplySoundsEnabled = !settings.instructedReplySoundsEnabled
         refresh()
+    }
+
+    /// Turning the voice option on asks macOS for microphone access once and
+    /// downloads the pinned Parakeet model; it never starts listening.
+    @objc private func toggleInstructedReplyVoice(_ sender: Any?) {
+        let enabled = !settings.instructedReplyVoiceEnabled
+        settings.instructedReplyVoiceEnabled = enabled
+        refresh()
+        guard enabled else { return }
+        Task.detached(priority: .utility) {
+            guard await VoiceInstructionMicrophone.requestIfNeeded() else { return }
+            _ = await OnDeviceVoiceInstructionTranscriber.prepareSpeechModel()
+            _ = await VoiceInstructionTranscriberFactory.prepare()
+        }
     }
 
     /// One text-free `@@` outcome from the keyboard (already gated on Cloud

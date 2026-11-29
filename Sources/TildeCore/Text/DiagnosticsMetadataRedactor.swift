@@ -101,6 +101,14 @@ public enum DiagnosticsMetadataRedactor {
         // "declined" are allowlisted above), and the `refine-empty` skip
         // reason for a steering follow-up whose previous reply scrubbed away.
         "sent", "unreachable", "lost", "replacement-ignored", "refine-empty",
+        // `voice-instruction` `stage` (Talk to `@@`, `VoiceInstructionListener`):
+        // fixed tokens only, never audio or a transcript. "cancelled" and
+        // "sent" are allowlisted above.
+        "listening", "sent-at-cap", "no-speech",
+        "refused-off", "refused-blocked", "refused-busy", "refused-microphone-denied",
+        "refused-speech-unavailable", "refused-failed", "refused-no-speech",
+        "stopped-off", "stopped-blocked", "stopped-busy", "stopped-microphone-denied",
+        "stopped-speech-unavailable", "stopped-failed", "stopped-no-speech",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {
@@ -142,6 +150,8 @@ public enum DiagnosticsMetadataRedactor {
              "appBlocks", "windowBlocks", "ageMilliseconds":
             safe = matches(value, #"^(?:[0-9]+(?:\.[0-9]+)?|none|unknown)$"#)
         case "willRestart", "firstInstall", "lora",
+             // `voice-instruction` refusals: which gate was off.
+             "cloudPause", "voiceSetting",
              // `llama-completion-timing`: whether the stream was cut once the
              // display cap had settled the visible text. A bare flag, no text.
              "stoppedAtCap",

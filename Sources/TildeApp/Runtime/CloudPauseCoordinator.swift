@@ -792,6 +792,7 @@ actor CloudPauseCoordinator {
             personalVoiceScaffold: voiceScaffoldProvider?(request.register, request.appBundleIdentifier),
             instruction: request.instruction,
             refineText: promptKind == .instructedReply ? request.refineText : nil,
+            instructionIsSpoken: promptKind == .instructedReply && request.instructionIsSpoken,
             richContext: request.richContext
         )
         let prompt = builtPrompt.combinedPrompt

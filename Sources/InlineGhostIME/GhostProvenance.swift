@@ -92,6 +92,9 @@ enum ServedConfiguration {
     /// The `@@` sounds play only while the app says so AND Cloud Pause is
     /// on, so a stale `true` can never outlive Cloud Pause.
     static var instructedReplySounds: Bool { served.instructedReplySounds && served.cloudPauseEnabled }
+    /// An empty `@@` + Return listens only while the app says the voice
+    /// option is on AND Cloud Pause is on.
+    static var instructedReplyVoice: Bool { served.instructedReplyVoice && served.cloudPauseEnabled }
 
     static func adopt(_ response: GhostBrainResponse) {
         served.adopt(response)

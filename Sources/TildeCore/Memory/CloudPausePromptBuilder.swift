@@ -61,6 +61,12 @@ public enum CloudPausePromptBuilder {
     public static let maxEmptyCursorOutputCharacters = 240
     public static let maxDraftCharacters = 1_200
     public static let maxInstructionCharacters = 1_000
+    /// A spoken `@@` instruction (the voice option) is a few minutes of
+    /// talking, not a one-line command.
+    public static let maxSpokenInstructionCharacters = VoiceInstructionPolicy.maximumTranscriptCharacters
+    /// Put before a spoken instruction so the model treats it as a brain
+    /// dump: its intent and facts, never its wording.
+    public static let spokenInstructionNote = "InstructionSource: spoken. Instruction is an on-device transcript of the writer talking it through. Take what they want said and every fact they gave; ignore filler words, false starts, and self-corrections (the last version wins); never copy its spoken wording."
     public static let maxInstructedReplyOutputCharacters = 1_000
     public static let maxRefineCharacters = 1_000
     /// The line a fresh instructed reply puts between its two takes.
@@ -101,6 +107,7 @@ public enum CloudPausePromptBuilder {
         personalVoiceScaffold: String? = nil,
         instruction: String? = nil,
         refineText: String? = nil,
+        instructionIsSpoken: Bool = false,
         richContext: Bool = false,
         targetModel: String = defaultTargetModel
     ) -> CloudPausePrompt {
@@ -132,9 +139,12 @@ public enum CloudPausePromptBuilder {
                     (instruction ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                     richContext: richContext
                 ),
-                limit: maxInstructionCharacters
+                limit: instructionIsSpoken ? maxSpokenInstructionCharacters : maxInstructionCharacters
             )
             sections.append("Draft: \(jsonQuoted(scrubbedDraft))")
+            if instructionIsSpoken {
+                sections.append(spokenInstructionNote)
+            }
             if isRefine {
                 let scrubbedRefine = safeWordBoundaryPrefix(
                     scrubForCloud(

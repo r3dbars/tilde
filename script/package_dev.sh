@@ -223,7 +223,8 @@ codesign --force --options runtime --sign "$SIGN_IDENTITY" \
   "$APP/Contents/Helpers/llama-server"
 codesign --force --options runtime --sign "$SIGN_IDENTITY" \
   "$APP/Contents/Library/InlineGhostIME.app"
-codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP"
+codesign --force --options runtime --entitlements ./script/Tilde.entitlements \
+  --sign "$SIGN_IDENTITY" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 ./script/check_app_bundle.sh "$APP"
 ./script/check_app_bundle.sh --release-helper "$APP/Contents/Helpers/llama-server"

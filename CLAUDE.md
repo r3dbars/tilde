@@ -65,6 +65,17 @@ key, click, blur, or timeout; never read ahead or cached. The owner-approved
 - the only allowed sounds: `@@` cues behind `InstructedReplySoundsEnabled`
   (ON by default, Cloud Pause ON only). Ghost accept sounds stay banned.
 
+**Talk to @@** (`InstructedReplyVoiceEnabled`, owner-approved, OFF by default,
+Cloud Pause ON only) is Tilde's only microphone use: holding Space after an
+empty `@@` makes the app listen until Space is let go (a quick tap types the
+space), and a plain Return listens hands-free until Return (Escape or any
+other key cancels; 5-minute cap). It transcribes on-device with NVIDIA
+Parakeet TDT 0.6B v2 (Core ML, pinned commit, 21 SHA-256-checked files
+downloaded from huggingface.co only when the option is turned on; Apple's
+`SpeechAnalyzer` until then), shows a five-bar level meter and everything
+heard so far in the marked line, never saves or sends audio, and sends only the scrubbed
+transcript as a spoken instruction (`instructionIsSpoken`, up to 6,000
+characters).
 **Rich
 context** (`CloudPauseSendsRichContext`, owner opt-in, OFF by default, effective
 only with Cloud Pause ON): every cloud prompt surface is scrubbed with

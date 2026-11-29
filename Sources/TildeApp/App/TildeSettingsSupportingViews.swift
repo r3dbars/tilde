@@ -31,6 +31,15 @@ struct CloudPauseThinkerToggleRow: View {
                     get: { model.instructedReplySoundsEnabled },
                     set: { model.setInstructedReplySoundsEnabled($0) }
                 ))
+
+                Toggle("Talk to @@", isOn: Binding(
+                    get: { model.instructedReplyVoiceEnabled },
+                    set: { model.setInstructedReplyVoiceEnabled($0) }
+                ))
+                Text(model.instructedReplyVoiceStatus ?? model.instructedReplyVoiceExplanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Text(model.cloudPauseThinkerExplanation)

@@ -25,8 +25,8 @@ public enum InstructedReplyFeel {
     // MARK: Armed
 
     /// Shown after the caret once the writer types `@@ ` (or `@@`).
-    public static func armFrames(host: FeelHost, cloudPauseEnabled: Bool) -> [FeelFrame] {
-        var hint = armedHintFrame(host: host, cloudPauseEnabled: cloudPauseEnabled)
+    public static func armFrames(host: FeelHost, cloudPauseEnabled: Bool, voiceEnabled: Bool = false) -> [FeelFrame] {
+        var hint = armedHintFrame(host: host, cloudPauseEnabled: cloudPauseEnabled, voiceEnabled: voiceEnabled)
         guard cloudPauseEnabled else {
             return [hint]
         }
@@ -46,9 +46,24 @@ public enum InstructedReplyFeel {
         ]
     }
 
-    /// The resting armed hint alone, with no delay and no cue.
-    public static func armedHintFrame(host: FeelHost, cloudPauseEnabled: Bool) -> FeelFrame {
-        switch (host, cloudPauseEnabled) {
+    /// The resting armed hint alone, with no delay and no cue. With the
+    /// voice option on, holding Space after a bare `@@` listens, so the
+    /// hint says so.
+    public static func armedHintFrame(host: FeelHost, cloudPauseEnabled: Bool, voiceEnabled: Bool = false) -> FeelFrame {
+        if cloudPauseEnabled, voiceEnabled {
+            switch host {
+            case .native:
+                return FeelFrame(runs: [
+                    .plain("  hold space", .accent, alpha: 0.85),
+                    .plain(" to talk, or type what it should say", .accent, alpha: 0.7)
+                ])
+            case .calm:
+                return FeelFrame(runs: [
+                    FeelRun.plain(" ‹ hold space to talk, or type what it should say ›", .accent, alpha: 0.7).underlined(.dotted)
+                ])
+            }
+        }
+        return switch (host, cloudPauseEnabled) {
         case (.native, true):
             FeelFrame(runs: [
                 .plain("  ⏎", .accent, alpha: 0.7),
@@ -82,6 +97,127 @@ public enum InstructedReplyFeel {
             FeelFrame(runs: [.plain("  ⏎", .accent, alpha: 0.75)], delayMilliseconds: 60),
             FeelFrame(runs: [.plain("  ⏎", .accent, alpha: 0.45)], delayMilliseconds: 70)
         ]
+    }
+
+    // MARK: Listening (the voice option)
+
+    /// How the writer is talking to `@@`: holding Space (let go to send)
+    /// or hands-free after Return (Return again to send).
+    public enum ListeningMode: Sendable, Equatable {
+        case hold
+        case handsFree
+    }
+
+    /// Bars in the level meter, mirrored around the middle one.
+    public static let levelBarCount = 5
+    /// Thin space between bars so they read as separate bars.
+    static let levelBarGap = "\u{2009}"
+
+    /// One frame of the listening line shown after a bare `@@` while the
+    /// writer talks: the level meter (five bars, the voice's bands mirrored
+    /// out from the middle, rising with loudness), a countdown in the last 30
+    /// seconds, everything heard so far (it grows and wraps with the field
+    /// as the writer talks), and (hands-free) the Return glyph that sends
+    /// it. `tick` is unused and kept for callers.
+    public static func listeningFrame(
+        tail: String,
+        elapsedMilliseconds: Int,
+        levels: [Int] = [],
+        tick: Int = 0,
+        host: FeelHost,
+        mode: ListeningMode = .handsFree
+    ) -> FeelFrame {
+        var runs: [FeelRun] = [.plain("  ", .ghost)]
+        runs += levelBars(levels, elapsedMilliseconds: elapsedMilliseconds)
+        let remaining = VoiceInstructionPolicy.maximumListeningMilliseconds - max(0, elapsedMilliseconds)
+        if remaining <= VoiceInstructionPolicy.countdownMilliseconds {
+            let seconds = max(0, (remaining + 999) / 1_000)
+            runs.append(.plain(String(format: " %d:%02d", seconds / 60, seconds % 60), .error))
+        }
+        let heard = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if heard.isEmpty {
+            runs.append(.plain(mode == .hold ? " listening…" : " listening… talk, then ⏎", .ghost, alpha: 0.7))
+        } else {
+            runs.append(.plain(" " + listeningDisplayText(heard), .ghost))
+        }
+        if mode == .handsFree {
+            runs.append(.plain("  ⏎", .accent, alpha: 0.7))
+        }
+        if host == .calm {
+            runs = runs.map { $0.underlined(.dotted) }
+        }
+        return FeelFrame(runs: runs)
+    }
+
+    /// The first listening frame, with the arm cue.
+    public static func listeningStartFrame(host: FeelHost, mode: ListeningMode = .handsFree) -> FeelFrame {
+        var frame = listeningFrame(tail: "", elapsedMilliseconds: 0, host: host, mode: mode)
+        frame.cue = .arm
+        return frame
+    }
+
+    /// Shown between the send (Return, or letting go of Space) and the
+    /// transcript arriving: the bars settle flat and dim, and a spark
+    /// takes the Return glyph's place.
+    public static func listeningFinishingFrame(tail: String, host: FeelHost) -> FeelFrame {
+        let heard = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        var runs: [FeelRun] = [.plain("  ", .ghost)]
+        runs += levelBars([], elapsedMilliseconds: nil).map { run in
+            var flat = run
+            flat.alpha = 0.3
+            return flat
+        }
+        if !heard.isEmpty {
+            runs.append(.plain(" " + listeningDisplayText(heard), .ghost))
+        }
+        runs.append(.plain("  ✦", .accent))
+        if host == .calm {
+            runs = runs.map { $0.underlined(.dotted) }
+        }
+        return FeelFrame(runs: runs)
+    }
+
+    /// The level meter: five block-element bars (▁ through █, eight
+    /// heights each, full text height), the voice's bands mirrored out from
+    /// the middle (lowest tones in the center bar, higher ones outward), so
+    /// it swells symmetrically as the writer talks. Quiet bars are dim and
+    /// loud ones bright. While nothing is heard, a small bump drifts across
+    /// the baseline so the meter never looks frozen
+    /// (`elapsedMilliseconds == nil` draws it flat).
+    public static func levelBars(_ levels: [Int], elapsedMilliseconds: Int?) -> [FeelRun] {
+        let blocks = Array("▁▂▃▄▅▆▇█")
+        let maximum = VoiceInstructionPolicy.maximumLevel
+        func level(_ band: Int) -> Int {
+            levels.indices.contains(band) ? min(maximum, max(0, levels[band])) : 0
+        }
+        // Bar -> band, mirrored: 2 1 0 1 2.
+        let center = levelBarCount / 2
+        let bars = (0..<levelBarCount).map { level(abs($0 - center)) }
+        let quiet = bars.allSatisfy { $0 <= 1 }
+        var bump: Int?
+        if quiet, let elapsedMilliseconds {
+            bump = (max(0, elapsedMilliseconds) / 120) % (levelBarCount + 3) - 1
+        }
+        var runs: [FeelRun] = []
+        for (index, value) in bars.enumerated() {
+            if index > 0 { runs.append(.plain(levelBarGap, .ghost)) }
+            let glyph: Character
+            let alpha: Double
+            if quiet {
+                glyph = blocks[index == bump ? 1 : 0]
+                alpha = 0.4
+            } else {
+                glyph = blocks[max(0, value - 1)]
+                alpha = ((0.5 + 0.5 * Double(value) / Double(maximum)) * 100).rounded() / 100
+            }
+            runs.append(.plain(String(glyph), .accent, alpha: alpha))
+        }
+        return runs
+    }
+
+    /// What was heard, as one paragraph.
+    static func listeningDisplayText(_ heard: String) -> String {
+        heard.replacingOccurrences(of: "\n", with: " ")
     }
 
     // MARK: Warp launch

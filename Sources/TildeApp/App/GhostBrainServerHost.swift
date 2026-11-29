@@ -133,6 +133,9 @@ struct CloudPauseRequest: Equatable, Sendable {
     /// `.instructedReply` only: the scrubbed previous fresh `@@` reply a
     /// steering follow-up rewrites (same scrub config as `instruction`).
     let refineText: String?
+    /// `.instructedReply` only: the instruction is an on-device transcript
+    /// of the writer talking (the `@@` voice option).
+    let instructionIsSpoken: Bool
     /// The owner's `CloudPauseSendsRichContext` opt-in, as it stood when this
     /// request was scrubbed. The prompt builder, output check, read-ahead
     /// cache, and Reply Lab all follow it so they agree with what was sent.
@@ -148,9 +151,11 @@ struct CloudPauseRequest: Equatable, Sendable {
         windowTitleDigest: String? = nil,
         instruction: String? = nil,
         refineText: String? = nil,
+        instructionIsSpoken: Bool = false,
         richContext: Bool = false
     ) {
         self.refineText = refineText
+        self.instructionIsSpoken = instructionIsSpoken
         self.kind = kind
         self.scrubbedContext = scrubbedContext
         self.register = register
@@ -264,6 +269,16 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// The `InstructedReplySoundsEnabled` setting. Stamped (ANDed with Cloud
     /// Pause) on every line as `instructedReplySounds`; `nil` means off.
     private let instructedReplySoundsGate: (@Sendable () -> Bool)?
+    /// The `InstructedReplyVoiceEnabled` setting (the `@@` voice option).
+    /// Stamped (ANDed with Cloud Pause) on every line as
+    /// `instructedReplyVoice`, and re-checked while listening; `nil` means
+    /// off, and nothing ever turns the microphone on.
+    private let instructedReplyVoiceGate: (@Sendable () -> Bool)?
+    /// Builds the transcriber for one listening session. Injectable so
+    /// tests never touch a microphone.
+    private let voiceTranscriberFactory: @Sendable () -> any VoiceInstructionTranscribing
+    /// The one listening session allowed at a time.
+    let voiceSessions = VoiceInstructionSessions()
     /// Receives each validated text-free `@@` lifecycle event while Cloud
     /// Pause is on (the menu bar check and failure explainer). Never given
     /// any text and never persisted. `nil` drops events.
@@ -314,6 +329,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
         cloudPauseGate: (@Sendable () -> Bool)? = nil,
         cloudPauseRichContextGate: (@Sendable () -> Bool)? = nil,
         instructedReplySoundsGate: (@Sendable () -> Bool)? = nil,
+        instructedReplyVoiceGate: (@Sendable () -> Bool)? = nil,
+        voiceTranscriberFactory: (@Sendable () -> any VoiceInstructionTranscribing)? = nil,
         instructedReplyEventHandler: (@Sendable (InstructedReplyEvent) -> Void)? = nil,
         excludedAppsProvider: (@Sendable () -> Set<String>)? = nil,
         secureEventInputChecker: (@Sendable () -> Bool)? = nil,
@@ -365,6 +382,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
         self.cloudPauseGate = cloudPauseGate
         self.cloudPauseRichContextGate = cloudPauseRichContextGate
         self.instructedReplySoundsGate = instructedReplySoundsGate
+        self.instructedReplyVoiceGate = instructedReplyVoiceGate
+        self.voiceTranscriberFactory = voiceTranscriberFactory ?? { VoiceInstructionTranscriberFactory.make() }
         self.instructedReplyEventHandler = instructedReplyEventHandler
         self.excludedAppsProvider = excludedAppsProvider
         self.secureEventInputChecker = secureEventInputChecker ?? { IsSecureEventInputEnabled() }
@@ -389,13 +408,19 @@ final class GhostBrainServerHost: @unchecked Sendable {
         isCloudPauseEnabled && (instructedReplySoundsGate?() ?? false)
     }
 
+    /// The `@@` voice option: the setting AND Cloud Pause, read per line.
+    var isInstructedReplyVoiceEnabled: Bool {
+        isCloudPauseEnabled && (instructedReplyVoiceGate?() ?? false)
+    }
+
     /// One line stamped with the app's current Cloud Pause, Reply Lab, and
-    /// `@@` sounds state. Every stamping site goes through here.
+    /// `@@` sounds and voice state. Every stamping site goes through here.
     private func stampedAvailability(_ response: GhostBrainResponse) -> GhostBrainResponse {
         response.stamped(
             cloudPauseEnabled: isCloudPauseEnabled,
             replyLabEnabled: isReplyLabEnabled,
-            instructedReplySounds: isInstructedReplySoundsEnabled
+            instructedReplySounds: isInstructedReplySoundsEnabled,
+            instructedReplyVoice: isInstructedReplyVoiceEnabled
         )
     }
 
@@ -557,6 +582,21 @@ final class GhostBrainServerHost: @unchecked Sendable {
             }
             if case let .instructedReplyEvent(event) = request {
                 _ = Self.write(self.recordInstructedReplyEvent(event), to: connection)
+                return
+            }
+            if case let .voiceInstruction(command, app) = request {
+                switch command.action {
+                case .finish:
+                    self.voiceSessions.finish(id: command.sessionID)
+                    _ = self.writeStamped(.recorded, to: connection)
+                case .listen:
+                    // Listening outlives the 1 s socket timeouts set at
+                    // accept; heartbeats keep the keyboard's side alive.
+                    var sendTimeout = timeval(tv_sec: 2, tv_usec: 0)
+                    setsockopt(connection, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
+                    let terminal = await self.handleVoiceListen(command, app: app, connection: connection)
+                    _ = self.writeStamped(terminal, to: connection)
+                }
                 return
             }
             guard case let .completion(completionRequest) = request else { return }
@@ -791,6 +831,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             let cloudPauseEnabled = self.isCloudPauseEnabled
             let replyLabEnabled = self.isReplyLabEnabled
             let instructedReplySounds = self.isInstructedReplySoundsEnabled
+            let instructedReplyVoice = self.isInstructedReplyVoiceEnabled
             let midWordContext = RawContinuationPrompt.endsMidWord(completionRequest.context)
             let partials = PartialResponseSink(
                 enabled: completionRequest.supportsStreamingResponses,
@@ -807,7 +848,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                             configuration: configuration,
                             cloudPauseEnabled: cloudPauseEnabled,
                             replyLabEnabled: replyLabEnabled,
-                            instructedReplySounds: instructedReplySounds
+                            instructedReplySounds: instructedReplySounds,
+                            instructedReplyVoice: instructedReplyVoice
                         ),
                         to: connection
                     )
@@ -1899,6 +1941,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
             windowTitleDigest: nil,
             instruction: scrubbedInstruction,
             refineText: scrubbedRefineText,
+            instructionIsSpoken: completionRequest.instructionIsSpoken == true,
             richContext: richContext
         )
 
@@ -2351,6 +2394,59 @@ final class GhostBrainServerHost: @unchecked Sendable {
         case screenMemory(ScreenMemoryInputEvent)
         case replyOutcome(ReplyOutcomeEvent)
         case instructedReplyEvent(InstructedReplyEvent)
+        case voiceInstruction(VoiceInstructionCommand, app: String?)
+    }
+
+    /// Why the `@@` voice option may not listen right now, or `nil`.
+    /// Checked before the microphone turns on and on every listening tick.
+    func voiceInstructionBlockedReason(app: String?) -> VoiceInstructionPolicy.StopReason? {
+        guard isInstructedReplyVoiceEnabled else { return .off }
+        guard !secureEventInputChecker() else { return .blocked }
+        guard let app, PersonalHistoryEvent.validBundleIdentifier(app) else { return .blocked }
+        let excludedApps = excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
+        guard !DefaultExcludedApps.isExcluded(app, configuredExcludedApps: excludedApps) else { return .blocked }
+        return nil
+    }
+
+    /// One `@@` listening session on `connection` (owned and closed by the
+    /// caller): live lines are written here, the terminal line is returned.
+    /// `internal` so tests can drive it over a socket pair.
+    func handleVoiceListen(
+        _ command: VoiceInstructionCommand,
+        app: String?,
+        connection: Int32,
+        pollNanoseconds: UInt64 = VoiceInstructionListener.pollNanoseconds
+    ) async -> GhostBrainResponse {
+        let diagnostics = self.diagnostics
+        return await VoiceInstructionListener.run(
+            sessionID: command.sessionID,
+            sessions: voiceSessions,
+            makeTranscriber: voiceTranscriberFactory,
+            blockedReason: { [weak self] in
+                // `nil` means listening is allowed; only a host that is gone
+                // reads as off.
+                guard let self else { return .off }
+                return self.voiceInstructionBlockedReason(app: app)
+            },
+            write: { [weak self] line in
+                self?.writeStamped(line, to: connection) ?? false
+            },
+            isDisconnected: {
+                var byte: UInt8 = 0
+                let count = recv(connection, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+                return count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            },
+            record: { [weak self] stage in
+                // Fixed tokens and booleans only: never audio, never a transcript.
+                var metadata = ["stage": stage]
+                if stage.hasSuffix("-off") {
+                    metadata["cloudPause"] = String(self?.isCloudPauseEnabled ?? false)
+                    metadata["voiceSetting"] = String(self?.instructedReplyVoiceGate?() ?? false)
+                }
+                diagnostics.record("voice-instruction", metadata: metadata)
+            },
+            pollNanoseconds: pollNanoseconds
+        )
     }
 
     /// Parses one newline-stripped wire request line into its validated
@@ -2708,6 +2804,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.instruction == nil,
                   request.refineText == nil,
                   request.instructedReplyEvent == nil,
+                  request.voiceInstruction == nil,
+                  request.instructionIsSpoken == nil,
                   PersonalHistoryEvent.validBatch(events) else {
                 return .failure(WireError.invalid)
             }
@@ -2725,6 +2823,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.instruction == nil,
                   request.refineText == nil,
                   request.instructedReplyEvent == nil,
+                  request.voiceInstruction == nil,
+                  request.instructionIsSpoken == nil,
                   event.isValid else {
                 return .failure(WireError.invalid)
             }
@@ -2742,10 +2842,33 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.requestKind == nil,
                   request.instruction == nil,
                   request.refineText == nil,
+                  request.voiceInstruction == nil,
+                  request.instructionIsSpoken == nil,
                   event.isValid else {
                 return .failure(WireError.invalid)
             }
             return .success(.instructedReplyEvent(event))
+        }
+        if let command = request.voiceInstruction {
+            let isListen = command.action == .listen
+            guard request.context.isEmpty,
+                  isListen ? (request.app.map(PersonalHistoryEvent.validBundleIdentifier) ?? false) : request.app == nil,
+                  request.personalHistoryEvents == nil,
+                  request.screenMemoryEvent == nil,
+                  request.replyOutcomeEvent == nil,
+                  request.fieldSessionIdentifier == nil,
+                  request.experimentArm == nil,
+                  request.opportunityID == nil,
+                  request.streamResponses == (isListen ? true : nil),
+                  request.requestKind == nil,
+                  request.instruction == nil,
+                  request.refineText == nil,
+                  request.instructedReplyEvent == nil,
+                  request.instructionIsSpoken == nil,
+                  command.isValid else {
+                return .failure(WireError.invalid)
+            }
+            return .success(.voiceInstruction(command, app: request.app))
         }
         if let event = request.screenMemoryEvent {
             guard request.context.isEmpty, request.app == nil,
@@ -2759,6 +2882,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.instruction == nil,
                   request.refineText == nil,
                   request.instructedReplyEvent == nil,
+                  request.voiceInstruction == nil,
+                  request.instructionIsSpoken == nil,
                   UUID(uuidString: event.sessionIdentifier) != nil else {
                 return .failure(WireError.invalid)
             }
@@ -2779,6 +2904,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
               request.hasValidRefineTextForKind,
               request.screenMemoryEvent == nil,
               request.instructedReplyEvent == nil,
+              request.voiceInstruction == nil,
               Self.acceptsCompletionContext(
                   request.context,
                   kind: effectiveKind,
@@ -3140,7 +3266,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
             configuration: configuration,
             cloudPauseEnabled: isCloudPauseEnabled,
             replyLabEnabled: isReplyLabEnabled,
-            instructedReplySounds: isInstructedReplySoundsEnabled
+            instructedReplySounds: isInstructedReplySoundsEnabled,
+            instructedReplyVoice: isInstructedReplyVoiceEnabled
         )
     }
 

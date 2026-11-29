@@ -244,6 +244,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         instructedReplySoundsGate: launchMode == .production
             ? Self.instructedReplySoundsGate
             : nil,
+        instructedReplyVoiceGate: launchMode == .production
+            ? Self.instructedReplyVoiceGate
+            : nil,
         instructedReplyEventHandler: launchMode == .production
             ? Self.instructedReplyEventHandler(for: self)
             : nil,
@@ -321,6 +324,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// it with Cloud Pause before stamping it.
     @Sendable private nonisolated static func instructedReplySoundsGate() -> Bool {
         TildeSettings().instructedReplySoundsEnabled
+    }
+
+    /// The `InstructedReplyVoiceEnabled` setting (default off); the host ANDs
+    /// it with Cloud Pause before stamping it or turning the microphone on.
+    @Sendable private nonisolated static func instructedReplyVoiceGate() -> Bool {
+        TildeSettings().instructedReplyVoiceEnabled
     }
 
     /// Text-free `@@` outcomes go to the menu bar (check / red dot /
