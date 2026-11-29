@@ -2021,6 +2021,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                 typedContext: scrubbedContext,
                 scene: scrubbedScene,
                 additionalSources: additionalGroundingSources,
+                wordSources: [scrubbedInstruction],
                 mode: groundingMode
             ) {
                 return .rejected(.unsupportedFact, .unsupportedFact)

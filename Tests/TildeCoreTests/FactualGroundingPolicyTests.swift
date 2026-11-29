@@ -3,6 +3,25 @@ import Testing
 
 @Suite("Factual grounding policy")
 struct FactualGroundingPolicyTests {
+    @Test("An @@ instruction's words ground names the writer typed in lowercase; invented names and numbers stay unsupported")
+    func instructionWordsGroundLowercaseNames() {
+        let instruction = "tell maya thursday works"
+        #expect(!FactualGroundingPolicy.containsUnsupportedFact(
+            "Sounds good, Maya. Thursday works for me.",
+            typedContext: "", scene: nil, wordSources: [instruction], mode: .numbersAndNames
+        ))
+        // Without the word source the lowercase name grounds nothing.
+        #expect(FactualGroundingPolicy.containsUnsupportedFact(
+            "Sounds good, Maya. Thursday works for me.",
+            typedContext: "", scene: nil, additionalSources: [instruction], mode: .numbersAndNames
+        ))
+        // A name or number the writer never typed is still rejected.
+        #expect(FactualGroundingPolicy.containsUnsupportedFact(
+            "Sounds good, Priya. Thursday at 5 works.",
+            typedContext: "", scene: nil, wordSources: [instruction], mode: .numbersAndNames
+        ))
+    }
+
     private let scene = ScreenScene.Scene(
         mode: .replying,
         conversationTurns: [

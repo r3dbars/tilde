@@ -23,11 +23,17 @@ public enum FactualGroundingPolicy {
     /// typed context, the scene, nor `additionalSources` (e.g. scrubbed
     /// retrieved memory snippets) supports. Fails closed: an unsupported
     /// anchor means no suggestion.
+    ///
+    /// `wordSources` is text the writer typed as an explicit request (an
+    /// `@@` instruction): every word in it grounds the matching anchor, so
+    /// "tell maya" supports "Maya" even though the writer did not capitalize
+    /// it. Numbers and names the writer never typed stay unsupported.
     public static func containsUnsupportedFact(
         _ candidate: String,
         typedContext: String,
         scene: ScreenScene.Scene?,
         additionalSources: [String] = [],
+        wordSources: [String] = [],
         mode: Mode
     ) -> Bool {
         containsUnsupportedFact(
@@ -36,6 +42,7 @@ public enum FactualGroundingPolicy {
                 typedContext: typedContext,
                 scene: scene,
                 additionalSources: additionalSources,
+                wordSources: wordSources,
                 mode: mode
             )
         )
@@ -60,6 +67,7 @@ public enum FactualGroundingPolicy {
         typedContext: String,
         scene: ScreenScene.Scene?,
         additionalSources: [String] = [],
+        wordSources: [String] = [],
         mode: Mode
     ) -> PreparedAnchors {
         guard mode != .off else { return .ungated }
@@ -68,10 +76,13 @@ public enum FactualGroundingPolicy {
             + (scene?.referenceSnippets ?? [])
             + additionalSources)
             .joined(separator: " ")
-        return PreparedAnchors(
-            mode: mode,
-            allowed: factualAnchors(in: source, mode: mode, dropsLeadingCapital: false)
-        )
+        var allowed = factualAnchors(in: source, mode: mode, dropsLeadingCapital: false)
+        for text in wordSources {
+            for word in text.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "@" }) {
+                allowed.insert(word.lowercased())
+            }
+        }
+        return PreparedAnchors(mode: mode, allowed: allowed)
     }
 
     public static func containsUnsupportedFact(
