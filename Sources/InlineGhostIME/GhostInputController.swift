@@ -636,6 +636,9 @@ final class GhostInputController: IMKInputController {
         clearInstructedReplyDeclinedNote(client)
         suspendInstructedReplyHint(client)
         clearInstructedReplyFlipLabel(client)
+        // A click can land in another field; a later key there must never
+        // confirm an `@@` send from this one.
+        cancelPendingInstructedReplySend()
         lastSwallowedOffsetMismatch = nil
         if heldHistorySegment != nil || historyOwner != nil {
             breakHistorySegment()
@@ -1648,6 +1651,17 @@ final class GhostInputController: IMKInputController {
         guard ledgerGeneration != nil
             || scheduledReplyLabGeneration != nil
             || scheduledInstructedSendGeneration != nil else { return }
+        if let scheduledInstructedSendGeneration, pendingInstructedReplySend?.isCalmHost == true {
+            for delay in Self.instructedReplyCalmSendCheckDelaysMilliseconds {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+                    self?.resolvePendingInstructedReplySend(
+                        client: nil,
+                        final: true,
+                        generation: scheduledInstructedSendGeneration
+                    )
+                }
+            }
+        }
         let delays = CommitClearRule.checkDelaysMilliseconds
         for (index, delay) in delays.enumerated() {
             let final = index == delays.count - 1
@@ -4793,6 +4807,15 @@ final class GhostInputController: IMKInputController {
         let generation: Int
         let bundleIdentifier: String
         let snapshot: String
+        /// The field the reply was sent from; a key in any other field
+        /// never confirms it.
+        let fieldGeneration: Int
+        /// Chromium/Electron hosts can keep answering reads with the
+        /// pre-send text long after the page cleared the composer, so an
+        /// inconclusive timer check waits for the writer's next key in the
+        /// same field instead of giving up.
+        let isCalmHost: Bool
+        let armedAt: Date
     }
 
     /// A steering follow-up: the previous fresh reply, whatever whitespace
@@ -7231,7 +7254,10 @@ final class GhostInputController: IMKInputController {
         pendingInstructedReplySend = PendingInstructedReplySend(
             generation: instructedReplySendGeneration,
             bundleIdentifier: bundle,
-            snapshot: snapshot
+            snapshot: snapshot,
+            fieldGeneration: replyLabFieldGeneration,
+            isCalmHost: usesCalmReveal(for: bundle),
+            armedAt: currentTime()
         )
         return instructedReplySendGeneration
     }
@@ -7245,6 +7271,13 @@ final class GhostInputController: IMKInputController {
         guard let pending = pendingInstructedReplySend else { return }
         if let generation, pending.generation != generation { return }
         guard ServedConfiguration.cloudPauseEnabled, !isSecureEventInputEnabled() else {
+            cancelPendingInstructedReplySend()
+            return
+        }
+        // A key-time check only counts in the same field, soon after the send.
+        if generation == nil,
+           pending.fieldGeneration != replyLabFieldGeneration
+            || currentTime().timeIntervalSince(pending.armedAt) > Self.instructedReplySendNextKeyWindowSeconds {
             cancelPendingInstructedReplySend()
             return
         }
@@ -7270,9 +7303,18 @@ final class GhostInputController: IMKInputController {
         case .wait:
             break
         case .drop:
+            // A calm host's last timer read can still be the pre-send text:
+            // keep waiting for the writer's next key in this field.
+            if pending.isCalmHost, generation != nil { break }
             cancelPendingInstructedReplySend()
         }
     }
+
+    /// How long after a calm-host send the writer's next key in the same
+    /// field may still confirm it.
+    static let instructedReplySendNextKeyWindowSeconds: TimeInterval = 120
+    /// Extra timer checks for calm hosts, after the shared commit-clear ones.
+    static let instructedReplyCalmSendCheckDelaysMilliseconds = [1_500, 4_000]
 
     var instructedReplyHintTextForTesting: String? { instructedReplyHint?.frameText }
     var instructedReplyFlipLabelTextForTesting: String? { instructedReplyFlipLabel?.text }

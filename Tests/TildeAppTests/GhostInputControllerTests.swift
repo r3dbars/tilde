@@ -6058,6 +6058,40 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
+    @Test("On a calm host whose reads keep the pre-send text, the next key in the same field still confirms the send; a click cancels it")
+    func calmHostSendConfirmedByNextKey() async throws {
+        for clicks in [false, true] {
+            try await withSounds {
+                let h = makeHarness(bundle: "com.google.Chrome")
+                let verify = GhostInputController.instructedReplyAsyncPostInsertVerifyNanoseconds
+                #expect(h.controller.handle(returnKey, client: h.client))
+                await eventually("reply inserted") { h.client.insertTextCalls.count == 1 }
+                await h.clock.waitForSleep(nanoseconds: verify)
+                adoptSounds()
+                #expect(h.clock.fireFirst(where: { $0 == verify }) != nil)
+                await eventually("verified") { h.stages.stages.contains("inserted") }
+                adoptSounds()
+                h.client.readsLagMutations = true
+                #expect(!h.controller.handle(returnKey, client: h.client))
+                // The page cleared the composer, but reads still show the old text
+                // past every shared commit-clear check.
+                h.client.text = ""
+                h.client.selection = NSRange(location: 0, length: 0)
+                try await Task.sleep(nanoseconds: 700_000_000)
+                #expect(h.replyEvents().isEmpty, "clicks=\(clicks)")
+                if clicks { h.controller.handleMouseDown(client: h.client) }
+                h.client.settle()
+                _ = h.controller.handle(key("a", keyCode: 0), client: h.client)
+                if clicks {
+                    #expect(h.replyEvents().isEmpty)
+                } else {
+                    #expect(h.replyEvents() == [InstructedReplyEvent(kind: .sent)])
+                    #expect(h.cues().last == .send)
+                }
+            }
+        }
+    }
+
     @Test("The menu bar hears sent and failed @@ outcomes, text-free and fire-and-forget, and nothing without Cloud Pause or a fresh reply")
     func menuBarEvents() async throws {
         // 1. Sent: a plain Return that clears a field holding a fresh reply,
