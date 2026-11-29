@@ -6908,6 +6908,52 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
+    @Test("Holding Space from the very first press listens even when the first repeat arrives after the tap wait ran out")
+    func holdFromFirstPressSurvivesLateRepeat() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let timer = HoldTimer()
+            let h = makeHarness(text: "")
+            attachVoice(h, voice)
+            h.controller.spaceKeyIsDownForTesting = { false }
+            h.controller.voiceHoldSleepForTesting = { _ in await timer.wait() }
+            // First press in an empty box: the pencil appears and the tap wait starts.
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.stages.stages.contains("summon"))
+            // A slow host: the wait runs out before any repeat arrives, so it looks like a tap.
+            timer.fire()
+            await eventually("tap") { h.stages.stages.contains("hold-tap") }
+            readoptVoice()
+            #expect((h.client.text ?? "").hasPrefix("✎ "))
+            #expect(!h.controller.isVoiceListeningForTesting)
+            // The held Space's repeat finally arrives: that is a hold.
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            #expect(h.controller.isVoiceListeningForTesting)
+            #expect(h.stages.stages.contains("hold-late-repeat"))
+            // The repeat typed nothing: only the pencil and its one space are real text.
+            #expect(h.client.text == "✎ " + h.client.markedText)
+            _ = await voice.waitForListen()
+            readoptVoice()
+            // Further repeats keep it listening and type nothing.
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            #expect(h.controller.isVoiceListeningForTesting)
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            await voice.waitForCancel()
+            readoptVoice()
+        }
+    }
+
+    @Test("With Talk off, a repeating Space after the pencil still types spaces")
+    func repeatWithoutVoiceTypesSpaces() async throws {
+        try await withCloudPause {
+            let h = makeHarness(text: "")
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            _ = h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client)
+            #expect(!h.controller.isVoiceListeningForTesting)
+            #expect(!h.stages.stages.contains("hold-late-repeat"))
+        }
+    }
+
     @Test("Space in an empty box with Talk to @@ off arms the command at once; one Backspace takes it all back")
     func spaceSummonsWithoutVoiceAndBackspaceUndoes() async throws {
         try await withCloudPause {

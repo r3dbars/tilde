@@ -1014,10 +1014,17 @@ final class GhostInputController: IMKInputController {
         // Talk to `@@`: Space right after a bare `@@` waits a moment. Let go
         // quickly and it is a space; keep holding and Tilde listens until
         // it is let go.
-        if event.keyCode == 49, chordModifiers.isEmpty, !event.isARepeat,
-           let hint = suspendedHint,
-           beginVoiceHoldIfArmed(hint, client: client) {
-            return true
+        if event.keyCode == 49, chordModifiers.isEmpty, let hint = suspendedHint {
+            if event.isARepeat {
+                // Space repeating over an empty command is a held Space,
+                // even when a slow host delivered the repeat after the
+                // tap wait had already typed the space.
+                if beginVoiceHoldFromRepeat(hint, client: client) {
+                    return true
+                }
+            } else if beginVoiceHoldIfArmed(hint, client: client) {
+                return true
+            }
         }
         // Space in an empty box summons `@@`: Tilde types the `@@` itself;
         // a tap arms the command, a hold talks.
@@ -7380,6 +7387,55 @@ final class GhostInputController: IMKInputController {
     }
 
     /// Space is held: listen until it is let go.
+    /// A Space auto-repeat over an armed, still-empty command with nothing
+    /// pending: the writer is holding Space (repeats exist only while a key
+    /// is down). This happens when the first repeat reaches the keyboard
+    /// after the tap wait ran out, as on the Space that summons the pencil.
+    /// Listening starts now; the space already typed stays part of the
+    /// empty command. Returns `false` when Talk is off or the command is
+    /// not an empty armed one, so the repeat types as usual.
+    private func beginVoiceHoldFromRepeat(_ hint: InstructedReplyHint, client: IMKTextInput) -> Bool {
+        guard ServedConfiguration.instructedReplyVoice,
+              voiceListening == nil,
+              voiceHoldPending == nil,
+              instructedReplyJob == nil,
+              !isSecureEventInputEnabled(),
+              hint.kind == .armed,
+              hint.bundleIdentifier == (client.bundleIdentifier() ?? ""),
+              hint.fieldGeneration == replyLabFieldGeneration,
+              Self.instructedReplyBody(ofCommand: hint.commandText).trimmingCharacters(in: .whitespaces).isEmpty else {
+            return false
+        }
+        let selection = client.selectedRange()
+        guard selection.location != NSNotFound, selection.length == 0,
+              let text = Self.readableReplyLabContext(
+                  isSecureInput: false,
+                  selection: selection,
+                  readSubstring: { client.attributedSubstring(from: $0)?.string }
+              ),
+              let command = Self.pendingInstructedReplyCommand(textBeforeCaret: text, caretLocation: selection.location),
+              command.instruction.isEmpty,
+              startVoiceListening(
+                  command,
+                  textBeforeCaret: text,
+                  bundle: hint.bundleIdentifier,
+                  selection: selection,
+                  client: client,
+                  mode: .hold,
+                  pollsSpaceKey: spaceKeyIsDown()
+              ) else {
+            // The field cannot be read as the empty command right now:
+            // keep the hint and swallow the repeat rather than type a run
+            // of spaces.
+            showArmedHint(for: hint, commandText: hint.commandText, client: client)
+            return true
+        }
+        voiceListening?.lastSpaceRepeatUptime = voiceUptime()
+        scheduleVoiceReleaseCheck()
+        recordInstructedReplyStage("hold-late-repeat")
+        return true
+    }
+
     private func confirmVoiceHold(client: IMKTextInput, byRepeat: Bool) {
         guard let pending = voiceHoldPending,
               (client.bundleIdentifier() ?? "") == pending.hint.bundleIdentifier else {
