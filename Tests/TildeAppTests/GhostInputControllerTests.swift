@@ -6080,8 +6080,12 @@ struct GhostInputControllerInstructedReplyTests {
                 try await Task.sleep(nanoseconds: 700_000_000)
                 #expect(h.replyEvents().isEmpty, "clicks=\(clicks)")
                 if clicks { h.controller.handleMouseDown(client: h.client) }
+                // Like Chromium, the first key's own read is still the old text;
+                // the composer only reads as cleared once that key landed.
+                _ = h.controller.handle(key("o", keyCode: 31), client: h.client)
+                #expect(h.replyEvents().isEmpty, "clicks=\(clicks)")
                 h.client.settle()
-                _ = h.controller.handle(key("a", keyCode: 0), client: h.client)
+                _ = h.controller.handle(key("k", keyCode: 40), client: h.client)
                 if clicks {
                     #expect(h.replyEvents().isEmpty)
                 } else {

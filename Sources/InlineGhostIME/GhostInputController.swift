@@ -4816,6 +4816,10 @@ final class GhostInputController: IMKInputController {
         /// same field instead of giving up.
         let isCalmHost: Bool
         let armedAt: Date
+        /// Keys whose pre-key read was still inconclusive. Chromium answers a
+        /// key's own read before applying it, so the read after a page
+        /// cleared the composer only catches up one key later.
+        var inconclusiveKeys = 0
     }
 
     /// A steering follow-up: the previous fresh reply, whatever whitespace
@@ -7303,12 +7307,24 @@ final class GhostInputController: IMKInputController {
         case .wait:
             break
         case .drop:
-            // A calm host's last timer read can still be the pre-send text:
-            // keep waiting for the writer's next key in this field.
-            if pending.isCalmHost, generation != nil { break }
+            // A calm host's reads can still be the pre-send text: keep
+            // waiting through the writer's next few keys in this field.
+            if pending.isCalmHost {
+                if generation != nil { break }
+                if pending.inconclusiveKeys + 1 < Self.instructedReplyCalmSendKeyChecks {
+                    var waiting = pending
+                    waiting.inconclusiveKeys += 1
+                    pendingInstructedReplySend = waiting
+                    break
+                }
+            }
             cancelPendingInstructedReplySend()
         }
     }
+
+    /// Keys a calm host gets to show its cleared composer before an `@@`
+    /// send check gives up (each costs one field read on the key path).
+    static let instructedReplyCalmSendKeyChecks = 3
 
     /// How long after a calm-host send the writer's next key in the same
     /// field may still confirm it.
