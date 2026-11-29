@@ -828,7 +828,18 @@ final class GhostInputController: IMKInputController {
                     playFeelCue(.cancel)
                     return true
                 case 36, 76:
-                    finishInstructedReplyRevealNow(jobID: job.id, showsFlipLabel: true, client: client)
+                    if usesCalmReveal(for: job.bundleIdentifier) {
+                        // Chromium/Electron ignore `replacementRange` on an
+                        // insert made while they are still handling the key
+                        // down, so land the reply just after it returns.
+                        job.revealTask?.cancel()
+                        let jobID = job.id
+                        Task { @MainActor [weak self] in
+                            self?.finishInstructedReplyRevealNow(jobID: jobID, showsFlipLabel: true)
+                        }
+                    } else {
+                        finishInstructedReplyRevealNow(jobID: job.id, showsFlipLabel: true, client: client)
+                    }
                     return true
                 default:
                     restoreInstructedReply(client, reason: .typed)
@@ -6899,36 +6910,58 @@ final class GhostInputController: IMKInputController {
         let toIndex = (fresh.index + 1) % fresh.takes.count
         let other = fresh.takes[toIndex]
         dismiss(client, reason: .replaced)
-        client.insertText(other, replacementRange: range)
         lastScheduledContextTail = ""
         breakHistorySegment()
         resetFallback()
         guard usesCalmReveal(for: bundle) else {
+            client.insertText(other, replacementRange: range)
             finishInstructedReplyFlip(client: client, toIndex: toIndex, showsLabel: true, settled: true)
             return true
         }
+        // Chromium/Electron ignore `replacementRange` on an insert made while
+        // they are still handling the key down (the text lands at the caret
+        // instead), so the swap runs just after this key returns, after the
+        // take, caret, and app are re-verified.
         let flipID = UUID()
         let sleep = sleepNanosecondsForTesting
         let delay = Self.instructedReplyAsyncPostInsertVerifyNanoseconds
+        let expectedCurrent = fresh.current
         let task = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard !Task.isCancelled,
+                  let self,
+                  let pending = self.pendingInstructedReplyFlip,
+                  pending.id == flipID else { return }
+            guard !self.isSecureEventInputEnabled(),
+                  let liveClient = self.activeClient(),
+                  (liveClient.bundleIdentifier() ?? "") == pending.bundle,
+                  self.replyLabFieldGeneration == pending.fieldGeneration,
+                  liveClient.selectedRange() == NSRange(location: NSMaxRange(range), length: 0),
+                  liveClient.markedRange().location == NSNotFound
+                      || liveClient.markedRange().length == 0,
+                  liveClient.attributedSubstring(from: range)?.string == expectedCurrent else {
+                self.pendingInstructedReplyFlip = nil
+                self.forgetFreshInstructedReply()
+                return
+            }
+            liveClient.insertText(other, replacementRange: range)
             if let sleep {
                 try? await sleep(delay)
             } else {
                 try? await Task.sleep(nanoseconds: delay)
             }
             guard !Task.isCancelled,
-                  let self,
-                  let pending = self.pendingInstructedReplyFlip,
-                  pending.id == flipID else { return }
+                  let settling = self.pendingInstructedReplyFlip,
+                  settling.id == flipID else { return }
             self.pendingInstructedReplyFlip = nil
             guard !self.isSecureEventInputEnabled(),
-                  let liveClient = self.activeClient(),
-                  (liveClient.bundleIdentifier() ?? "") == pending.bundle,
-                  self.replyLabFieldGeneration == pending.fieldGeneration else {
+                  let settledClient = self.activeClient(),
+                  (settledClient.bundleIdentifier() ?? "") == settling.bundle,
+                  self.replyLabFieldGeneration == settling.fieldGeneration else {
                 self.forgetFreshInstructedReply()
                 return
             }
-            self.finishInstructedReplyFlip(client: liveClient, toIndex: pending.toIndex, showsLabel: true, settled: true)
+            self.finishInstructedReplyFlip(client: settledClient, toIndex: settling.toIndex, showsLabel: true, settled: true)
         }
         pendingInstructedReplyFlip = PendingInstructedReplyFlip(
             id: flipID,

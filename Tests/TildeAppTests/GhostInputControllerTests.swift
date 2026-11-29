@@ -5790,6 +5790,39 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
+    @Test("On calm hosts the flip's insert runs just after the key returns, never inside it")
+    func calmHostFlipInsertsAfterKeyDown() async throws {
+        let primary = "Thursday works, but I'll be a bit late!"
+        let alternate = "Thursday's fine, I'll just be a little late."
+        let twoTakes: @Sendable (String) -> GhostBrainResponse = { id in
+            Self.stamped(GhostBrainResponse.suggestion(primary, register: .chat, source: .cloudPause, alternates: [alternate])
+                .stamped(opportunityID: id, reason: .shown, generated: true))
+        }
+        let down = key("", keyCode: 125, modifiers: [.function, .numericPad])
+        try await withCloudPause {
+            let h = makeHarness(bundle: "com.google.Chrome", reply: twoTakes)
+            let verify = GhostInputController.instructedReplyAsyncPostInsertVerifyNanoseconds
+            #expect(h.controller.handle(returnKey, client: h.client))
+            await eventually("reply inserted") { h.client.insertTextCalls.last == primary }
+            await h.clock.waitForSleep(nanoseconds: verify)
+            readopt()
+            #expect(h.clock.fireFirst(where: { $0 == verify }) != nil)
+            _ = await h.stages.waitFor { $0 == "flip-label" }
+            readopt()
+            let insertsBefore = h.client.insertTextCalls.count
+            #expect(h.controller.handle(down, client: h.client))
+            // Nothing was inserted while the host was handling the key.
+            #expect(h.client.insertTextCalls.count == insertsBefore)
+            await eventually("deferred flip insert") { h.client.insertTextCalls.last == alternate }
+            #expect(h.client.insertTextReplacementRanges.last == NSRange(location: 10, length: (primary as NSString).length))
+            await h.clock.waitForSleep(nanoseconds: verify)
+            readopt()
+            #expect(h.clock.fireFirst(where: { $0 == verify }) != nil)
+            _ = await h.stages.waitFor { $0 == "flipped" }
+            #expect(h.controller.freshInstructedReplyTakeForTesting == alternate)
+        }
+    }
+
     @Test("⌥Tab flips a fresh two-take reply in one verified insert, with the label, its cues, and every guard")
     func optionTabFlip() async throws {
         let primary = "Thursday works, but I'll be a bit late!"
