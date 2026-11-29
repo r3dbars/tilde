@@ -816,9 +816,12 @@ final class GhostInputController: IMKInputController {
                 }
             } else if job.reveal != nil {
                 // The reply is typing itself out after the untouched command.
-                // Escape keeps the command and drops the reply; Return lands
-                // the reply now and is never sent; any other key lands the
-                // reply now, then runs normally.
+                // Return lands the reply now and is never sent. Every other
+                // key behaves exactly as it does during the spinner: Escape
+                // keeps the command and drops the reply, and any other key
+                // removes only the marked reveal, then runs normally — so a
+                // Backspace or a typed letter can never edit a reply the
+                // writer did not let land.
                 switch event.keyCode {
                 case 53:
                     restoreInstructedReply(client, reason: .escape)
@@ -828,7 +831,7 @@ final class GhostInputController: IMKInputController {
                     finishInstructedReplyRevealNow(jobID: job.id, showsFlipLabel: true, client: client)
                     return true
                 default:
-                    finishInstructedReplyRevealNow(jobID: job.id, showsFlipLabel: false, client: client)
+                    restoreInstructedReply(client, reason: .typed)
                 }
             } else {
                 switch event.keyCode {
@@ -1214,7 +1217,14 @@ final class GhostInputController: IMKInputController {
             apply(effects.filter { $0 != scheduleEffect }, to: client)
             GhostOutcomeLedger.noteTyped()
             GhostOutcomeLedger.closeIfGhostGone(stillVisible: state.isVisible)
-            if hintPlan != nil {
+            // Calm hosts show no runway, but the command still owns the
+            // caret there: no ghost (or Cloud Pause fallback) may continue
+            // the half-typed instruction.
+            let typingCommandWithoutHint = hintPlan == nil
+                && ServedConfiguration.cloudPauseEnabled
+                && usesCalmReveal(for: insertionObservation.bundle)
+                && Self.pendingInstructedReplyCommandSuffix(typedFallback + grapheme) != nil
+            if hintPlan != nil || typingCommandWithoutHint {
                 // The command owns the caret: no ghost request while it is typed.
             } else if effects.contains(scheduleEffect) {
                 scheduleAfterTyping(
@@ -6505,6 +6515,11 @@ final class GhostInputController: IMKInputController {
         guard !bundle.isEmpty, !Self.isOutcomeExcluded(bundleIdentifier: bundle) else { return nil }
         let selection = observation.selection
         guard selection.location != NSNotFound, selection.length == 0 else { return nil }
+        if grapheme == "@" {
+            // One key ahead of the arm cue, so its first play never renders
+            // on the key path.
+            prewarmFeelSoundsIfNeeded()
+        }
         let commandLocation: Int
         let commandText: String
         if let previous,
@@ -6513,10 +6528,8 @@ final class GhostInputController: IMKInputController {
            previous.caretLocation == selection.location {
             commandLocation = previous.commandLocation
             commandText = previous.commandText + grapheme
-        } else if grapheme == "@" || (grapheme == " " && typedFallback.hasSuffix("@@")) {
-            // One key ahead of the arm cue, so its first play never renders
-            // on the key path.
-            prewarmFeelSoundsIfNeeded()
+        } else if (grapheme == "@" && (typedFallback.isEmpty || typedFallback.hasSuffix("@")))
+                    || (grapheme == " " && typedFallback.hasSuffix("@@")) {
             guard let before = Self.readableReplyLabContext(
                 isSecureInput: false,
                 selection: selection,
@@ -7144,6 +7157,7 @@ final class GhostInputController: IMKInputController {
     var isInstructedReplyDeclinedNoteVisibleForTesting: Bool { instructedReplyDeclinedNote != nil }
     var instructedReplyIDForTesting: String? { instructedReplyJob?.replyID }
     var scheduleRevisionForTesting: Int { scheduleRevision }
+    var hasScheduledSuggestionWorkForTesting: Bool { scheduleTask != nil || cloudPauseTimerTask != nil }
 
     var activeCloudReplyIDForTesting: String? { activeCloudReply?.replyID }
     var isGhostVisibleForTesting: Bool { state.isVisible }

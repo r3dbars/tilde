@@ -5534,6 +5534,19 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
+    @Test("Calm hosts schedule no ghost request while the instruction is typed, but ordinary typing still does")
+    func calmHostCommandSchedulesNoGhost() async throws {
+        try await withCloudPause {
+            let feel = ManualSleepClock()
+            let h = makeHarness(text: "", bundle: "com.google.Chrome", feelClock: feel)
+            type("hi there", h)
+            #expect(h.controller.hasScheduledSuggestionWorkForTesting)
+            type(" @@ tell her", h)
+            #expect(!h.controller.hasScheduledSuggestionWorkForTesting)
+            #expect(!h.controller.isGhostVisibleForTesting)
+        }
+    }
+
     @Test("Return fires the warp, the loom waits, the reply types itself out after the untouched command, then lands in one insert")
     func warpLoomTypewriterSingleInsert() async throws {
         let reply = "Thursday works, but I'll be a bit late!"
@@ -5627,7 +5640,7 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
-    @Test("Return during the arrival lands the reply at once and is never sent; any other key lands it, then types normally")
+    @Test("Return during the arrival lands the reply at once and is never sent; any other key keeps the command, like during the spinner")
     func revealKeysLandTheReply() async throws {
         let reply = "Thursday works, but I'll be a bit late!"
         for landingKey in ["return", "other"] {
@@ -5635,6 +5648,7 @@ struct GhostInputControllerInstructedReplyTests {
                 let gate = InstructedReplyGate()
                 let feel = ManualSleepClock()
                 let h = makeHarness(gate: gate, feelClock: feel)
+                let original = h.client.text
                 #expect(h.controller.handle(returnKey, client: h.client))
                 let replyID = await waitForStart(gate)
                 gate.release(with: defaultSuccessResponse(replyID: replyID))
@@ -5647,17 +5661,19 @@ struct GhostInputControllerInstructedReplyTests {
                     #expect(h.client.insertTextCalls == [reply])
                     // Never a send: no pending send, and the host never saw Return.
                     #expect(!h.controller.hasPendingReplyLabSendForTesting)
+                    #expect(h.stages.stages.contains("inserted"))
                 } else {
-                    #expect(h.controller.handle(key("!", keyCode: 18), client: h.client))
-                    #expect(h.client.text == "Hey Maya, " + reply + "!")
-                    #expect(h.client.insertTextCalls == [reply, "!"])
+                    // Backspace must never edit a reply that did not land.
+                    _ = h.controller.handle(key("\u{7F}", keyCode: 51), client: h.client)
+                    #expect(h.client.text == original)
+                    #expect(!h.client.insertTextCalls.contains(reply))
+                    #expect(h.stages.stages.contains("restored"))
                 }
-                #expect(h.stages.stages.contains("inserted"), "\(landingKey)")
                 #expect(!h.controller.isInstructedReplyWritingForTesting, "\(landingKey)")
                 #expect(h.client.markedText.isEmpty, "\(landingKey)")
                 feel.fireAll()
                 for _ in 0..<20 { await Task.yield() }
-                #expect(h.client.insertTextCalls.filter { $0 == reply }.count == 1, "\(landingKey)")
+                #expect(h.client.insertTextCalls.filter { $0 == reply }.count == (landingKey == "return" ? 1 : 0), "\(landingKey)")
             }
         }
     }
