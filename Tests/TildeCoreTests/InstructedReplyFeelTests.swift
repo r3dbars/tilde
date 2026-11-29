@@ -52,103 +52,77 @@ struct InstructedReplyFeelTests {
         #expect(calm[0].runs[0].underline == .dotted && calm[0].runs[0].underlineAlpha == 0.45)
     }
 
-    @Test("Warp: per-frame color sweep from cyan to lime")
-    func warpNative() {
-        let frames = InstructedReplyFeel.warpFrames(host: .native)
-        #expect(frames.map(\.text) == [" █▓▒░", " ░█▓▒", " ░░█▓", " ░░░█"])
-        #expect(frames.map(\.delayMilliseconds) == [0, 45, 45, 45])
-        #expect(frames.map(\.cue) == [.launch, nil, nil, nil])
-        #expect(frames.map(\.haptic) == [true, false, false, false])
-
-        let c = FeelRole.warpCyan, m = FeelRole.warpMagenta, l = FeelRole.warpLime
-        let expected: [[FeelRole]] = [[c, m, l, l], [c, m, l, l], [m, l, l, l], [m, l, l, l]]
-        for (frame, roles) in zip(frames, expected) {
-            #expect(frame.runs[0] == .plain(" ", .ghost))
-            #expect(frame.runs.dropFirst().map(\.role) == roles)
-            for run in frame.runs.dropFirst() {
-                #expect(run.alpha == (run.text == "░" ? 0.55 : 1))
-            }
-        }
-    }
-
-    @Test("Warp on calm hosts: two slow thick-underlined frames")
-    func warpCalm() {
-        let frames = InstructedReplyFeel.warpFrames(host: .calm)
-        #expect(frames.map(\.text) == [" █▓▒░", " ░░█▓"])
-        #expect(frames.map(\.delayMilliseconds) == [0, 120])
-        #expect(frames[0].cue == .launch && frames[0].haptic)
-        #expect(frames.map { $0.runs[1].underlineRole } == [.warpCyan, .warpMagenta])
-        #expect(frames.allSatisfy { $0.runs[1].underline == .thick })
-    }
-
-    @Test("Loom: spinner cells advance and the verb is padded to a fixed width")
-    func loomCellsAndPadding() {
-        let first = InstructedReplyFeel.loomFrame(tick: 0, phase: .reading, phaseAgeMilliseconds: 500, host: .native)
-        #expect(first.text == " ⠋⠙⠹ reading the thread ")
-        #expect(first.runs[0].role == .accent)
-        let wrap = InstructedReplyFeel.loomFrame(tick: 9, phase: .drafting, phaseAgeMilliseconds: 500, host: .native)
-        #expect(wrap.text.hasPrefix(" ⠏⠋⠙ drafting"))
-        #expect(wrap.runs[0].role == .spinner)
-        #expect(wrap.delayMilliseconds == 80)
-
+    @Test("Launch: one frame, the first waiting line, with the launch cue and haptic")
+    func launch() {
         for host in [FeelHost.native, .calm] {
-            var widths = Set<Int>()
-            for phase in WritingPhase.allCases where phase != .refining {
-                for tick in 0..<30 {
-                    for age in [0, 79, 80, 1_000] {
-                        widths.insert(InstructedReplyFeel.loomFrame(
-                            tick: tick, phase: phase, phaseAgeMilliseconds: age, host: host
-                        ).text.count)
-                    }
-                }
-            }
-            #expect(widths == [24])
-
-            let refining = Set((0..<30).map {
-                InstructedReplyFeel.loomFrame(tick: $0, phase: .refining, phaseAgeMilliseconds: 1_000, host: host).text
-            })
-            #expect(refining.allSatisfy { $0.hasPrefix(" ↻ ") && $0.count == 26 })
+            let frames = InstructedReplyFeel.launchFrames(host: host)
+            #expect(frames.count == 1)
+            #expect(frames[0].text == "  …")
+            #expect(frames[0].cue == .launch && frames[0].haptic)
+            #expect(frames[0].delayMilliseconds == 0)
         }
+        #expect(InstructedReplyFeel.launchFrames(host: .native, refine: true)[0].text == "  refining")
     }
 
-    @Test("Loom: the ✦ flash shows only in the first 80 ms of a new phase")
-    func loomFlash() {
-        func cells(_ phase: WritingPhase, _ age: Int, _ host: FeelHost = .native) -> String {
-            let frame = InstructedReplyFeel.loomFrame(tick: 3, phase: phase, phaseAgeMilliseconds: age, host: host)
-            return frame.runs.first { $0.text != " ↻" }!.text
+    @Test("Waiting line: the real step in words, nothing else; only an ellipsis before any step is known")
+    func loomWords() {
+        func text(_ phase: WritingPhase, _ host: FeelHost = .native) -> String {
+            InstructedReplyFeel.loomFrame(tick: 3, phase: phase, phaseAgeMilliseconds: 500, host: host).text
         }
-        #expect(cells(.drafting, 0) == " ✦✦✦")
-        #expect(cells(.drafting, 79) == " ✦✦✦")
-        #expect(cells(.drafting, 80) == " ⠸⠼⠴")
-        #expect(cells(.refining, 40) == " ✦✦✦")
-        #expect(cells(.starting, 0) == " ⠸⠼⠴")
-        #expect(cells(.drafting, 0, .calm) == " ⠸⠼⠴")
+        #expect(text(.starting) == "  …")
+        #expect(text(.reading) == "  reading the thread")
+        #expect(text(.notes) == "  checking your notes")
+        #expect(text(.drafting) == "  writing")
+        #expect(text(.stillDrafting) == "  still writing")
+        #expect(text(.refining) == "  refining")
+        #expect(text(.reading, .calm) == "  reading the thread")
+        let later = InstructedReplyFeel.loomFrame(tick: 9, phase: .drafting, phaseAgeMilliseconds: 500, host: .native)
+        #expect(later.delayMilliseconds == 80)
     }
 
-    @Test("Loom shimmer: one accent letter, dimmer neighbors, sweeping over time")
+    @Test("Waiting shimmer: every letter in the accent color, one bright spot sweeping across")
     func loomShimmer() {
         var highlights: [Int] = []
         for tick in 0..<12 {
-            let frame = InstructedReplyFeel.loomFrame(tick: tick, phase: .drafting, phaseAgeMilliseconds: 1_000, host: .native)
-            let letters = Array(frame.runs.dropFirst(2).dropLast())
-            #expect(letters.map(\.text).joined() == "drafting")
-            #expect(frame.runs.last!.text.allSatisfy { $0 == " " })
-            #expect(frame.runs.last!.role == .ghost)
-            for (index, run) in letters.enumerated() where run.role == .accent {
-                highlights.append(index)
-                #expect(run.alpha == 1)
-            }
-            #expect(letters.allSatisfy { $0.role == .accent || ($0.role == .ghost && [0.65, 0.35].contains($0.alpha)) })
+            let frame = InstructedReplyFeel.loomFrame(tick: tick, phase: .reading, phaseAgeMilliseconds: 1_000, host: .native)
+            let letters = Array(frame.runs.dropFirst())
+            #expect(letters.map(\.text).joined() == "reading the thread")
+            #expect(letters.allSatisfy { $0.role == .accent && [1, 0.8, 0.6, 0.4].contains($0.alpha) })
+            if let bright = letters.firstIndex(where: { $0.alpha == 1 }) { highlights.append(bright) }
         }
         #expect(highlights.count > 5)
         #expect(highlights == highlights.sorted())
 
         let calm = InstructedReplyFeel.loomFrame(tick: 4, phase: .drafting, phaseAgeMilliseconds: 1_000, host: .calm)
-        #expect(calm.runs.count == 2)
-        #expect(calm.runs[0].underline == .single && calm.runs[0].underlineRole == .spinner)
+        #expect(calm.runs.allSatisfy { $0.underline == .dotted })
         #expect(calm.delayMilliseconds == 120)
         #expect(InstructedReplyFeel.loomStepMilliseconds(host: .native) == 80)
         #expect(InstructedReplyFeel.loomStepMilliseconds(host: .calm) == 120)
+    }
+
+    @Test("Arrival: a short tint before landing, and a check that fades after it")
+    func arrival() {
+        #expect(InstructedReplyFeel.arrivalTintMilliseconds <= 200)
+        for host in [FeelHost.native, .calm] {
+            let check = InstructedReplyFeel.landedCheckFrames(host: host)
+            #expect(check.map(\.text) == [" ✓", " ✓", " ✓"])
+            #expect(check.map { $0.runs[0].alpha } == [1.0, 0.6, 0.3])
+            #expect(check[0].delayMilliseconds == 0)
+            #expect(check.allSatisfy { $0.cue == nil })
+        }
+    }
+
+    @Test("Listening: three lines that follow three bands, short when quiet")
+    func voiceLines() {
+        let quiet = InstructedReplyFeel.voiceLines([])
+        #expect(quiet.text == "ı\u{200A}ı\u{200A}ı")
+        #expect(quiet.alpha == 0.5 && quiet.role == .accent)
+        // Lines follow bands 1, 0, 2.
+        let loud = InstructedReplyFeel.voiceLines([8, 4, 0])
+        #expect(loud.text == "l\u{200A}|\u{200A}ı")
+        #expect(loud.alpha == 0.9)
+        #expect(InstructedReplyFeel.voiceLines([8, 8, 8, 8, 8]).text == "|\u{200A}|\u{200A}|")
+        #expect(InstructedReplyFeel.voiceLines([99, -4]).text == "ı\u{200A}|\u{200A}ı")
     }
 
     static let replies = [

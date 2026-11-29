@@ -36,7 +36,7 @@ struct CloudPausePromptBuilderTests {
         #expect(system.contains("Follow the user's Instruction"))
         #expect(system.contains("VoiceExamples"))
         #expect(system.contains("reply to it"))
-        #expect(system.contains("Output ONLY the message text"))
+        #expect(system.contains("Output ONLY the one message text"))
         #expect(system.contains("by default 1-3 sentences"))
         #expect(system.contains("ONLY in Instruction, Conversation, Memories, or Draft"))
         #expect(system.contains("Always write your best message following the Instruction; if a detail is unknown, phrase around it naturally; never use placeholders or brackets."))
@@ -185,7 +185,7 @@ struct CloudPausePromptBuilderTakesTests {
         windowTitle: "Maya"
     )
 
-    @Test("A fresh instructed reply asks for two clearly different takes around the delimiter, still best-attempt")
+    @Test("A fresh instructed reply asks for one message, still best-attempt")
     func freshAsksForTwoTakes() {
         let prompt = CloudPausePromptBuilder.build(
             requestKind: .instructedReply,
@@ -194,11 +194,13 @@ struct CloudPausePromptBuilderTakesTests {
             scene: scene,
             instruction: "tell her thursday works"
         )
-        #expect(prompt.systemInstructions.contains("Write TWO clearly different versions of the message"))
-        #expect(prompt.systemInstructions.contains("a line containing only ==="))
+        // One version only: the prompt asks for a single message, no alternatives.
+        #expect(prompt.systemInstructions.contains("Output ONLY the one message text: NO alternatives"))
+        #expect(!prompt.systemInstructions.contains("TWO"))
+        #expect(!prompt.systemInstructions.contains("==="))
         #expect(prompt.systemInstructions.contains("Always write your best message following the Instruction"))
         #expect(!prompt.systemInstructions.contains("<no_suggestion>"))
-        #expect(prompt.userPrompt.hasSuffix("Return ONLY two clearly different versions of the message text to insert after Draft, with a line containing only === between them, then a final line containing only <end>:"))
+        #expect(prompt.userPrompt.hasSuffix("Return ONLY the message text to insert after Draft, then a final line containing only <end>:"))
         #expect(!prompt.userPrompt.contains("PreviousMessage"))
         #expect(CloudPausePromptBuilder.instructedReplyTakeDelimiter == "===")
     }

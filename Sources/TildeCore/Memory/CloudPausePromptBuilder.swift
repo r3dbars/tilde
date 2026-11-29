@@ -174,7 +174,7 @@ public enum CloudPausePromptBuilder {
                 sections.append("Rewrite the whole PreviousMessage following Instruction. Return ONLY the rewritten message text to insert after Draft, then a final line containing only \(replyEndMarker):")
             } else {
                 sections.append("Instruction: \(jsonQuoted(scrubbedInstruction))")
-                sections.append("Return ONLY two clearly different versions of the message text to insert after Draft, with a line containing only \(instructedReplyTakeDelimiter) between them, then a final line containing only \(replyEndMarker):")
+                sections.append("Return ONLY the message text to insert after Draft, then a final line containing only \(replyEndMarker):")
             }
             return CloudPausePrompt(
                 targetModel: targetModel,
@@ -653,10 +653,9 @@ public enum CloudPausePromptBuilder {
         Rules:
         - When Conversation has a relevant newest turn, write the message as a reply to it.
         - If Draft is non-empty, write only the text that comes after Draft; never repeat Draft.
-        - Write TWO clearly different versions of the message (for example different wording, length, or warmth), each complete on its own and each following the Instruction, with a line containing only \(instructedReplyTakeDelimiter) between them. NO numbering and NO labels like "Version 1:".
-        - Output ONLY the message text of each version: NO quotes, NO markdown, NO preamble, NO labels like "Reply:" or "Message:", and never restate the Instruction.
+        - Output ONLY the one message text: NO alternatives, NO quotes, NO markdown, NO preamble, NO labels like "Reply:" or "Message:", and never restate the Instruction.
         - End with one final line containing only \(replyEndMarker), and write nothing after it.
-        - Length is whatever the Instruction implies; by default 1-3 sentences per version.
+        - Length is whatever the Instruction implies; by default 1-3 sentences.
         - Ground any names, dates, or commitments ONLY in Instruction, Conversation, Memories, or Draft; do not invent facts.
         - Always write your best message following the Instruction; if a detail is unknown, phrase around it naturally; never use placeholders or brackets.
         - Never output \u{27E8}redacted:...\u{27E9} markers.

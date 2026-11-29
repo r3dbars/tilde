@@ -102,22 +102,18 @@ safer, or simpler.
     - `drafting`: when the cloud call starts
 
     The finished reply shows in one marked frame after the still-untouched
-    command and lands on the next tick through the same single verified
-    `insertText` (owner asked for maximum speed, 2026-11-29: the reply is
-    already written and checked, so no typewriter). Escape, a click, focus
+    command, tinted for 160 ms ("ink dries"), then lands through the same
+    single verified `insertText`. A small check then follows the landed
+    reply as marked text and fades within a second; it never delays the
+    landing and is never inserted. Escape, a click, focus
     loss, or Secure Input in that instant restores exactly as above.
 
-    A fresh reply may carry one alternate take. The prompt asks for two takes
-    separated by a `===` line, and each take passes every filter on its own.
-    The first take lands as soon as its delimiter line has streamed in and it
-    has passed every serving filter (with the memories the prompt used); the
-    second keeps writing in the same turn and is fetched by a random ticket
-    over the local socket (memory only, 60 s), passes the same filters, and
-    then offers the flip. Nothing unfiltered is ever shown. A rejected first
-    take waits for the whole reply so the second can still serve, and a
-    refine never lands early. Reply Lab is written when the turn ends, with
-    the whole turn. ⌥Tab swaps the other take in place with the same
-    replacement verification. Typing `@@ <instruction>` right after a fresh, unedited
+    One version only (owner decision, 2026-11-29): the prompt asks for a
+    single message, a reply carries no alternate take, and there is no flip.
+    Should a model still write several versions, the first that passes every
+    filter is served. When the filters reject a reply, the app asks the model
+    once more before showing the note. A different result comes from asking
+    again. Typing `@@ <instruction>` right after a fresh, unedited
     reply rewrites that reply: `refineText` is scrubbed like the instruction
     and counts as grounding, and the reply plus command are replaced in one
     verified insert.
@@ -216,14 +212,24 @@ safer, or simpler.
     Speculation outcomes and every stage timing are logged as numbers and
     fixed tokens only (`instructed-reply-speculation`,
     `instructed-reply-timing`, `instructed-reply-latency`).
-  - **Space in an empty box summons `@@` (owner-approved, 2026-11-29):**
+  - **Identity (owner decisions, 2026-11-29):** the command marker is a
+    pencil, `✎`, typed by the keyboard when Space summons it; the menu bar
+    icon is a pencil too. The armed hint keeps its wording. While writing,
+    the line shows only the real step ("reading the thread", "checking your
+    notes", "writing") with a highlight sweeping across it, and an ellipsis
+    before any step is known. While listening, three small lines bounce
+    with the voice (one color; the app still sends one level per speech
+    band). The declined note reads "I need a bit more to go on". A typed
+    `@@` is still parsed as a marker, as an unadvertised fallback for hosts
+    where Space cannot summon; there is no other mid-message trigger.
+  - **Space in an empty box summons the pencil (owner-approved, 2026-11-29):**
     with Cloud Pause ON, plain Space in a completely empty, eligible text
     box (caret at 0, nothing marked, length 0) makes the keyboard type
-    `@@` itself and arm the command. With Talk to `@@` on, that same Space
-    then decides tap (`@@ `, command mode) or hold (listen) exactly as
-    after a typed `@@`; with it off, the Space is the command's space. One
-    Backspace on a summoned command that is still just `@@` or `@@ `
-    removes all of it. Never in a box with any text, under Secure Input, in
+    `✎` itself and arm the command. With Talk to `@@` on, that same Space
+    then decides tap (`✎ `, command mode) or hold (listen); with it off,
+    the Space is the command's space. One Backspace on a summoned command
+    that is still just the marker (with or without its space) removes all
+    of it. Never in a box with any text, under Secure Input, in
     excluded apps, or in code editors and terminals
     (`InstructedReplySummonPolicy`). Nothing is sent by summoning; a typed
     `@@` keeps working everywhere.

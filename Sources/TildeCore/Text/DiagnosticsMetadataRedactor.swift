@@ -164,7 +164,7 @@ public enum DiagnosticsMetadataRedactor {
              "memoryMilliseconds", "promptBuildMilliseconds", "clientMilliseconds",
              "cloudMilliseconds", "cleanMilliseconds", "sessionMilliseconds", "takeOneMilliseconds",
              "promptSentMilliseconds", "lastTokenMilliseconds",
-             "memories", "promptChars", "outputChars",
+             "memories", "promptChars", "outputChars", "retries",
              // `voice-timing` / `voice-transcribe-timing` (Talk to `@@`): mic
              // start, talk length, final transcript after release, model load,
              // live and final Parakeet passes, and audio length. Never audio.
