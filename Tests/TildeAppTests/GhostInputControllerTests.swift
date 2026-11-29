@@ -6478,8 +6478,14 @@ struct GhostInputControllerInstructedReplyTests {
         let long = InstructedReplyFeel.listeningFrame(tail: said, elapsedMilliseconds: 0, host: .native, mode: .hold)
         #expect(long.text.hasSuffix(said.trimmingCharacters(in: .whitespaces)))
         #expect(!long.text.contains("…"))
-        let calm = InstructedReplyFeel.listeningFrame(tail: "hi", elapsedMilliseconds: 0, host: .calm)
-        #expect(calm.runs.allSatisfy { $0.underline == .dotted })
+        let calm = InstructedReplyFeel.listeningFrame(tail: "hi", elapsedMilliseconds: 0, levels: [8, 4, 1], host: .calm)
+        #expect(calm.runs.allSatisfy { $0.underline == .dotted || $0.underline == .thick })
+        // Chromium shows only underline color: each bar's thick underline
+        // carries its heat color.
+        let calmBars = calm.runs.filter { $0.underline == .thick }
+        #expect(calmBars.count == InstructedReplyFeel.levelBarCount)
+        #expect(calmBars.map(\.underlineRole) == [.success, .accent, .error, .accent, .success])
+        #expect(calm.text == InstructedReplyFeel.listeningFrame(tail: "hi", elapsedMilliseconds: 0, levels: [8, 4, 1], host: .native).text)
         #expect(InstructedReplyFeel.listeningStartFrame(host: .native).cue == .arm)
         #expect(InstructedReplyFeel.listeningFinishingFrame(tail: "ok", host: .native).text.hasSuffix(" ok  ✦"))
     }

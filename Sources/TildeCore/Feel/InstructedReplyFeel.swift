@@ -128,7 +128,7 @@ public enum InstructedReplyFeel {
         mode: ListeningMode = .handsFree
     ) -> FeelFrame {
         var runs: [FeelRun] = [.plain("  ", .ghost)]
-        runs += levelBars(levels, elapsedMilliseconds: elapsedMilliseconds)
+        let bars = levelBars(levels, elapsedMilliseconds: elapsedMilliseconds)
         let remaining = VoiceInstructionPolicy.maximumListeningMilliseconds - max(0, elapsedMilliseconds)
         if remaining <= VoiceInstructionPolicy.countdownMilliseconds {
             let seconds = max(0, (remaining + 999) / 1_000)
@@ -146,7 +146,20 @@ public enum InstructedReplyFeel {
         if host == .calm {
             runs = runs.map { $0.underlined(.dotted) }
         }
+        runs.insert(contentsOf: calmable(bars, host), at: 1)
         return FeelFrame(runs: runs)
+    }
+
+    /// Chromium/Electron hosts ignore text color in a composition and show
+    /// only its underline color, so on calm hosts each bar carries a thick
+    /// underline in its own heat color (the gaps a quiet dotted one).
+    static func calmable(_ bars: [FeelRun], _ host: FeelHost) -> [FeelRun] {
+        guard host == .calm else { return bars }
+        return bars.map { run in
+            run.role == .ghost
+                ? run.underlined(.dotted)
+                : run.underlined(.thick, role: run.role, alpha: max(0.6, run.alpha))
+        }
     }
 
     /// The first listening frame, with the arm cue.
