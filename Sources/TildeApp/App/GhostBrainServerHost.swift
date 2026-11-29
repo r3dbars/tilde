@@ -2096,8 +2096,12 @@ final class GhostBrainServerHost: @unchecked Sendable {
             providerResponse?.groundingSnippets ?? [],
             config: scrubConfig
         )
+        // The prompt shows the model the window title (often the other
+        // person's name in a chat header), so a reply that uses it is
+        // grounded; without it the fact check rejected those replies.
         let additionalGroundingSources = groundingSnippets + [scrubbedInstruction]
             + (scrubbedRefineText.map { [$0] } ?? [])
+            + (scrubbedScene?.windowTitle.map { [$0] } ?? [])
         let draft = completionRequest.context
 
         /// One take through exactly the filters a single reply always

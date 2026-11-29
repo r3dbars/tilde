@@ -274,6 +274,21 @@ struct HybridCloudPauseInstructedReplyTests {
         }
     }
 
+    @Test("A name shown only in the window title (the chat header) grounds the reply; an invented one is still rejected")
+    func windowTitleGroundsNames() async {
+        let host = makeHost(scene: conversation("Are you free Thursday?", title: "Priya Raman"), cloudPauseProvider: { _ in
+            CloudPauseProviderResponse(text: "Hi Priya, Thursday works for me.")
+        })
+        let grounded = await host.handleInstructedReply(request(instruction: "say thursday works"))
+        #expect(grounded.outcome == .suggestion)
+        #expect(grounded.suggestion == "Hi Priya, Thursday works for me.")
+        let invented = makeHost(scene: conversation("Are you free Thursday?", title: "Priya Raman"), cloudPauseProvider: { _ in
+            CloudPauseProviderResponse(text: "Hi Marisol, Thursday works for me.")
+        })
+        let rejected = await invented.handleInstructedReply(request(instruction: "say thursday works"))
+        #expect(rejected.outcome != .suggestion)
+    }
+
     @Test("A non-actionable composing scene still gets a message")
     func composingSceneAllowed() async {
         let host = makeHost(
