@@ -8,13 +8,41 @@ final class VoiceInstructionSessions: @unchecked Sendable {
         let id: String
         private let lock = NSLock()
         private var finishRequested = false
+        private var waiter: CheckedContinuation<Void, Never>?
 
         init(id: String) {
             self.id = id
         }
 
         func requestFinish() {
-            lock.withLock { finishRequested = true }
+            let waiting = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                finishRequested = true
+                defer { waiter = nil }
+                return waiter
+            }
+            waiting?.resume()
+        }
+
+        /// Returns as soon as finish is requested (at once if it already
+        /// was) or the calling task is cancelled, so the listener never
+        /// waits out a poll after the writer lets go.
+        func waitForFinish() async {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    let resumeNow = lock.withLock { () -> Bool in
+                        if finishRequested || Task.isCancelled { return true }
+                        waiter = continuation
+                        return false
+                    }
+                    if resumeNow { continuation.resume() }
+                }
+            } onCancel: {
+                let waiting = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                    defer { waiter = nil }
+                    return waiter
+                }
+                waiting?.resume()
+            }
         }
 
         var isFinishRequested: Bool {
@@ -124,7 +152,7 @@ enum VoiceInstructionListener {
         recordTiming: @Sendable (_ metadata: [String: String]) -> Void = { _ in },
         maximumListeningMilliseconds: Int = VoiceInstructionPolicy.maximumListeningMilliseconds,
         pollNanoseconds: UInt64 = pollNanoseconds,
-        sleep: @Sendable (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) },
+        sleep: @escaping @Sendable (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) },
         uptime: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) async -> GhostBrainResponse {
         if let reason = blockedReason() {
@@ -197,7 +225,13 @@ enum VoiceInstructionListener {
                 record("cancelled")
                 return .voiceStopped(.failed, elapsedMilliseconds: now)
             }
-            await sleep(pollNanoseconds)
+            // The next frame, or the writer letting go, whichever is first.
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await sleep(pollNanoseconds) }
+                group.addTask { await session.waitForFinish() }
+                _ = await group.next()
+                group.cancelAll()
+            }
         }
     }
 }

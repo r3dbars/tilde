@@ -325,6 +325,35 @@ struct VoiceInstructionTests {
         #expect(!sessions.isListening)
     }
 
+    @Test("Letting go wakes the listener at once: finish never waits out a poll")
+    func finishWakesImmediately() async throws {
+        let sessions = VoiceInstructionSessions()
+        let transcriber = FakeTranscriber(finalText: "send it")
+        let sessionID = session
+        let sink = LineSink()
+        let began = ProcessInfo.processInfo.systemUptime
+        async let line = VoiceInstructionListener.run(
+            sessionID: sessionID,
+            sessions: sessions,
+            makeTranscriber: { transcriber },
+            blockedReason: { nil },
+            write: { sink.write($0) },
+            isDisconnected: { false },
+            // A poll far longer than the test: only the finish can end it.
+            pollNanoseconds: 30_000_000_000
+        )
+        while sink.lines.isEmpty {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let finishedAt = ProcessInfo.processInfo.systemUptime
+        #expect(sessions.finish(id: sessionID))
+        let terminal = await line
+        let afterFinish = ProcessInfo.processInfo.systemUptime - finishedAt
+        #expect(terminal.suggestion == "send it")
+        #expect(afterFinish < 1, "finish took \(afterFinish) s")
+        #expect(ProcessInfo.processInfo.systemUptime - began < 5)
+    }
+
     @Test("Five minutes is a safety net: listening stops on its own and sends what it heard")
     func capSendsTranscript() async {
         let transcriber = FakeTranscriber(finalText: "a long ramble")
