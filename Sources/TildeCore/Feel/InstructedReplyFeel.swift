@@ -180,10 +180,12 @@ public enum InstructedReplyFeel {
     /// The level meter: five block-element bars (▁ through █, eight
     /// heights each, full text height), the voice's bands mirrored out from
     /// the middle (lowest tones in the center bar, higher ones outward), so
-    /// it swells symmetrically as the writer talks. Quiet bars are dim and
-    /// loud ones bright. While nothing is heard, a small bump drifts across
-    /// the baseline so the meter never looks frozen
-    /// (`elapsedMilliseconds == nil` draws it flat).
+    /// it swells symmetrically as the writer talks. Each bar warms with its
+    /// height ("heat": teal, sky, indigo, pink, rose at the peak), and quiet
+    /// bars are dim, loud ones bright. While nothing is heard, a small bump
+    /// drifts across a teal baseline so the meter never looks frozen
+    /// (`elapsedMilliseconds == nil` draws it flat). Every color stays in
+    /// `FeelPalette`'s luminance band, readable on light and dark hosts.
     public static func levelBars(_ levels: [Int], elapsedMilliseconds: Int?) -> [FeelRun] {
         let blocks = Array("▁▂▃▄▅▆▇█")
         let maximum = VoiceInstructionPolicy.maximumLevel
@@ -205,14 +207,23 @@ public enum InstructedReplyFeel {
             let alpha: Double
             if quiet {
                 glyph = blocks[index == bump ? 1 : 0]
-                alpha = 0.4
+                alpha = 0.45
             } else {
                 glyph = blocks[max(0, value - 1)]
-                alpha = ((0.5 + 0.5 * Double(value) / Double(maximum)) * 100).rounded() / 100
+                alpha = ((0.55 + 0.45 * Double(value) / Double(maximum)) * 100).rounded() / 100
             }
-            runs.append(.plain(String(glyph), .accent, alpha: alpha))
+            runs.append(.plain(String(glyph), heatRole(quiet ? 0 : value), alpha: alpha))
         }
         return runs
+    }
+
+    /// A level bar's color by height: the nearest of five stops from teal
+    /// (quiet) through sky, indigo, and pink to rose (the loudest).
+    public static func heatRole(_ level: Int) -> FeelRole {
+        let heat: [FeelRole] = [.success, .spinner, .accent, .warpMagenta, .error]
+        let clamped = min(VoiceInstructionPolicy.maximumLevel, max(1, level))
+        let position = Double(clamped - 1) / Double(VoiceInstructionPolicy.maximumLevel - 1) * Double(heat.count - 1)
+        return heat[Int(position.rounded())]
     }
 
     /// What was heard, as one paragraph.

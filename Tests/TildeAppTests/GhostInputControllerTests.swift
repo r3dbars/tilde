@@ -6484,13 +6484,17 @@ struct GhostInputControllerInstructedReplyTests {
         #expect(InstructedReplyFeel.listeningFinishingFrame(tail: "ok", host: .native).text.hasSuffix(" ok  ✦"))
     }
 
-    @Test("Level bars: five mirrored bars, eight heights, brighter when louder, and a drifting bump while quiet")
+    @Test("Level bars: five mirrored bars, eight heights, warmer and brighter when louder, and a drifting bump while quiet")
     func levelBarsShape() {
         let bars = InstructedReplyFeel.levelBars([8, 5, 2], elapsedMilliseconds: 0)
             .filter { $0.text != "\u{2009}" }
         #expect(bars.map(\.text) == ["▂", "▅", "█", "▅", "▂"])
         #expect(bars[2].alpha == 1)
         #expect(bars[0].alpha < bars[1].alpha)
+        // Heat: each bar warms with its height, rose only at the peak.
+        #expect(bars.map(\.role) == [.spinner, .accent, .error, .accent, .spinner])
+        #expect((1...8).map(InstructedReplyFeel.heatRole) == [.success, .spinner, .spinner, .accent, .accent, .warpMagenta, .warpMagenta, .error])
+        #expect(InstructedReplyFeel.levelBars([], elapsedMilliseconds: 0).filter { $0.text != "\u{2009}" }.allSatisfy { $0.role == .success })
         // Quiet: a baseline with one small bump that moves over time.
         let quietA = InstructedReplyFeel.levelBars([0, 1, 0], elapsedMilliseconds: 120).map(\.text).joined()
         let quietB = InstructedReplyFeel.levelBars([0, 1, 0], elapsedMilliseconds: 360).map(\.text).joined()

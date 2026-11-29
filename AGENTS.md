@@ -157,7 +157,9 @@ safer, or simpler.
       level meter (block elements ▁–█, the voice's five speech bands from
       one small on-device FFT mirrored out from the middle bar, height from
       loudness: the room sits at the baseline and ordinary speech reaches
-      the top; bars jump up and fall back gently; 20 frames a second; a
+      the top; each bar warms with its height from teal through sky,
+      indigo, and pink to rose, all `FeelPalette` roles; bars rise gently
+      and fall back slowly; 20 frames a second; a
       small bump drifts along the baseline while quiet; numbers only on the
       wire, never text or audio), everything heard so far (live lines carry
       the whole transcript up to 6,000 UTF-8 bytes, then its newest words;
