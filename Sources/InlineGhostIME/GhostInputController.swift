@@ -5402,14 +5402,6 @@ final class GhostInputController: IMKInputController {
             ? [InstructedReplyFeel.refineLaunchFrame(host: host)]
             : InstructedReplyFeel.warpFrames(host: host)
         let firstFrame = launchFrames[0]
-        // Leave the command untouched in the field; mark the launch AFTER it
-        // at the caret so any host quirk or early abort never destroys the command.
-        client.setMarkedText(
-            FeelMarkedText.attributedString(firstFrame, base: style, calm: isCalmHost),
-            selectionRange: NSRange(location: firstFrame.text.utf16.count, length: 0),
-            replacementRange: Self.unset
-        )
-        playFeel(firstFrame)
         dropCommandFromHistory(commandText: command.commandText)
         resetFallback()
 
@@ -5451,6 +5443,18 @@ final class GhostInputController: IMKInputController {
             refineText: refine?.previousReply,
             instructionIsSpoken: instructionIsSpoken
         )
+        // The request is already on its way: the synchronous mark into the
+        // host never delays it. Leave the command untouched in the field;
+        // mark the launch AFTER it at the caret so any host quirk or early
+        // abort never destroys the command (state first: a key IMKit
+        // delivers during the mark finds the job to restore).
+        client.setMarkedText(
+            FeelMarkedText.attributedString(firstFrame, base: style, calm: isCalmHost),
+            selectionRange: NSRange(location: firstFrame.text.utf16.count, length: 0),
+            replacementRange: Self.unset
+        )
+        guard instructedReplyJob?.id == jobID else { return }
+        playFeel(firstFrame)
         installClickMonitorIfNeeded(bundle: bundle)
         recordInstructedReplyStage(instructionIsSpoken ? "writing-spoken" : "writing")
     }
