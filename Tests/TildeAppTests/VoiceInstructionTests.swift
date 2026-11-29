@@ -1006,7 +1006,8 @@ struct InstructedReplySpeedScoreboardTests {
                     "postMilliseconds", "promptChars", "outputChars", "memories", "startMilliseconds",
                     "listenedMilliseconds", "finishMilliseconds", "transcriptChars", "loadMilliseconds",
                     "livePasses", "livePassMaxMilliseconds", "livePassAverageMilliseconds",
-                    "finalPassMilliseconds", "windows", "audioMilliseconds", "endpointPasses"] {
+                    "finalPassMilliseconds", "windows", "audioMilliseconds", "endpointPasses",
+                    "preprocessorMilliseconds", "encoderMilliseconds", "decodeMilliseconds"] {
             #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: key, value: "1234") == "\(key)=1234")
             #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: key, value: "hello") != "\(key)=hello")
         }

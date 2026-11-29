@@ -25,6 +25,16 @@ final class ParakeetRecognizer: @unchecked Sendable {
     private let vocabulary: ParakeetVocabulary
     /// Core ML models are not safe to predict from two threads at once.
     private let lock = NSLock()
+    /// The last pass's stages in milliseconds (preprocessor, encoder,
+    /// decode), for numbers-only timing. Read under `lock`.
+    private var stages: (preprocessor: Double, encoder: Double, decode: Double) = (0, 0, 0)
+
+    /// The most recent pass's stage times, whole milliseconds.
+    var lastStageMilliseconds: (preprocessor: Int, encoder: Int, decode: Int) {
+        lock.withLock {
+            (Int(stages.preprocessor.rounded()), Int(stages.encoder.rounded()), Int(stages.decode.rounded()))
+        }
+    }
 
     init(directory: URL) throws {
         let ane = MLModelConfiguration()
@@ -73,6 +83,7 @@ final class ParakeetRecognizer: @unchecked Sendable {
             audioPointer.update(from: source.baseAddress!, count: count)
         }
         let audioLength = try Self.int32Array([1], value: Int32(frameAligned))
+        let began = ProcessInfo.processInfo.systemUptime
         let mel = try preprocessor.prediction(from: MLDictionaryFeatureProvider(dictionary: [
             "audio_signal": audio,
             "audio_length": audioLength
@@ -82,6 +93,7 @@ final class ParakeetRecognizer: @unchecked Sendable {
             throw ParakeetError.unexpectedOutput
         }
         let melValue = try Self.encoderWindow(melOutput)
+        let melDone = ProcessInfo.processInfo.systemUptime
         let encoded = try encoder.prediction(from: MLDictionaryFeatureProvider(dictionary: [
             "mel": melValue,
             "mel_length": melLength
@@ -92,6 +104,7 @@ final class ParakeetRecognizer: @unchecked Sendable {
               frames.shape[1].intValue == ParakeetTDT.encoderWidth else {
             throw ParakeetError.unexpectedOutput
         }
+        let encodedAt = ProcessInfo.processInfo.systemUptime
         let available = frames.shape[2].intValue
         let frameCount = min(
             encodedLength[0].intValue,
@@ -99,7 +112,10 @@ final class ParakeetRecognizer: @unchecked Sendable {
             (frameAligned + Self.samplesPerEncoderFrame - 1) / Self.samplesPerEncoderFrame
         )
         let network = try CoreMLTransducer(decoder: decoder, joint: joint, frames: frames)
-        return try ParakeetTDT.greedyDecode(frameCount: frameCount, network: network)
+        let tokens = try ParakeetTDT.greedyDecode(frameCount: frameCount, network: network)
+        let done = ProcessInfo.processInfo.systemUptime
+        stages = ((melDone - began) * 1_000, (encodedAt - melDone) * 1_000, (done - encodedAt) * 1_000)
+        return tokens
     }
 
     /// Mel bins and frames of the encoder's fixed 15 s input.

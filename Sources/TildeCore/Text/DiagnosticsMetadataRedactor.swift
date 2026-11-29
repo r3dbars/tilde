@@ -170,8 +170,9 @@ public enum DiagnosticsMetadataRedactor {
              "startMilliseconds", "listenedMilliseconds", "finishMilliseconds", "transcriptChars",
              "loadMilliseconds", "livePasses", "livePassMaxMilliseconds",
              "livePassAverageMilliseconds", "finalPassMilliseconds", "windows", "audioMilliseconds",
-             // How many live passes ran because the writer went quiet.
-             "endpointPasses":
+             // How many live passes ran because the writer went quiet, and
+             // the last pass's Parakeet stages.
+             "endpointPasses", "preprocessorMilliseconds", "encoderMilliseconds", "decodeMilliseconds":
             safe = matches(value, #"^(?:[0-9]+(?:\.[0-9]+)?|none|unknown)$"#)
         case "willRestart", "firstInstall", "lora",
              // `voice-instruction` refusals: which gate was off.

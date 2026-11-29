@@ -156,6 +156,9 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, V
             }
         }
         let finalPass = Self.milliseconds(since: finalBeganAt)
+        // The stages of the last pass that ran (the final one, or the live
+        // one it reused), to tell model time from waiting.
+        let stage = recognizer.lastStageMilliseconds
         let metadata: [String: String] = lock.withLock {
             [
                 "loadMilliseconds": String(loadMilliseconds ?? 0),
@@ -164,6 +167,9 @@ final class ParakeetVoiceInstructionTranscriber: VoiceInstructionTranscribing, V
                 "livePassAverageMilliseconds": String(livePasses > 0 ? livePassTotalMilliseconds / livePasses : 0),
                 "finalPassMilliseconds": String(finalPass),
                 "finalPassReused": String(reused),
+                "preprocessorMilliseconds": String(stage.preprocessor),
+                "encoderMilliseconds": String(stage.encoder),
+                "decodeMilliseconds": String(stage.decode),
                 "endpointPasses": String(endpointPasses),
                 "windows": String(windowsClosed),
                 "audioMilliseconds": String(audioSamples / (ParakeetRecognizer.sampleRate / 1_000)),
