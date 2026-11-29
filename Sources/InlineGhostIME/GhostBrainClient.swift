@@ -30,7 +30,10 @@ enum GhostBrainClient {
 
     /// `onPartial` is invoked on the client's worker queue with each stable
     /// streamed prefix (a non-final line carrying non-empty text, plus the
-    /// app's register receipt); callers must hop to their own actor.
+    /// app's register receipt); callers must hop to their own actor. An
+    /// `.instructedReply` that asks for `streamResponses` also receives the
+    /// app's text-free progress lines (`instructedReplyProgress != nil`)
+    /// through the same callback; no other request kind ever does.
     static func complete(
         context: String,
         app: String?,
@@ -39,22 +42,43 @@ enum GhostBrainClient {
         opportunityID: String? = nil,
         requestKind: GhostBrainRequestKind? = nil,
         instruction: String? = nil,
+        refineText: String? = nil,
+        streamResponses: Bool? = nil,
         onPartial: (@Sendable (GhostBrainResponse) -> Void)? = nil
     ) async -> GhostBrainResponse {
         let timeout = socketTimeoutNanoseconds(for: requestKind)
+        let request = GhostBrainRequest(
+            context: context,
+            app: app,
+            fieldSessionIdentifier: fieldSessionIdentifier,
+            experimentArm: experimentArm,
+            opportunityID: opportunityID,
+            requestKind: requestKind,
+            instruction: instruction,
+            refineText: refineText,
+            streamResponses: streamResponses
+        )
         return await send(
-            GhostBrainRequest(
-                context: context,
-                app: app,
-                fieldSessionIdentifier: fieldSessionIdentifier,
-                experimentArm: experimentArm,
-                opportunityID: opportunityID,
-                requestKind: requestKind,
-                instruction: instruction
-            ),
+            request,
             timeoutNanoseconds: timeout,
+            forwardsProgress: Self.forwardsProgress(for: request),
             onPartial: onPartial
         )
+    }
+
+    /// Only a streaming `@@` request hears the app's progress lines.
+    /// `internal` for tests.
+    static func forwardsProgress(for request: GhostBrainRequest) -> Bool {
+        request.effectiveKind == .instructedReply && request.supportsStreamingResponses
+    }
+
+    /// Whether one non-final line reaches `onPartial`: text always, a
+    /// progress token only when the request asked for progress. `internal`
+    /// for tests.
+    static func forwardsPartial(_ event: GhostBrainResponse, forwardsProgress: Bool) -> Bool {
+        guard !event.final else { return false }
+        if let text = event.suggestion, !text.isEmpty { return true }
+        return forwardsProgress && event.instructedReplyProgress != nil
     }
 
     /// The socket budget for one request kind. `internal` for tests.
@@ -80,6 +104,14 @@ enum GhostBrainClient {
         return await send(GhostBrainRequest(replyOutcomeEvent: event))
     }
 
+    /// Text-free `@@` lifecycle pulse for the menu bar (sent, or failed with
+    /// a fixed reason). Local IPC only; the app drops it unless Cloud Pause
+    /// is on.
+    static func recordInstructedReplyEvent(_ event: InstructedReplyEvent) async -> GhostBrainResponse {
+        guard event.isValid else { return .invalidRequest }
+        return await send(GhostBrainRequest(instructedReplyEvent: event))
+    }
+
     static func notifyScreenMemory(_ event: ScreenMemoryInputEvent) async -> GhostBrainResponse {
         await send(GhostBrainRequest(screenMemoryEvent: event))
     }
@@ -92,6 +124,7 @@ enum GhostBrainClient {
     private static func send(
         _ request: GhostBrainRequest,
         timeoutNanoseconds: UInt64 = timeoutNanoseconds,
+        forwardsProgress: Bool = false,
         onPartial: (@Sendable (GhostBrainResponse) -> Void)? = nil
     ) async -> GhostBrainResponse {
         guard let payload = encoded(request) else { return .invalidRequest }
@@ -101,7 +134,11 @@ enum GhostBrainClient {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 worker.async {
-                    continuation.resume(returning: connection.run(payload: payload, onPartial: onPartial))
+                    continuation.resume(returning: connection.run(
+                        payload: payload,
+                        forwardsProgress: forwardsProgress,
+                        onPartial: onPartial
+                    ))
                 }
             }
         } onCancel: {
@@ -158,6 +195,7 @@ enum GhostBrainClient {
 
         func run(
             payload: Data,
+            forwardsProgress: Bool = false,
             onPartial: (@Sendable (GhostBrainResponse) -> Void)? = nil
         ) -> GhostBrainResponse {
             defer { finish() }
@@ -170,7 +208,9 @@ enum GhostBrainClient {
                 deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
                 let event = GhostBrainResponse.decode(line)
                 if !event.final {
-                    if let text = event.suggestion, !text.isEmpty { onPartial?(event) }
+                    if GhostBrainClient.forwardsPartial(event, forwardsProgress: forwardsProgress) {
+                        onPartial?(event)
+                    }
                     continue
                 }
                 return event

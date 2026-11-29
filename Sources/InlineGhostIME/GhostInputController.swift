@@ -355,15 +355,41 @@ final class GhostInputController: IMKInputController {
         _ onPartial: (@Sendable (GhostBrainResponse) -> Void)?
     ) async -> GhostBrainResponse
     var localCompletionForTesting: LocalCompletionHandler?
+    /// What one `@@` request asked the app for, as the test seam sees it.
+    struct InstructedReplyTestRequest: Sendable {
+        let draft: String
+        let instruction: String
+        let refineText: String?
+        let app: String
+        let replyID: String
+        let streamResponses: Bool
+    }
     /// Test seam: answers `@@` instructed-reply requests instead of the
-    /// socket (draft, instruction, app, reply ID). Always `nil` in production.
+    /// socket. `onPartial` takes the app's non-final lines (progress tokens)
+    /// exactly as the socket client forwards them. Always `nil` in production.
     typealias InstructedReplyCompletionHandler = @Sendable (
-        _ draft: String,
-        _ instruction: String,
-        _ app: String,
-        _ replyID: String
+        _ request: InstructedReplyTestRequest,
+        _ onPartial: @escaping @Sendable (GhostBrainResponse) -> Void
     ) async -> GhostBrainResponse
     var instructedReplyCompletionForTesting: InstructedReplyCompletionHandler?
+    /// Test seam: replaces the frame-to-frame delays inside one `@@`
+    /// animation (armed brackets, runway pulse, typewriter arrival, flip
+    /// label dim, and the calm-host hint delay). Loom ticks, timeouts, and
+    /// settle checks keep using `sleepNanosecondsForTesting`. Always `nil`
+    /// in production.
+    var feelSleepNanosecondsForTesting: (@Sendable (UInt64) async throws -> Void)?
+    /// Test seam: records each `@@` sound cue that passed every gate instead
+    /// of playing it. Always `nil` in production.
+    var onFeelCueForTesting: ((FeelSoundCue) -> Void)?
+    /// Test seam: records each `@@` haptic instead of performing it. Always
+    /// `nil` in production.
+    var onFeelHapticForTesting: (() -> Void)?
+    /// Test seam: captures text-free `@@` menu bar events instead of sending
+    /// them over the socket. Always `nil` in production.
+    var onInstructedReplyEventForTesting: ((InstructedReplyEvent) -> Void)?
+    /// Test seam: observes each writing phase the loom adopts from a real
+    /// progress line. Always `nil` in production.
+    var onInstructedReplyPhaseForTesting: ((WritingPhase) -> Void)?
     /// Test seam: overrides `IsSecureEventInputEnabled()` in unit tests.
     /// Always `nil` in production.
     var secureEventInputOverrideForTesting: (() -> Bool)?
@@ -399,8 +425,11 @@ final class GhostInputController: IMKInputController {
     var onInstructedReplyCalmCleanupCompletedForTesting: (() -> Void)?
     /// How long an `@@` request may run before the spinner is removed.
     var instructedReplyTimeoutSeconds: TimeInterval = GhostInputController.defaultInstructedReplyTimeoutSeconds
-    /// How often the `@@` spinner advances its frame.
-    var instructedReplySpinnerIntervalNanoseconds: UInt64 = GhostInputController.defaultInstructedReplySpinnerIntervalNanoseconds
+    /// Overrides every waiting-animation step (warp launch and loom ticks)
+    /// with one interval; `nil` (production) uses each frame's own delay.
+    var instructedReplySpinnerIntervalNanoseconds: UInt64?
+    /// How long the A/B flip label stays after a reply with two takes.
+    var instructedReplyFlipLabelNanoseconds: UInt64 = GhostInputController.defaultInstructedReplyFlipLabelNanoseconds
     /// How long the brief ghost note stays visible when an `@@` request
     /// returns empty or declined.
     var instructedReplyDeclinedNoteNanoseconds: UInt64 = GhostInputController.defaultInstructedReplyDeclinedNoteNanoseconds
@@ -413,6 +442,8 @@ final class GhostInputController: IMKInputController {
         let job: InstructedReplyJob
         let text: String
         let bundle: String
+        let alternate: String?
+        let showsFlipLabel: Bool
         var expectedFieldGeneration: Int
         let task: Task<Void, Never>
         var provisionallyAttributed: Bool = false
@@ -439,12 +470,15 @@ final class GhostInputController: IMKInputController {
                 noteKind: InstructedReplyFailureNoteKind,
                 suppressed: Bool
             )
+            /// A brief note, armed hint, or flip label marked after
+            /// `commandText`; only a brief note reports its clear to tests.
             case note(
                 bundle: String,
                 commandRange: NSRange,
                 commandText: String,
                 startLocation: Int,
-                text: String
+                text: String,
+                signalsNoteCleared: Bool
             )
         }
 
@@ -471,6 +505,21 @@ final class GhostInputController: IMKInputController {
         var dismissTask: Task<Void, Never>?
     }
     private var instructedReplyDeclinedNote: InstructedReplyDeclinedNote?
+    /// The armed hint or live runway marked after the caret while the writer
+    /// types an `@@` command. Never part of the document: every key takes it
+    /// down first, and no accept path can commit it.
+    private var instructedReplyHint: InstructedReplyHint?
+    /// The last verified `@@` reply in this field, for the A/B flip, a
+    /// steering follow-up, and the menu bar's sent check. Memory-only.
+    private var freshInstructedReply: FreshInstructedReply?
+    /// The `1/2 ⇅` label marked right after a fresh reply with two takes.
+    private var instructedReplyFlipLabel: InstructedReplyFlipLabel?
+    /// A calm-host flip waiting for the host to apply `insertText`.
+    private var pendingInstructedReplyFlip: PendingInstructedReplyFlip?
+    /// A plain Return over a field holding a fresh `@@` reply, waiting to see
+    /// the field clear before the menu bar shows its sent check.
+    private var pendingInstructedReplySend: PendingInstructedReplySend?
+    private var instructedReplySendGeneration = 0
     /// One-shot signature so an `offset-mismatch` swallows only the first
     /// Return for that unchanged field state rather than every Return forever.
     /// Note: on hosts with mismatched document coordinates, an immediate second
@@ -531,6 +580,9 @@ final class GhostInputController: IMKInputController {
         pendingInstructedReplyVerification?.task.cancel()
         pendingCalmArtifactCleanup?.task?.cancel()
         instructedReplyDeclinedNote?.dismissTask?.cancel()
+        instructedReplyHint?.task?.cancel()
+        instructedReplyFlipLabel?.cancelTasks()
+        pendingInstructedReplyFlip?.task.cancel()
         if let held = heldHistorySegment {
             personalHistoryCapture.discardCommandSuffix(held.commandSuffix, sessionIdentifier: held.id)
         }
@@ -582,6 +634,8 @@ final class GhostInputController: IMKInputController {
         restoreInstructedReply(client, reason: .click)
         suppressPendingCalmFailureNote()
         clearInstructedReplyDeclinedNote(client)
+        suspendInstructedReplyHint(client)
+        clearInstructedReplyFlipLabel(client)
         lastSwallowedOffsetMismatch = nil
         if heldHistorySegment != nil || historyOwner != nil {
             breakHistorySegment()
@@ -655,11 +709,26 @@ final class GhostInputController: IMKInputController {
     }
 
     private func syncClickMonitor(_ client: IMKTextInput) {
-        guard state.isVisible || instructedReplyJob != nil || instructedReplyDeclinedNote != nil else {
+        guard hasMarkedTextOwner else {
             removeClickMonitor()
             return
         }
         installClickMonitorIfNeeded(bundle: activeBundleIdentifier(for: client))
+    }
+
+    /// Whether any marked text this keyboard owns may be on screen: a ghost,
+    /// an `@@` spinner or reveal, a brief note, the armed hint, or the flip
+    /// label.
+    private var hasMarkedTextOwner: Bool {
+        state.isVisible
+            || instructedReplyJob != nil
+            || instructedReplyDeclinedNote != nil
+            || instructedReplyHint != nil
+            || instructedReplyFlipLabel != nil
+    }
+
+    private func removeClickMonitorIfIdle() {
+        if !hasMarkedTextOwner { removeClickMonitor() }
     }
 
     /// Also used while an `@@` spinner is marked, so a click in a host that
@@ -715,6 +784,11 @@ final class GhostInputController: IMKInputController {
             lastSwallowedOffsetMismatch = nil
         }
 
+        // The `@@` armed hint / runway is never part of the document: it comes
+        // down before this keyboard or the host acts on any key, and a typed
+        // key that keeps a valid command puts it back after the key lands.
+        let suspendedHint = suspendInstructedReplyHint(client)
+
         // Any key clears a brief `@@` declined ghost note before the host acts
         // on the key (never inserted as real text). Escape swallows the key.
         suppressPendingCalmFailureNote()
@@ -733,17 +807,34 @@ final class GhostInputController: IMKInputController {
         // also swallows the next plain Return/keypad Enter under Secure Input
         // until any other key or 10 s.
         var swallowSecureInputReturn = false
-        if instructedReplyJob != nil {
+        if let job = instructedReplyJob {
             if isSecureEventInputEnabled() {
                 restoreInstructedReply(client, reason: .secureInput)
                 secureInputReturnLatchUntil = nil
                 if isPlainReturn {
                     swallowSecureInputReturn = true
                 }
+            } else if job.reveal != nil {
+                // The reply is typing itself out after the untouched command.
+                // Escape keeps the command and drops the reply; Return lands
+                // the reply now and is never sent; any other key lands the
+                // reply now, then runs normally.
+                switch event.keyCode {
+                case 53:
+                    restoreInstructedReply(client, reason: .escape)
+                    playFeelCue(.cancel)
+                    return true
+                case 36, 76:
+                    finishInstructedReplyRevealNow(jobID: job.id, showsFlipLabel: true, client: client)
+                    return true
+                default:
+                    finishInstructedReplyRevealNow(jobID: job.id, showsFlipLabel: false, client: client)
+                }
             } else {
                 switch event.keyCode {
                 case 53:
                     restoreInstructedReply(client, reason: .escape)
+                    playFeelCue(.cancel)
                     return true
                 case 36, 76:
                     return true
@@ -781,6 +872,9 @@ final class GhostInputController: IMKInputController {
             GhostOutcomeLedger.markPrivacyExcluded()
             Self.cadence.breakRun()
             breakHistorySegment()
+            clearInstructedReplyFlipLabel(client)
+            forgetFreshInstructedReply()
+            cancelPendingInstructedReplySend()
             dismiss(client, reason: .focusLost)
             resetFallback()
             return swallowSecureInputReturn
@@ -791,6 +885,29 @@ final class GhostInputController: IMKInputController {
         // settles attributes Reply Lab outcomes to the inserted reply, while an
         // unsettled read stays inconclusive and attributes provisionally.
         flushPendingInstructedReplyVerificationIfNeeded(client: client)
+
+        // ⌥Tab flips a fresh two-take `@@` reply to its other take. Checked
+        // before the flip label comes down and before the generic modifier
+        // branch below, which would otherwise hand the chord to the host.
+        let chordModifiers = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .intersection([.shift, .option, .command, .control, .function])
+        let isFlipChord = event.keyCode == 48 && chordModifiers == [.option]
+        if isFlipChord, pendingInstructedReplyFlip != nil {
+            // The last flip is still settling on a calm host.
+            return true
+        }
+        flushPendingInstructedReplyFlipIfNeeded(client: client)
+        if isFlipChord, handleInstructedReplyFlip(client) {
+            return true
+        }
+        // Any other key takes the flip label down first; it is never part
+        // of the document.
+        let hadFlipLabel = instructedReplyFlipLabel != nil
+        clearInstructedReplyFlipLabel(client)
+        // Escape that only took down the armed hint or flip label is spent,
+        // exactly like Escape over a ghost.
+        let dismissedInstructedReplyOverlay = hadFlipLabel || suspendedHint?.frameText.isEmpty == false
 
         // Any key reads the field before the host applies it: exactly the
         // post-commit state a pending Return is waiting to see.
@@ -813,6 +930,9 @@ final class GhostInputController: IMKInputController {
                     cancelPendingReplyLabSend()
                 }
             }
+        }
+        if pendingInstructedReplySend != nil {
+            resolvePendingInstructedReplySend(client: client, final: true, generation: nil)
         }
         if isCommitKey {
             // Only a plain Return sends in chat composers; modified Returns
@@ -970,7 +1090,7 @@ final class GhostInputController: IMKInputController {
             } else {
                 breakHistorySegment()
             }
-            return wasVisible
+            return wasVisible || dismissedInstructedReplyOverlay
 
         case 51: // The host owns deletion; wait for the next typed character.
             breakHistorySegment()
@@ -988,6 +1108,15 @@ final class GhostInputController: IMKInputController {
                 TypeThroughMatch.matches(typed: grapheme, ghost: $0)
             } ?? false
             let willTypeThrough = match != nil && firstCharacterMatches
+            // A key that keeps (or starts) a valid `@@` command brings the
+            // armed hint / runway back after it lands, and asks for no ghost.
+            let hintPlan = willTypeThrough ? nil : planInstructedReplyHint(
+                typed: grapheme,
+                previous: suspendedHint,
+                observation: insertionObservation,
+                client: client,
+                secureInput: secureInput
+            )
             // A ghost waiting out its reveal gate that this key agrees with is
             // promoted instead of thrown away.
             let promotion = state.isVisible ? nil : promotableBufferedReveal(typed: grapheme, client: client)
@@ -1085,7 +1214,9 @@ final class GhostInputController: IMKInputController {
             apply(effects.filter { $0 != scheduleEffect }, to: client)
             GhostOutcomeLedger.noteTyped()
             GhostOutcomeLedger.closeIfGhostGone(stillVisible: state.isVisible)
-            if effects.contains(scheduleEffect) {
+            if hintPlan != nil {
+                // The command owns the caret: no ghost request while it is typed.
+            } else if effects.contains(scheduleEffect) {
                 scheduleAfterTyping(
                     grapheme,
                     client: client,
@@ -1109,6 +1240,9 @@ final class GhostInputController: IMKInputController {
                 secureInput: secureInput,
                 observation: insertionObservation
             )
+            if let hintPlan {
+                showInstructedReplyHint(hintPlan, frames: instructedReplyHintFrames(for: hintPlan), client: client)
+            }
             return true
         }
 
@@ -1132,6 +1266,8 @@ final class GhostInputController: IMKInputController {
         restoreInstructedReply(liveClient, reason: .commitComposition)
         suppressPendingCalmFailureNote()
         clearInstructedReplyDeclinedNote(liveClient)
+        suspendInstructedReplyHint(liveClient)
+        clearInstructedReplyFlipLabel(liveClient)
         cancelPendingInstructedReplyVerification()
         secureInputReturnLatchUntil = nil
         lastSwallowedOffsetMismatch = nil
@@ -1168,6 +1304,14 @@ final class GhostInputController: IMKInputController {
                 discardInstructedReplyDeclinedNote()
             }
         }
+        // The armed hint and flip label come down the same way; their own
+        // clears touch only the app they were marked in.
+        if instructedReplyHint != nil || instructedReplyFlipLabel != nil {
+            let liveClient = (sender as? IMKTextInput) ?? activeClient()
+            suspendInstructedReplyHint(liveClient)
+            clearInstructedReplyFlipLabel(liveClient)
+        }
+        forgetFreshInstructedReply()
         breakHistorySegment()
         bumpReplyLabFieldGeneration()
         Self.cadence.breakRun()
@@ -1188,6 +1332,7 @@ final class GhostInputController: IMKInputController {
         if let liveBundle = fallbackOwner?.bundle ?? liveClient?.bundleIdentifier(), !liveBundle.isEmpty {
             noteObservedBundle(liveBundle)
         }
+        prewarmFeelSoundsIfNeeded()
         let focusedAt = Date()
         emptyCursorFocusUntouchedSince = focusedAt
         notifyScreenMemory(.textFieldFocused)
@@ -1203,6 +1348,10 @@ final class GhostInputController: IMKInputController {
         restoreInstructedReply(client, reason: .focusLost)
         suppressPendingCalmFailureNote()
         clearInstructedReplyDeclinedNote(client)
+        suspendInstructedReplyHint(client)
+        clearInstructedReplyFlipLabel(client)
+        forgetFreshInstructedReply()
+        cancelPendingInstructedReplySend()
         cancelPendingInstructedReplyVerification()
         secureInputReturnLatchUntil = nil
         lastSwallowedOffsetMismatch = nil
@@ -1431,6 +1580,9 @@ final class GhostInputController: IMKInputController {
             cancelPendingReplyLabSend()
             resetReplyLabMessage()
         }
+        let scheduledInstructedSendGeneration = sends
+            ? armPendingInstructedReplySend(client, prefetchedSnapshot: prefetchedSnapshot)
+            : nil
         refractory.reset()
         let ledgerGeneration = GhostOutcomeLedger.noteCommitKey(readWindow: { [self] in
             let bundle = prefetchedSnapshot?.bundle ?? (client.bundleIdentifier() ?? "")
@@ -1440,7 +1592,9 @@ final class GhostInputController: IMKInputController {
             }
             return contextBeforeCaret(client)
         })
-        guard ledgerGeneration != nil || scheduledReplyLabGeneration != nil else { return }
+        guard ledgerGeneration != nil
+            || scheduledReplyLabGeneration != nil
+            || scheduledInstructedSendGeneration != nil else { return }
         let delays = CommitClearRule.checkDelaysMilliseconds
         for (index, delay) in delays.enumerated() {
             let final = index == delays.count - 1
@@ -1452,6 +1606,13 @@ final class GhostInputController: IMKInputController {
                     self?.resolvePendingReplyLabSendFromLiveField(
                         final: final,
                         generation: scheduledReplyLabGeneration
+                    )
+                }
+                if let scheduledInstructedSendGeneration {
+                    self?.resolvePendingInstructedReplySend(
+                        client: nil,
+                        final: final,
+                        generation: scheduledInstructedSendGeneration
                     )
                 }
             }
@@ -1872,6 +2033,7 @@ final class GhostInputController: IMKInputController {
             case .hide:
                 suppressPendingCalmFailureNote()
                 discardInstructedReplyDeclinedNote()
+                discardInstructedReplyOverlays()
                 cachedGhostStyle = nil
                 client.setMarkedText(
                     "",
@@ -1909,6 +2071,7 @@ final class GhostInputController: IMKInputController {
             case let .show(text):
                 suppressPendingCalmFailureNote()
                 discardInstructedReplyDeclinedNote()
+                discardInstructedReplyOverlays()
                 client.setMarkedText(
                     NSAttributedString(string: text, attributes: ghostStyle(client)),
                     selectionRange: NSRange(location: 0, length: 0),
@@ -3614,8 +3777,11 @@ final class GhostInputController: IMKInputController {
         provenance: GhostProvenance,
         isChainedFinal: Bool = false
     ) {
-        // The `@@` spinner owns the composition until it resolves.
-        guard instructedReplyJob == nil else { return }
+        // The `@@` spinner, armed hint, and flip label own the composition
+        // until they resolve.
+        guard instructedReplyJob == nil,
+              instructedReplyHint == nil,
+              instructedReplyFlipLabel == nil else { return }
         guard let liveClient = activeClient() else { return }
         guard !stopForSecureInput(liveClient) else { return }
         let field = fieldSnapshot(liveClient)
@@ -4078,6 +4244,8 @@ final class GhostInputController: IMKInputController {
     @MainActor
     private func beginEmptyCursorPrefetchIfEligible(focusedAt: Date, revision: Int) {
         guard instructedReplyJob == nil,
+              instructedReplyHint == nil,
+              instructedReplyFlipLabel == nil,
               ServedConfiguration.cloudPauseEnabled,
               Self.suggestionsActiveInDefaults(),
               !state.isVisible,
@@ -4254,7 +4422,9 @@ final class GhostInputController: IMKInputController {
         }
         guard !Task.isCancelled, cloudPauseRevision == revision else { return }
         ServedConfiguration.adopt(result)
-        guard instructedReplyJob == nil else { return }
+        guard instructedReplyJob == nil,
+              instructedReplyHint == nil,
+              instructedReplyFlipLabel == nil else { return }
         guard result.outcome == .suggestion,
               let rawSuggestion = result.suggestion,
               !rawSuggestion.isEmpty else {
@@ -4421,9 +4591,20 @@ final class GhostInputController: IMKInputController {
         let commandRange: NSRange
     }
 
+    /// A boundary `@@` command still being typed at the caret: the `@@…`
+    /// span, where it starts in document coordinates, and its instruction so
+    /// far (empty for a bare `@@` or `@@ `).
+    struct PendingInstructedReplyCommand: Equatable {
+        let commandText: String
+        let commandLocation: Int
+        let instruction: String
+    }
+
     /// One `@@` request in flight. Memory-only: the original command stays
-    /// untouched in the field while the spinner is marked after it at the
-    /// caret, and is replaced only once the reply is ready and verified.
+    /// untouched in the field while the waiting animation is marked after it
+    /// at the caret, and is replaced only once the reply is ready and
+    /// verified. For a steering follow-up, `commandText`/`commandRange` cover
+    /// the previous reply plus the new command, replaced together.
     private struct InstructedReplyJob {
         let id: UUID
         let replyID: String
@@ -4434,16 +4615,141 @@ final class GhostInputController: IMKInputController {
         let draftTailFingerprint: String
         let draftTailRange: NSRange
         let style: [NSAttributedString.Key: Any]
+        let isCalmHost: Bool
+        let launchedAt: Date
+        /// A steering follow-up rewriting the previous fresh reply.
+        let isRefine: Bool
+        /// The exact marked string on screen right now (launch, loom, or
+        /// arrival frame). Every committed-artifact cleanup matches on it.
         var spinnerFrame: String
+        var launchFrames: [FeelFrame]
+        /// Index of the launch frame last shown; past the end once the loom runs.
+        var launchIndex = 0
+        var loomTick = 0
+        var phase: WritingPhase
+        var phaseStartedAt: Date
+        var enteredDrafting = false
+        /// Set once a verified reply is typing itself out as marked text.
+        var reveal: InstructedReplyReveal?
         var requestTask: Task<Void, Never>?
         var spinnerTask: Task<Void, Never>?
         var timeoutTask: Task<Void, Never>?
+        var revealTask: Task<Void, Never>?
+
+        var host: FeelHost { isCalmHost ? .calm : .native }
 
         func cancelTasks() {
             requestTask?.cancel()
             spinnerTask?.cancel()
             timeoutTask?.cancel()
+            revealTask?.cancel()
         }
+    }
+
+    /// The arrival animation for a reply that passed every pre-insert gate.
+    private struct InstructedReplyReveal {
+        let text: String
+        let alternate: String?
+        let frames: [FeelFrame]
+        var index: Int
+    }
+
+    private enum InstructedReplyRevealStep {
+        case shown
+        /// The reveal cannot continue safely: land the reply the instant way.
+        case fallBack
+        /// The job already ended (restored, discarded, or replaced).
+        case aborted
+    }
+
+    /// The armed hint or live runway after the caret while an `@@` command is
+    /// typed. `frameText` is the exact marked string ("" until it is marked).
+    private struct InstructedReplyHint {
+        enum Kind: Equatable {
+            case armed
+            case runway
+            case needsCloudPause
+        }
+
+        let id: UUID
+        let kind: Kind
+        let bundleIdentifier: String
+        let commandLocation: Int
+        let commandText: String
+        let fieldGeneration: Int
+        let style: [NSAttributedString.Key: Any]
+        let isCalmHost: Bool
+        var frameText: String
+        var task: Task<Void, Never>?
+
+        var caretLocation: Int { commandLocation + commandText.utf16.count }
+        var commandRange: NSRange { NSRange(location: commandLocation, length: commandText.utf16.count) }
+    }
+
+    private struct InstructedReplyHintPlan {
+        let kind: InstructedReplyHint.Kind
+        let bundleIdentifier: String
+        let commandLocation: Int
+        let commandText: String
+        let previous: InstructedReplyHint?
+        let typed: String?
+    }
+
+    /// The last verified `@@` reply and its takes. `location` is where the
+    /// visible take starts in document coordinates.
+    private struct FreshInstructedReply {
+        let replyID: String
+        var takes: [String]
+        var index: Int
+        let location: Int
+        let bundleIdentifier: String
+        let fieldGeneration: Int
+        let insertedAt: Date
+
+        var current: String { takes[index] }
+        var range: NSRange { NSRange(location: location, length: current.utf16.count) }
+    }
+
+    private struct InstructedReplyFlipLabel {
+        let id: UUID
+        let bundleIdentifier: String
+        let anchorRange: NSRange
+        let anchorText: String
+        let startLocation: Int
+        let style: [NSAttributedString.Key: Any]
+        let isCalmHost: Bool
+        var text: String
+        var dimTask: Task<Void, Never>?
+        var dismissTask: Task<Void, Never>?
+
+        func cancelTasks() {
+            dimTask?.cancel()
+            dismissTask?.cancel()
+        }
+    }
+
+    private struct PendingInstructedReplyFlip {
+        let id: UUID
+        let toIndex: Int
+        let bundle: String
+        let fieldGeneration: Int
+        let task: Task<Void, Never>
+    }
+
+    private struct PendingInstructedReplySend {
+        let generation: Int
+        let bundleIdentifier: String
+        let snapshot: String
+    }
+
+    /// A steering follow-up: the previous fresh reply, whatever whitespace
+    /// sits between it and the new command, and the command itself, replaced
+    /// together by the rewrite.
+    private struct InstructedReplyRefine {
+        let range: NSRange
+        let text: String
+        let draft: String
+        let previousReply: String
     }
 
     private enum InstructedReplyStartOutcome {
@@ -4485,9 +4791,99 @@ final class GhostInputController: IMKInputController {
             case .unreachable: "unreachable-note"
             }
         }
+
+        /// The menu bar's failure reason for this note.
+        var eventReason: InstructedReplyEvent.Reason {
+            switch self {
+            case .declined: .declined
+            case .unreachable: .unreachable
+            }
+        }
+
+        var cue: FeelSoundCue {
+            switch self {
+            case .declined: .declined
+            case .unreachable: .fail
+            }
+        }
     }
 
-    static let instructedReplySpinnerFrames = ["\u{270D}\u{FE0E} writing.", "\u{270D}\u{FE0E} writing..", "\u{270D}\u{FE0E} writing..."]
+    /// How long the A/B flip label stays before it clears itself.
+    static let defaultInstructedReplyFlipLabelNanoseconds: UInt64 = 6_000_000_000
+    /// How long the just-flipped label stays bright before it dims.
+    static let instructedReplyFlipDimNanoseconds: UInt64 = 300_000_000
+    /// After this long in `drafting`, the loom says `still drafting`.
+    static let instructedReplyStillDraftingSeconds: TimeInterval = 8
+    /// The `.wait` cue plays on entering `drafting` only after this long.
+    static let instructedReplyWaitCueMinimumSeconds: TimeInterval = 0.6
+    /// At most this many spaces may separate a fresh reply from a steering
+    /// follow-up's `@@`.
+    static let instructedReplyMaximumRefineGap = 3
+
+    static func nanoseconds(milliseconds: Int) -> UInt64 {
+        UInt64(max(0, milliseconds)) * 1_000_000
+    }
+
+    /// The marked strings the waiting animation shows, in order, while no
+    /// progress arrives: the launch frames, then the loom in `.starting`
+    /// (`.refining` for a steering follow-up). For tests and diagnostics.
+    static func instructedReplyWaitingFrameTexts(host: FeelHost, count: Int, refine: Bool = false) -> [String] {
+        let launch = refine
+            ? [InstructedReplyFeel.refineLaunchFrame(host: host)]
+            : InstructedReplyFeel.warpFrames(host: host)
+        var texts = launch.map(\.text)
+        var tick = 0
+        while texts.count < count {
+            texts.append(InstructedReplyFeel.loomFrame(
+                tick: tick,
+                phase: refine ? .refining : .starting,
+                phaseAgeMilliseconds: 1_000,
+                host: host
+            ).text)
+            tick += 1
+        }
+        return Array(texts.prefix(count))
+    }
+
+    /// The arrival frames for `reply`: the typewriter, prefixed with a ghost
+    /// arrow so the field reads "command → reply" until the reply lands.
+    static func instructedReplyRevealFrames(reply: String, host: FeelHost) -> [FeelFrame] {
+        let arrow = host == .native
+            ? FeelRun.plain(" → ", .ghost)
+            : FeelRun.plain(" → ", .ghost).underlined(.single, alpha: 0.5)
+        return InstructedReplyFeel.typewriterFrames(reply: reply, host: host).map { frame in
+            var frame = frame
+            frame.runs.insert(arrow, at: 0)
+            return frame
+        }
+    }
+
+    /// The other take worth offering for `primary`, trimmed like it.
+    static func instructedReplyAlternate(_ response: GhostBrainResponse, primary: String) -> String? {
+        guard let alternate = response.usableAlternate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !alternate.isEmpty,
+              alternate != primary else { return nil }
+        return alternate
+    }
+
+    /// Phase order for monotonic progress: a line never moves the loom back.
+    static func instructedReplyPhaseOrder(_ phase: WritingPhase) -> Int {
+        switch phase {
+        case .starting, .refining: -1
+        case .reading: 0
+        case .notes: 1
+        case .drafting: 2
+        case .stillDrafting: 3
+        }
+    }
+
+    static func writingPhase(for progress: InstructedReplyProgress) -> WritingPhase {
+        switch progress {
+        case .reading: .reading
+        case .notes: .notes
+        case .drafting: .drafting
+        }
+    }
     /// Brief ghost note shown after the command when an `@@` request returns a
     /// genuine model decline or post-generation filter/grounding rejection.
     /// Never inserted as real text.
@@ -4497,7 +4893,6 @@ final class GhostInputController: IMKInputController {
     /// cancellation, or timeout. Never inserted as real text.
     static let instructedReplyUnreachableGhostNote = " — couldn't reach the writer"
     static let defaultInstructedReplyDeclinedNoteNanoseconds: UInt64 = 2_500_000_000
-    static let defaultInstructedReplySpinnerIntervalNanoseconds: UInt64 = 400_000_000
     /// Deferred post-insert check delay for async (`usesCalmReveal` /
     /// Chromium/Electron) hosts so `insertText` has time to settle before
     /// judging whether `replacementRange` was honored.
@@ -4574,6 +4969,28 @@ final class GhostInputController: IMKInputController {
             searchEnd = found.location + 1
         }
         return nil
+    }
+
+    /// The in-progress command ending at the caret, in document coordinates:
+    /// `pendingInstructedReplyCommandSuffix` plus the rule that an `@@` at
+    /// the very start of a window that begins mid-document is not a field
+    /// start. Pure; `nil` when no command is being typed.
+    static func pendingInstructedReplyCommand(
+        textBeforeCaret text: String,
+        caretLocation: Int
+    ) -> PendingInstructedReplyCommand? {
+        guard caretLocation != NSNotFound, caretLocation >= 0 else { return nil }
+        let ns = text as NSString
+        let windowStart = caretLocation - ns.length
+        guard windowStart >= 0,
+              let suffix = pendingInstructedReplyCommandSuffix(text) else { return nil }
+        let start = ns.length - (suffix as NSString).length
+        guard start > 0 || windowStart == 0 else { return nil }
+        return PendingInstructedReplyCommand(
+            commandText: suffix,
+            commandLocation: windowStart + start,
+            instruction: String(suffix.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        )
     }
 
     /// Finds an `@@` command ending at the caret: the LAST `@@` that sits at
@@ -4656,11 +5073,14 @@ final class GhostInputController: IMKInputController {
     }
 
     /// Plain Return over a valid `@@` command with Cloud Pause on: swallow
-    /// the Return, leave the command untouched in place, mark a spinner after
-    /// it at the caret, and ask the app to write the message. `.swallowed`
-    /// swallows Return without sending when document coordinates mismatch;
-    /// `.notRequested` leaves Return as it always was and carries any
-    /// already-read snapshot so `noteCommitKey` need not repeat the IPC read.
+    /// the Return, leave the command untouched in place, mark the launch
+    /// frames after it at the caret, and ask the app to write the message.
+    /// A command right after a fresh, unedited `@@` reply steers that reply
+    /// instead (`refineText`), replacing reply and command together. A bare
+    /// `@@` / `@@ ` swallows Return and re-shows the armed hint. `.swallowed`
+    /// also swallows Return without sending when document coordinates
+    /// mismatch; `.notRequested` leaves Return as it always was and carries
+    /// any already-read snapshot so `noteCommitKey` need not repeat the read.
     private func beginInstructedReplyIfRequested(_ client: IMKTextInput) -> InstructedReplyStartOutcome {
         guard instructedReplyJob == nil, !isSecureEventInputEnabled() else {
             return .notRequested(prefetchedSnapshot: nil)
@@ -4685,6 +5105,18 @@ final class GhostInputController: IMKInputController {
                   textBeforeCaret: text,
                   caretLocation: selection.location
               ) else {
+            // A bare `@@` / `@@ ` is an armed command with nothing to ask yet:
+            // the chat never receives a stray `@@`, and the hint comes back.
+            if let text,
+               let pending = Self.pendingInstructedReplyCommand(
+                   textBeforeCaret: text,
+                   caretLocation: selection.location
+               ),
+               pending.instruction.isEmpty {
+                showArmedHintAfterSwallowedReturn(pending, bundle: bundle, selection: selection, client: client)
+                recordInstructedReplyStage("armed-return")
+                return .swallowed
+            }
             return .notRequested(prefetchedSnapshot: (bundle: bundle, text: text))
         }
         // Confirm the host's document coordinates actually hold the command
@@ -4712,43 +5144,74 @@ final class GhostInputController: IMKInputController {
         cancelPendingCalmArtifactCleanup()
         clearInstructedReplyDeclinedNote(client)
 
+        let refine = refinableInstructedReply(
+            command: command,
+            textBeforeCaret: text,
+            caretLocation: selection.location,
+            bundle: bundle,
+            client: client
+        )
+        let jobCommandText = refine?.text ?? command.commandText
+        let jobCommandRange = refine?.range ?? command.commandRange
+        let jobDraft = refine?.draft ?? command.draft
+
         // Any visible ghost goes first and is never committed.
         dismiss(client, reason: .replaced)
         cancelCloudPauseWork(cancelInFlight: true)
         let style = ghostStyle(client)
         cachedGhostStyle = nil
-        let firstFrame = Self.instructedReplySpinnerFrames[0]
-        // Leave the command untouched in the field; mark the spinner AFTER it
+        let isCalmHost = usesCalmReveal(for: bundle)
+        let host: FeelHost = isCalmHost ? .calm : .native
+        let launchFrames = refine != nil
+            ? [InstructedReplyFeel.refineLaunchFrame(host: host)]
+            : InstructedReplyFeel.warpFrames(host: host)
+        let firstFrame = launchFrames[0]
+        // Leave the command untouched in the field; mark the launch AFTER it
         // at the caret so any host quirk or early abort never destroys the command.
         client.setMarkedText(
-            NSAttributedString(string: firstFrame, attributes: style),
-            selectionRange: NSRange(location: firstFrame.utf16.count, length: 0),
+            FeelMarkedText.attributedString(firstFrame, base: style, calm: isCalmHost),
+            selectionRange: NSRange(location: firstFrame.text.utf16.count, length: 0),
             replacementRange: Self.unset
         )
+        playFeel(firstFrame)
         dropCommandFromHistory(commandText: command.commandText)
         resetFallback()
 
-        let draftTail = String(command.draft.suffix(Self.instructedReplyDraftTailLength))
+        let draftTail = String(jobDraft.suffix(Self.instructedReplyDraftTailLength))
         let draftTailUTF16 = draftTail.utf16.count
         let draftTailRange = NSRange(
-            location: max(0, command.commandRange.location - draftTailUTF16),
-            length: min(draftTailUTF16, command.commandRange.location)
+            location: max(0, jobCommandRange.location - draftTailUTF16),
+            length: min(draftTailUTF16, jobCommandRange.location)
         )
         let jobID = UUID()
         let replyID = UUID().uuidString
+        let now = currentTime()
         instructedReplyJob = InstructedReplyJob(
             id: jobID,
             replyID: replyID,
             bundleIdentifier: bundle,
-            commandText: command.commandText,
-            commandRange: command.commandRange,
+            commandText: jobCommandText,
+            commandRange: jobCommandRange,
             spinnerStartLocation: selection.location,
             draftTailFingerprint: draftTail,
             draftTailRange: draftTailRange,
             style: style,
-            spinnerFrame: firstFrame
+            isCalmHost: isCalmHost,
+            launchedAt: now,
+            isRefine: refine != nil,
+            spinnerFrame: firstFrame.text,
+            launchFrames: launchFrames,
+            phase: refine != nil ? .refining : .starting,
+            phaseStartedAt: now
         )
-        startInstructedReplyTasks(jobID: jobID, replyID: replyID, bundle: bundle, command: command)
+        startInstructedReplyTasks(
+            jobID: jobID,
+            replyID: replyID,
+            bundle: bundle,
+            instruction: command.instruction,
+            draft: jobDraft,
+            refineText: refine?.previousReply
+        )
         installClickMonitorIfNeeded(bundle: bundle)
         recordInstructedReplyStage("writing")
         return .started
@@ -4758,22 +5221,25 @@ final class GhostInputController: IMKInputController {
         jobID: UUID,
         replyID: String,
         bundle: String,
-        command: InstructedReplyCommand
+        instruction: String,
+        draft rawDraft: String,
+        refineText: String?
     ) {
         guard var job = instructedReplyJob, job.id == jobID else { return }
-        let spinnerInterval = instructedReplySpinnerIntervalNanoseconds
         let sleep = sleepNanosecondsForTesting
+        let firstDelay = instructedReplyWaitingDelayNanoseconds(after: job)
         job.spinnerTask = Task { @MainActor [weak self] in
-            var index = 0
+            var delay = firstDelay
             while !Task.isCancelled {
                 if let sleep {
-                    try? await sleep(spinnerInterval)
+                    try? await sleep(delay)
                 } else {
-                    try? await Task.sleep(nanoseconds: spinnerInterval)
+                    try? await Task.sleep(nanoseconds: delay)
                 }
-                guard !Task.isCancelled, let self else { return }
-                index = (index + 1) % Self.instructedReplySpinnerFrames.count
-                self.advanceInstructedReplySpinner(jobID: jobID, frame: Self.instructedReplySpinnerFrames[index])
+                guard !Task.isCancelled,
+                      let self,
+                      let next = self.advanceInstructedReplySpinner(jobID: jobID) else { return }
+                delay = next
             }
         }
         let timeoutNanoseconds = UInt64(max(0, instructedReplyTimeoutSeconds) * 1_000_000_000)
@@ -4787,19 +5253,39 @@ final class GhostInputController: IMKInputController {
             self.handleInstructedReplyTimeout(job: liveJob)
         }
         let fieldSessionIdentifier = suggestionSessionIdentifier
-        let instruction = command.instruction
+        // Progress lines are text-free; asking for them is what lets the loom
+        // say what the writer is really doing instead of guessing.
+        let streamResponses = true
         let draft = GhostBrainRequest.fittedInstructedReplyDraft(
-            command.draft,
+            rawDraft,
             instruction: instruction,
             app: bundle,
             fieldSessionIdentifier: fieldSessionIdentifier,
-            opportunityID: replyID
+            opportunityID: replyID,
+            refineText: refineText,
+            streamResponses: streamResponses
         )
         let completion = instructedReplyCompletionForTesting
+        let onPartial: @Sendable (GhostBrainResponse) -> Void = { [weak self] partial in
+            guard let progress = partial.instructedReplyProgress else { return }
+            Task { @MainActor [weak self] in
+                self?.noteInstructedReplyProgress(progress, response: partial, jobID: jobID)
+            }
+        }
         job.requestTask = Task { [weak self] in
             let response: GhostBrainResponse
             if let completion {
-                response = await completion(draft, instruction, bundle, replyID)
+                response = await completion(
+                    InstructedReplyTestRequest(
+                        draft: draft,
+                        instruction: instruction,
+                        refineText: refineText,
+                        app: bundle,
+                        replyID: replyID,
+                        streamResponses: streamResponses
+                    ),
+                    onPartial
+                )
             } else {
                 response = await GhostBrainClient.complete(
                     context: draft,
@@ -4807,7 +5293,10 @@ final class GhostInputController: IMKInputController {
                     fieldSessionIdentifier: fieldSessionIdentifier,
                     opportunityID: replyID,
                     requestKind: .instructedReply,
-                    instruction: instruction
+                    instruction: instruction,
+                    refineText: refineText,
+                    streamResponses: streamResponses,
+                    onPartial: onPartial
                 )
             }
             guard !Task.isCancelled else { return }
@@ -4816,33 +5305,105 @@ final class GhostInputController: IMKInputController {
         instructedReplyJob = job
     }
 
-    private func advanceInstructedReplySpinner(jobID: UUID, frame: String) {
-        guard var job = instructedReplyJob, job.id == jobID, let client = activeClient() else { return }
+    /// The wait before the waiting animation's next step: the next launch
+    /// frame's own delay, then the loom's step for this host.
+    private func instructedReplyWaitingDelayNanoseconds(after job: InstructedReplyJob) -> UInt64 {
+        if let override = instructedReplySpinnerIntervalNanoseconds { return override }
+        let next = job.launchIndex + 1
+        let milliseconds = next < job.launchFrames.count
+            ? job.launchFrames[next].delayMilliseconds
+            : InstructedReplyFeel.loomStepMilliseconds(host: job.host)
+        return Self.nanoseconds(milliseconds: milliseconds)
+    }
+
+    /// Advances `job` by one waiting step: the next launch frame, then the
+    /// loom in the job's current phase (promoting a long `drafting` to
+    /// `stillDrafting`).
+    private static func nextInstructedReplyWaitingFrame(_ job: inout InstructedReplyJob, now: Date) -> FeelFrame {
+        if job.launchIndex + 1 < job.launchFrames.count {
+            job.launchIndex += 1
+            return job.launchFrames[job.launchIndex]
+        }
+        job.launchIndex = job.launchFrames.count
+        if job.phase == .drafting,
+           now.timeIntervalSince(job.phaseStartedAt) >= instructedReplyStillDraftingSeconds {
+            job.phase = .stillDrafting
+            job.phaseStartedAt = now
+        }
+        let age = max(0, Int((now.timeIntervalSince(job.phaseStartedAt) * 1_000).rounded()))
+        let frame = InstructedReplyFeel.loomFrame(
+            tick: job.loomTick,
+            phase: job.phase,
+            phaseAgeMilliseconds: age,
+            host: job.host
+        )
+        job.loomTick += 1
+        return frame
+    }
+
+    /// Marks the next waiting frame and returns the delay before the one
+    /// after it, or `nil` to stop animating.
+    private func advanceInstructedReplySpinner(jobID: UUID) -> UInt64? {
+        guard var job = instructedReplyJob, job.id == jobID, job.reveal == nil, let client = activeClient() else {
+            return nil
+        }
         guard !isSecureEventInputEnabled() else {
             restoreInstructedReply(client, reason: .secureInput)
             onInstructedReplySpinnerTickForTesting?()
-            return
+            return nil
         }
         let marked = client.markedRange()
         guard marked.location != NSNotFound, marked.length > 0 else {
             // No marked text exists anymore (the host committed or cleared it).
-            // Never re-mark a second spinner; if a committed frame sits at the
+            // Never re-mark a second frame; if a committed frame sits at the
             // recorded spinner start, finish/restore removes it. Either way,
             // stop animating.
-            job.spinnerTask?.cancel()
             job.spinnerTask = nil
             instructedReplyJob = job
             onInstructedReplySpinnerTickForTesting?()
-            return
+            return nil
         }
-        job.spinnerFrame = frame
+        let frame = Self.nextInstructedReplyWaitingFrame(&job, now: currentTime())
+        job.spinnerFrame = frame.text
         instructedReplyJob = job
         client.setMarkedText(
-            NSAttributedString(string: frame, attributes: job.style),
-            selectionRange: NSRange(location: frame.utf16.count, length: 0),
+            FeelMarkedText.attributedString(frame, base: job.style, calm: job.isCalmHost),
+            selectionRange: NSRange(location: frame.text.utf16.count, length: 0),
             replacementRange: Self.unset
         )
+        playFeel(frame)
         onInstructedReplySpinnerTickForTesting?()
+        return instructedReplyWaitingDelayNanoseconds(after: job)
+    }
+
+    /// Adopts a real, text-free progress line for the live job: the loom
+    /// only ever moves forward, and `.wait` plays once on entering
+    /// `drafting` when the writer has already waited a moment.
+    @MainActor
+    private func noteInstructedReplyProgress(
+        _ progress: InstructedReplyProgress,
+        response: GhostBrainResponse,
+        jobID: UUID
+    ) {
+        guard var job = instructedReplyJob, job.id == jobID, job.reveal == nil else { return }
+        if let opportunityID = response.opportunityID, opportunityID != job.replyID { return }
+        ServedConfiguration.adopt(response)
+        let phase = Self.writingPhase(for: progress)
+        guard Self.instructedReplyPhaseOrder(phase) > Self.instructedReplyPhaseOrder(job.phase) else { return }
+        let now = currentTime()
+        job.phase = phase
+        job.phaseStartedAt = now
+        var playsWait = false
+        if phase == .drafting, !job.enteredDrafting {
+            job.enteredDrafting = true
+            playsWait = now.timeIntervalSince(job.launchedAt) >= Self.instructedReplyWaitCueMinimumSeconds
+        }
+        instructedReplyJob = job
+        Self.instructedReplyLogger.notice("instructed-reply phase=\(phase.rawValue, privacy: .public)")
+        onInstructedReplyPhaseForTesting?(phase)
+        if playsWait {
+            playFeelCue(.wait)
+        }
     }
 
     /// Checks whether the job's current spinner frame was committed as real
@@ -4903,6 +5464,7 @@ final class GhostInputController: IMKInputController {
 
     @MainActor
     private func handleInstructedReplyTimeout(job: InstructedReplyJob) {
+        reportInstructedReplyFailure(.timeout, job: job)
         if ServedConfiguration.cloudPauseEnabled,
            Self.suggestionsActiveInDefaults(),
            !isSecureEventInputEnabled(),
@@ -4917,7 +5479,7 @@ final class GhostInputController: IMKInputController {
 
     @MainActor
     private func finishInstructedReply(jobID: UUID, response: GhostBrainResponse) {
-        guard let job = instructedReplyJob, job.id == jobID else { return }
+        guard let job = instructedReplyJob, job.id == jobID, job.reveal == nil else { return }
         ServedConfiguration.adopt(response)
         let text = response.suggestion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let matchingReplyID = response.opportunityID.map { $0 == job.replyID } ?? true
@@ -4933,6 +5495,7 @@ final class GhostInputController: IMKInputController {
                let client = activeClient(),
                (client.bundleIdentifier() ?? "") == job.bundleIdentifier,
                !Self.isOutcomeExcluded(bundleIdentifier: job.bundleIdentifier) {
+                reportInstructedReplyFailure(noteKind.eventReason, job: job)
                 showInstructedReplyFailureNote(noteKind, for: job, client: client)
                 return
             }
@@ -4962,9 +5525,159 @@ final class GhostInputController: IMKInputController {
             restoreInstructedReply(client, reason: .failed)
             return
         }
+        // A steering follow-up is one rewrite; only a fresh `@@` offers a
+        // second take.
+        let alternate = job.isRefine ? nil : Self.instructedReplyAlternate(response, primary: text)
+        if beginInstructedReplyReveal(jobID: jobID, client: client, text: text, alternate: alternate) {
+            return
+        }
+        completeInstructedReply(jobID: jobID, text: text, alternate: alternate, showsFlipLabel: true, client: client)
+    }
+
+    /// Types the verified reply out as marked text after the untouched
+    /// command (" → reply"), then lands it exactly the instant way. Returns
+    /// `false`, touching nothing, whenever the reveal cannot run safely: no
+    /// marked frame to replace, a non-empty selection, or a command or draft
+    /// tail that no longer reads back exactly.
+    private func beginInstructedReplyReveal(
+        jobID: UUID,
+        client: IMKTextInput,
+        text: String,
+        alternate: String?
+    ) -> Bool {
+        guard var job = instructedReplyJob, job.id == jobID, job.reveal == nil else { return false }
+        let selection = client.selectedRange()
+        guard selection.location != NSNotFound, selection.length == 0 else { return false }
+        let marked = client.markedRange()
+        guard marked.location != NSNotFound, marked.length > 0 else { return false }
+        guard client.attributedSubstring(from: job.commandRange)?.string == job.commandText,
+              job.draftTailFingerprint.isEmpty
+                || client.attributedSubstring(from: job.draftTailRange)?.string == job.draftTailFingerprint else {
+            return false
+        }
+        let frames = Self.instructedReplyRevealFrames(reply: text, host: job.host)
+        guard !frames.isEmpty else { return false }
+        job.spinnerTask?.cancel()
+        job.spinnerTask = nil
+        job.timeoutTask?.cancel()
+        job.timeoutTask = nil
+        job.requestTask = nil
+        job.reveal = InstructedReplyReveal(text: text, alternate: alternate, frames: frames, index: 0)
+        instructedReplyJob = job
+        switch markInstructedReplyRevealFrame(jobID: jobID, index: 0, client: client) {
+        case .shown:
+            break
+        case .fallBack:
+            completeInstructedReply(jobID: jobID, text: text, alternate: alternate, showsFlipLabel: true, client: client)
+            return true
+        case .aborted:
+            return true
+        }
+        Self.instructedReplyLogger.notice("instructed-reply stage=revealing")
+        let feelSleep = feelSleeper()
+        let hold = Self.nanoseconds(milliseconds: frames.last?.delayMilliseconds ?? 0)
+        let task = Task { @MainActor [weak self] in
+            for index in frames.indices.dropFirst() {
+                try? await feelSleep(Self.nanoseconds(milliseconds: frames[index].delayMilliseconds))
+                guard !Task.isCancelled, let controller = self else { return }
+                switch controller.markInstructedReplyRevealFrame(jobID: jobID, index: index, client: nil) {
+                case .shown:
+                    continue
+                case .fallBack:
+                    controller.completeInstructedReply(jobID: jobID, text: text, alternate: alternate, showsFlipLabel: true)
+                    return
+                case .aborted:
+                    return
+                }
+            }
+            // Hold the finished reply for one beat, then land it.
+            try? await feelSleep(hold)
+            guard !Task.isCancelled, let controller = self else { return }
+            controller.completeInstructedReply(jobID: jobID, text: text, alternate: alternate, showsFlipLabel: true)
+        }
+        instructedReplyJob?.revealTask = task
+        return true
+    }
+
+    private func markInstructedReplyRevealFrame(
+        jobID: UUID,
+        index: Int,
+        client providedClient: IMKTextInput?
+    ) -> InstructedReplyRevealStep {
+        guard var job = instructedReplyJob,
+              job.id == jobID,
+              var reveal = job.reveal,
+              index < reveal.frames.count else { return .aborted }
+        guard !isSecureEventInputEnabled() else {
+            restoreInstructedReply(providedClient ?? activeClient(), reason: .secureInput)
+            return .aborted
+        }
+        guard let client = providedClient ?? activeClient() else { return .fallBack }
+        if providedClient == nil {
+            guard (client.bundleIdentifier() ?? "") == job.bundleIdentifier else { return .fallBack }
+            let marked = client.markedRange()
+            guard marked.location != NSNotFound, marked.length > 0 else { return .fallBack }
+        }
+        let frame = reveal.frames[index]
+        client.setMarkedText(
+            FeelMarkedText.attributedString(frame, base: job.style, calm: job.isCalmHost),
+            selectionRange: NSRange(location: frame.text.utf16.count, length: 0),
+            replacementRange: Self.unset
+        )
+        reveal.index = index
+        job.reveal = reveal
+        job.spinnerFrame = frame.text
+        instructedReplyJob = job
+        playFeel(frame)
+        return .shown
+    }
+
+    /// A key during the arrival lands the reply now instead of waiting.
+    private func finishInstructedReplyRevealNow(jobID: UUID, showsFlipLabel: Bool, client: IMKTextInput? = nil) {
+        guard let job = instructedReplyJob, job.id == jobID, let reveal = job.reveal else { return }
+        job.revealTask?.cancel()
+        completeInstructedReply(
+            jobID: jobID,
+            text: reveal.text,
+            alternate: reveal.alternate,
+            showsFlipLabel: showsFlipLabel,
+            client: client
+        )
+    }
+
+    /// Today's verified insert: re-check every gate, clear the marked frame,
+    /// re-verify the command text and draft tail, and replace exactly
+    /// `job.commandRange` with the reply in one `insertText` (one undo step).
+    private func completeInstructedReply(
+        jobID: UUID,
+        text: String,
+        alternate: String?,
+        showsFlipLabel: Bool,
+        client providedClient: IMKTextInput? = nil
+    ) {
+        guard let job = instructedReplyJob, job.id == jobID else { return }
+        guard let client = providedClient ?? activeClient() else {
+            discardInstructedReply()
+            return
+        }
+        guard !isSecureEventInputEnabled() else {
+            restoreInstructedReply(client, reason: .secureInput)
+            return
+        }
+        let bundle = client.bundleIdentifier() ?? ""
+        guard bundle == job.bundleIdentifier else {
+            discardInstructedReply()
+            return
+        }
+        guard !Self.isOutcomeExcluded(bundleIdentifier: bundle),
+              ServedConfiguration.cloudPauseEnabled,
+              Self.suggestionsActiveInDefaults() else {
+            restoreInstructedReply(client, reason: .failed)
+            return
+        }
         instructedReplyJob = nil
         job.cancelTasks()
-        if !state.isVisible && instructedReplyDeclinedNote == nil { removeClickMonitor() }
+        removeClickMonitorIfIdle()
 
         let selection = client.selectedRange()
         let hasNonEmptySelection = selection.location != NSNotFound && selection.length > 0
@@ -4980,6 +5693,7 @@ final class GhostInputController: IMKInputController {
                 )
             }
             recordInstructedReplyStage("lost")
+            reportInstructedReplyFailure(.lost, job: job)
             reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
             return
         }
@@ -5037,11 +5751,15 @@ final class GhostInputController: IMKInputController {
                 )
             }
             recordInstructedReplyStage("lost")
+            reportInstructedReplyFailure(.lost, job: job)
             reportCloudReplyOutcome(.dismissed, replyID: job.replyID)
             return
         }
 
         client.insertText(text, replacementRange: job.commandRange)
+        // This keyboard's own edit, not a different conversation: the next
+        // scheduled read must not mistake it for a content reset.
+        lastScheduledContextTail = ""
         breakHistorySegment()
         resetFallback()
 
@@ -5082,6 +5800,8 @@ final class GhostInputController: IMKInputController {
                     job: pending.job,
                     text: pending.text,
                     bundle: pending.bundle,
+                    alternate: pending.alternate,
+                    showsFlipLabel: pending.showsFlipLabel,
                     alreadyAttributed: pending.provisionallyAttributed
                 )
             }
@@ -5089,6 +5809,8 @@ final class GhostInputController: IMKInputController {
                 job: job,
                 text: text,
                 bundle: bundle,
+                alternate: alternate,
+                showsFlipLabel: showsFlipLabel,
                 expectedFieldGeneration: expectedFieldGeneration,
                 task: task
             )
@@ -5099,7 +5821,9 @@ final class GhostInputController: IMKInputController {
             client: client,
             job: job,
             text: text,
-            bundle: bundle
+            bundle: bundle,
+            alternate: alternate,
+            showsFlipLabel: showsFlipLabel
         )
     }
 
@@ -5137,11 +5861,14 @@ final class GhostInputController: IMKInputController {
         }
         pendingInstructedReplyVerification = nil
         pending.task.cancel()
+        // A key is already arriving: no flip label that it would take down.
         verifyAndCompleteInstructedReplyInsert(
             client: client,
             job: pending.job,
             text: pending.text,
             bundle: pending.bundle,
+            alternate: pending.alternate,
+            showsFlipLabel: false,
             alreadyAttributed: pending.provisionallyAttributed,
             commandVerifiedAbsent: true
         )
@@ -5253,92 +5980,113 @@ final class GhostInputController: IMKInputController {
         )
         installClickMonitorIfNeeded(bundle: job.bundleIdentifier)
         recordInstructedReplyStage(kind.diagnosticStage)
+        playFeelCue(kind.cue)
     }
 
     private func clearInstructedReplyDeclinedNote(_ client: IMKTextInput?) {
         guard let note = instructedReplyDeclinedNote else { return }
         instructedReplyDeclinedNote = nil
         note.dismissTask?.cancel()
-        if !state.isVisible && instructedReplyJob == nil { removeClickMonitor() }
-        var deferredCalmCleanup = false
-        if let client {
-            let isCalmHost = usesCalmReveal(for: note.bundleIdentifier)
-            let markedBeforeClear = client.markedRange()
-            let hadMarkedNote = markedBeforeClear.location != NSNotFound && markedBeforeClear.length > 0
-            if isSecureEventInputEnabled() {
-                if hadMarkedNote {
-                    client.setMarkedText(
-                        "",
-                        selectionRange: NSRange(location: 0, length: 0),
-                        replacementRange: Self.unset
-                    )
-                }
-            } else if (client.bundleIdentifier() ?? "") == note.bundleIdentifier {
-                if hadMarkedNote {
-                    client.setMarkedText(
-                        "",
-                        selectionRange: NSRange(location: 0, length: 0),
-                        replacementRange: Self.unset
-                    )
-                    if !isCalmHost {
-                        // Sync commit-on-clear hosts may commit the marked note
-                        // on `setMarkedText("")`; a fresh read is reliable here.
-                        let postSelection = client.selectedRange()
-                        let postSelectionEmpty = postSelection.location == NSNotFound || postSelection.length == 0
-                        if postSelectionEmpty,
-                           let committed = Self.committedSpinnerRange(
-                               at: note.startLocation,
-                               frame: note.text,
-                               client: client
-                           ) {
-                            client.insertText("", replacementRange: committed)
-                        }
-                    }
-                } else {
-                    let selection = client.selectedRange()
-                    let hasNonEmptySelection = selection.location != NSNotFound && selection.length > 0
-                    if !hasNonEmptySelection {
-                        client.setMarkedText(
-                            "",
-                            selectionRange: NSRange(location: 0, length: 0),
-                            replacementRange: Self.unset
-                        )
-                        if isCalmHost {
-                            // Calm host where `markedRange()` reported `NSNotFound`:
-                            // wait ~100 ms for the clear to settle before deleting
-                            // an exact committed note (only if the command is still
-                            // at `commandRange` and the selection is empty).
-                            deferredCalmCleanup = true
-                            scheduleCalmArtifactCleanup(
-                                .note(
-                                    bundle: note.bundleIdentifier,
-                                    commandRange: note.commandRange,
-                                    commandText: note.commandText,
-                                    startLocation: note.startLocation,
-                                    text: note.text
-                                )
-                            )
-                        } else if let committed = Self.committedSpinnerRange(
-                            at: note.startLocation,
-                            frame: note.text,
-                            client: client
-                        ) {
-                            client.insertText("", replacementRange: committed)
-                        }
-                    }
-                }
-            }
-        }
+        removeClickMonitorIfIdle()
+        let deferredCalmCleanup = clearInstructedReplyOverlay(
+            client,
+            bundle: note.bundleIdentifier,
+            anchorRange: note.commandRange,
+            anchorText: note.commandText,
+            startLocation: note.startLocation,
+            text: note.text,
+            signalsNoteCleared: true
+        )
         if !deferredCalmCleanup {
             onInstructedReplyDeclinedNoteClearedForTesting?()
         }
+    }
+
+    /// Removes marked text this keyboard placed right after `anchorText`
+    /// (a brief note, the armed hint, or the flip label) without ever
+    /// committing it: clears the marked range, and on a synchronous host
+    /// deletes an exact committed copy at `startLocation`. Under Secure Input
+    /// reads nothing beyond `markedRange`; never touches a non-empty
+    /// selection or another app. Returns `true` when a calm host's check was
+    /// deferred until `setMarkedText("")` settles.
+    @discardableResult
+    private func clearInstructedReplyOverlay(
+        _ client: IMKTextInput?,
+        bundle: String,
+        anchorRange: NSRange,
+        anchorText: String,
+        startLocation: Int,
+        text: String,
+        signalsNoteCleared: Bool = false
+    ) -> Bool {
+        guard let client else { return false }
+        let isCalmHost = usesCalmReveal(for: bundle)
+        let markedBeforeClear = client.markedRange()
+        let hadMarked = markedBeforeClear.location != NSNotFound && markedBeforeClear.length > 0
+        if isSecureEventInputEnabled() {
+            if hadMarked {
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: Self.unset
+                )
+            }
+            return false
+        }
+        guard (client.bundleIdentifier() ?? "") == bundle else { return false }
+        if hadMarked {
+            client.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: Self.unset
+            )
+            if !isCalmHost {
+                // Sync commit-on-clear hosts may commit the marked text on
+                // `setMarkedText("")`; a fresh read is reliable here.
+                let postSelection = client.selectedRange()
+                let postSelectionEmpty = postSelection.location == NSNotFound || postSelection.length == 0
+                if postSelectionEmpty,
+                   let committed = Self.committedSpinnerRange(at: startLocation, frame: text, client: client) {
+                    client.insertText("", replacementRange: committed)
+                }
+            }
+            return false
+        }
+        let selection = client.selectedRange()
+        guard selection.location == NSNotFound || selection.length == 0 else { return false }
+        client.setMarkedText(
+            "",
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        if isCalmHost {
+            // Calm host where `markedRange()` reported `NSNotFound`: wait
+            // ~100 ms for the clear to settle before deleting an exact
+            // committed copy (only if the anchor is still in place and the
+            // selection is empty).
+            scheduleCalmArtifactCleanup(
+                .note(
+                    bundle: bundle,
+                    commandRange: anchorRange,
+                    commandText: anchorText,
+                    startLocation: startLocation,
+                    text: text,
+                    signalsNoteCleared: signalsNoteCleared
+                )
+            )
+            return true
+        }
+        if let committed = Self.committedSpinnerRange(at: startLocation, frame: text, client: client) {
+            client.insertText("", replacementRange: committed)
+        }
+        return false
     }
 
     private func discardInstructedReplyDeclinedNote() {
         guard let note = instructedReplyDeclinedNote else { return }
         instructedReplyDeclinedNote = nil
         note.dismissTask?.cancel()
-        if !state.isVisible && instructedReplyJob == nil { removeClickMonitor() }
+        removeClickMonitorIfIdle()
     }
 
     private func scheduleCalmArtifactCleanup(_ kind: PendingInstructedReplyCalmCleanup.Kind) {
@@ -5448,7 +6196,7 @@ final class GhostInputController: IMKInputController {
             }
             onInstructedReplyCalmCleanupCompletedForTesting?()
 
-        case let .note(bundle, commandRange, commandText, startLocation, text):
+        case let .note(bundle, commandRange, commandText, startLocation, text, signalsNoteCleared):
             if !isSecureEventInputEnabled(),
                let liveClient = activeClient(),
                (liveClient.bundleIdentifier() ?? "") == bundle {
@@ -5464,7 +6212,9 @@ final class GhostInputController: IMKInputController {
                     liveClient.insertText("", replacementRange: committed)
                 }
             }
-            onInstructedReplyDeclinedNoteClearedForTesting?()
+            if signalsNoteCleared {
+                onInstructedReplyDeclinedNoteClearedForTesting?()
+            }
             onInstructedReplyCalmCleanupCompletedForTesting?()
         }
     }
@@ -5504,6 +6254,8 @@ final class GhostInputController: IMKInputController {
         job: InstructedReplyJob,
         text: String,
         bundle: String,
+        alternate: String? = nil,
+        showsFlipLabel: Bool = false,
         alreadyAttributed: Bool = false,
         commandVerifiedAbsent: Bool = false
     ) {
@@ -5525,6 +6277,7 @@ final class GhostInputController: IMKInputController {
                 reportCloudReplyOutcome(.retracted, replyID: job.replyID, shownAt: retractedShownAt)
             }
             recordInstructedReplyStage("replacement-ignored")
+            reportInstructedReplyFailure(.replacementIgnored, job: job)
             return
         }
 
@@ -5545,6 +6298,10 @@ final class GhostInputController: IMKInputController {
         if !alreadyAttributed {
             attributeInsertedInstructedReply(job: job, text: text, bundle: bundle)
         }
+        rememberFreshInstructedReply(job: job, text: text, alternate: alternate, bundle: bundle)
+        if showsFlipLabel, alternate != nil {
+            showInstructedReplyFlipLabel(client, justFlipped: false)
+        }
     }
 
     /// Removes only the spinner (the command itself was never removed):
@@ -5558,7 +6315,7 @@ final class GhostInputController: IMKInputController {
         guard let job = instructedReplyJob else { return }
         instructedReplyJob = nil
         job.cancelTasks()
-        if !state.isVisible && instructedReplyDeclinedNote == nil { removeClickMonitor() }
+        removeClickMonitorIfIdle()
         if reason == .secureInput {
             secureInputReturnLatchUntil = currentTime().addingTimeInterval(Self.secureInputReturnLatchSeconds)
         }
@@ -5659,9 +6416,729 @@ final class GhostInputController: IMKInputController {
         guard let job = instructedReplyJob else { return }
         instructedReplyJob = nil
         job.cancelTasks()
-        if !state.isVisible && instructedReplyDeclinedNote == nil { removeClickMonitor() }
+        removeClickMonitorIfIdle()
         recordInstructedReplyStage("discarded")
     }
+
+    // MARK: - Instructed reply feel (armed hint, flip, steering, menu bar)
+
+    /// Sound for one `@@` cue: only while the app stamps `@@` sounds on (the
+    /// setting and Cloud Pause), never under Secure Input. Ghost suggestions
+    /// never call this.
+    private func playFeelCue(_ cue: FeelSoundCue) {
+        guard ServedConfiguration.instructedReplySounds, !isSecureEventInputEnabled() else { return }
+        if let onFeelCueForTesting {
+            onFeelCueForTesting(cue)
+            return
+        }
+        FeelSoundPlayer.shared.play(cue)
+    }
+
+    /// Renders the `@@` sounds off the key path ahead of their first use.
+    private func prewarmFeelSoundsIfNeeded() {
+        guard ServedConfiguration.instructedReplySounds, onFeelCueForTesting == nil else { return }
+        FeelSoundPlayer.shared.prewarm()
+    }
+
+    private func playFeelHaptic() {
+        guard ServedConfiguration.cloudPauseEnabled, !isSecureEventInputEnabled() else { return }
+        if let onFeelHapticForTesting {
+            onFeelHapticForTesting()
+            return
+        }
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
+    private func playFeel(_ frame: FeelFrame) {
+        if let cue = frame.cue {
+            playFeelCue(cue)
+        }
+        if frame.haptic {
+            playFeelHaptic()
+        }
+    }
+
+    private func feelSleeper() -> @Sendable (UInt64) async throws -> Void {
+        if let feelSleepNanosecondsForTesting {
+            return feelSleepNanosecondsForTesting
+        }
+        return { try await Task.sleep(nanoseconds: $0) }
+    }
+
+    /// Text-free `@@` pulse for the menu bar. Fire-and-forget, and nothing
+    /// at all while Cloud Pause is off.
+    private func sendInstructedReplyEvent(_ event: InstructedReplyEvent) {
+        guard ServedConfiguration.cloudPauseEnabled, event.isValid else { return }
+        if let onInstructedReplyEventForTesting {
+            onInstructedReplyEventForTesting(event)
+            return
+        }
+        Task.detached(priority: .utility) {
+            _ = await GhostBrainClient.recordInstructedReplyEvent(event)
+        }
+    }
+
+    private func reportInstructedReplyFailure(_ reason: InstructedReplyEvent.Reason, job: InstructedReplyJob?) {
+        let elapsed = job.map {
+            max(0, Int((currentTime().timeIntervalSince($0.launchedAt) * 1_000).rounded()))
+        }
+        sendInstructedReplyEvent(InstructedReplyEvent(kind: .failed, reason: reason, elapsedMilliseconds: elapsed))
+    }
+
+    // MARK: Armed hint and live runway
+
+    /// Whether the key just typed keeps (or starts) an `@@` command at the
+    /// caret, and which hint belongs after it. Reads the field only when an
+    /// `@` (or the space after `@@`) could start a command; while a hint is
+    /// up it follows the command from the keys it saw.
+    private func planInstructedReplyHint(
+        typed grapheme: String,
+        previous: InstructedReplyHint?,
+        observation: InsertionObservation,
+        client: IMKTextInput,
+        secureInput: Bool
+    ) -> InstructedReplyHintPlan? {
+        guard !secureInput,
+              instructedReplyJob == nil,
+              instructedReplyDeclinedNote == nil else { return nil }
+        let bundle = observation.bundle
+        guard !bundle.isEmpty, !Self.isOutcomeExcluded(bundleIdentifier: bundle) else { return nil }
+        let selection = observation.selection
+        guard selection.location != NSNotFound, selection.length == 0 else { return nil }
+        let commandLocation: Int
+        let commandText: String
+        if let previous,
+           previous.bundleIdentifier == bundle,
+           previous.fieldGeneration == replyLabFieldGeneration,
+           previous.caretLocation == selection.location {
+            commandLocation = previous.commandLocation
+            commandText = previous.commandText + grapheme
+        } else if grapheme == "@" || (grapheme == " " && typedFallback.hasSuffix("@@")) {
+            // One key ahead of the arm cue, so its first play never renders
+            // on the key path.
+            prewarmFeelSoundsIfNeeded()
+            guard let before = Self.readableReplyLabContext(
+                isSecureInput: false,
+                selection: selection,
+                readSubstring: { client.attributedSubstring(from: $0)?.string }
+            ), let pending = Self.pendingInstructedReplyCommand(
+                textBeforeCaret: before + grapheme,
+                caretLocation: selection.location + grapheme.utf16.count
+            ) else { return nil }
+            // Like a ghost, the hint belongs only at the growing edge.
+            guard SuggestionActivationPolicy.isAtGrowingEdge(
+                trailingTextAfterCaret: trailingTextAfterCaret(client, selection: selection)
+            ) else { return nil }
+            commandLocation = pending.commandLocation
+            commandText = pending.commandText
+        } else {
+            return nil
+        }
+        guard Self.pendingInstructedReplyCommandSuffix(commandText) == commandText else { return nil }
+        let instruction = String(commandText.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        let calm = usesCalmReveal(for: bundle)
+        let kind: InstructedReplyHint.Kind
+        if instruction.isEmpty {
+            // Calm hosts get one hint per command, once `@@ ` is complete.
+            if calm, commandText.last != " " { return nil }
+            kind = ServedConfiguration.cloudPauseEnabled ? .armed : .needsCloudPause
+        } else {
+            // The live runway re-marks after every key; calm hosts skip it.
+            guard ServedConfiguration.cloudPauseEnabled, !calm else { return nil }
+            kind = .runway
+        }
+        return InstructedReplyHintPlan(
+            kind: kind,
+            bundleIdentifier: bundle,
+            commandLocation: commandLocation,
+            commandText: commandText,
+            previous: previous,
+            typed: grapheme
+        )
+    }
+
+    private func instructedReplyHintFrames(for plan: InstructedReplyHintPlan) -> [FeelFrame] {
+        let host: FeelHost = usesCalmReveal(for: plan.bundleIdentifier) ? .calm : .native
+        switch plan.kind {
+        case .needsCloudPause:
+            return [InstructedReplyFeel.armedHintFrame(host: host, cloudPauseEnabled: false)]
+        case .armed:
+            if plan.previous?.kind == .armed {
+                return [InstructedReplyFeel.armedHintFrame(host: host, cloudPauseEnabled: true)]
+            }
+            return InstructedReplyFeel.armFrames(host: host, cloudPauseEnabled: true)
+        case .runway:
+            if plan.typed == " " {
+                return InstructedReplyFeel.runwayPulseFrames(host: host)
+            }
+            return [InstructedReplyFeel.runwayRestFrame(host: host)]
+        }
+    }
+
+    private func showArmedHintAfterSwallowedReturn(
+        _ pending: PendingInstructedReplyCommand,
+        bundle: String,
+        selection: NSRange,
+        client: IMKTextInput
+    ) {
+        // Any visible ghost goes first and is never committed.
+        dismiss(client, reason: .replaced)
+        guard SuggestionActivationPolicy.isAtGrowingEdge(
+            trailingTextAfterCaret: trailingTextAfterCaret(client, selection: selection)
+        ) else { return }
+        let plan = InstructedReplyHintPlan(
+            kind: .armed,
+            bundleIdentifier: bundle,
+            commandLocation: pending.commandLocation,
+            commandText: pending.commandText,
+            previous: nil,
+            typed: nil
+        )
+        let host: FeelHost = usesCalmReveal(for: bundle) ? .calm : .native
+        showInstructedReplyHint(
+            plan,
+            frames: [InstructedReplyFeel.armedHintFrame(host: host, cloudPauseEnabled: true)],
+            client: client,
+            delaysOnCalmHost: false
+        )
+    }
+
+    /// Marks `frames` after the caret (selection at the frame's start, the
+    /// way a ghost sits), playing later frames on their own delays. On calm
+    /// hosts the first frame waits out the calm post-key delay, exactly like
+    /// a calm ghost, and re-checks the field first.
+    private func showInstructedReplyHint(
+        _ plan: InstructedReplyHintPlan,
+        frames: [FeelFrame],
+        client: IMKTextInput,
+        delaysOnCalmHost: Bool = true
+    ) {
+        guard let first = frames.first,
+              !state.isVisible,
+              instructedReplyJob == nil,
+              instructedReplyDeclinedNote == nil,
+              instructedReplyFlipLabel == nil,
+              !isSecureEventInputEnabled() else { return }
+        discardInstructedReplyHint()
+        // The command owns the caret: no ghost request may land over it.
+        cancelPendingWork()
+        cancelCloudPauseWork(cancelInFlight: true)
+        let calm = usesCalmReveal(for: plan.bundleIdentifier)
+        let style: [NSAttributedString.Key: Any]
+        if let previous = plan.previous, previous.bundleIdentifier == plan.bundleIdentifier {
+            style = previous.style
+        } else {
+            style = ghostStyle(client)
+            cachedGhostStyle = nil
+        }
+        let hint = InstructedReplyHint(
+            id: UUID(),
+            kind: plan.kind,
+            bundleIdentifier: plan.bundleIdentifier,
+            commandLocation: plan.commandLocation,
+            commandText: plan.commandText,
+            fieldGeneration: replyLabFieldGeneration,
+            style: style,
+            isCalmHost: calm,
+            frameText: ""
+        )
+        let hintID = hint.id
+        instructedReplyHint = hint
+        installClickMonitorIfNeeded(bundle: plan.bundleIdentifier)
+        let remaining = Array(frames.dropFirst())
+        let feelSleep = feelSleeper()
+        if calm, delaysOnCalmHost {
+            let delay = Self.calmRevealDelays.postSpaceNanoseconds
+            let task = Task { @MainActor [weak self] in
+                try? await feelSleep(delay)
+                guard !Task.isCancelled,
+                      let controller = self,
+                      controller.markInstructedReplyHintFrame(first, hintID: hintID, client: nil, isFirst: true) else { return }
+                await controller.playInstructedReplyHintFrames(remaining, hintID: hintID, sleep: feelSleep)
+            }
+            instructedReplyHint?.task = task
+            return
+        }
+        guard markInstructedReplyHintFrame(first, hintID: hintID, client: client, isFirst: true),
+              !remaining.isEmpty else { return }
+        let task = Task { @MainActor [weak self] in
+            guard let controller = self else { return }
+            await controller.playInstructedReplyHintFrames(remaining, hintID: hintID, sleep: feelSleep)
+        }
+        instructedReplyHint?.task = task
+    }
+
+    @MainActor
+    private func playInstructedReplyHintFrames(
+        _ frames: [FeelFrame],
+        hintID: UUID,
+        sleep: @Sendable (UInt64) async throws -> Void
+    ) async {
+        for frame in frames {
+            try? await sleep(Self.nanoseconds(milliseconds: frame.delayMilliseconds))
+            guard !Task.isCancelled,
+                  markInstructedReplyHintFrame(frame, hintID: hintID, client: nil, isFirst: false) else { return }
+        }
+    }
+
+    /// Marks one hint frame. `client == nil` means a timer fired: re-check
+    /// the app and, for a first frame, that the field is exactly where the
+    /// command left it with nothing else marked; for a later frame, that the
+    /// previous frame is still marked (a host that committed or cleared it
+    /// stops the animation, and the next key or click cleans up).
+    @discardableResult
+    private func markInstructedReplyHintFrame(
+        _ frame: FeelFrame,
+        hintID: UUID,
+        client providedClient: IMKTextInput?,
+        isFirst: Bool
+    ) -> Bool {
+        guard var hint = instructedReplyHint, hint.id == hintID else { return false }
+        guard !isSecureEventInputEnabled() else {
+            suspendInstructedReplyHint(providedClient ?? activeClient())
+            return false
+        }
+        guard let client = providedClient ?? activeClient() else {
+            discardInstructedReplyHint()
+            return false
+        }
+        if providedClient == nil {
+            guard (client.bundleIdentifier() ?? "") == hint.bundleIdentifier else {
+                // Never touch another app.
+                discardInstructedReplyHint()
+                return false
+            }
+            let marked = client.markedRange()
+            if isFirst {
+                guard hint.fieldGeneration == replyLabFieldGeneration,
+                      !state.isVisible,
+                      instructedReplyJob == nil,
+                      marked.location == NSNotFound,
+                      client.selectedRange() == NSRange(location: hint.caretLocation, length: 0) else {
+                    discardInstructedReplyHint()
+                    return false
+                }
+            } else {
+                guard marked.location != NSNotFound, marked.length > 0 else { return false }
+            }
+        }
+        client.setMarkedText(
+            FeelMarkedText.attributedString(frame, base: hint.style, calm: hint.isCalmHost),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        hint.frameText = frame.text
+        instructedReplyHint = hint
+        playFeel(frame)
+        return true
+    }
+
+    /// Takes the hint down without ever committing it and returns what it
+    /// was, so a typed key can carry the command forward.
+    @discardableResult
+    private func suspendInstructedReplyHint(_ client: IMKTextInput?) -> InstructedReplyHint? {
+        guard let hint = instructedReplyHint else { return nil }
+        instructedReplyHint = nil
+        hint.task?.cancel()
+        if !hint.frameText.isEmpty {
+            clearInstructedReplyOverlay(
+                client,
+                bundle: hint.bundleIdentifier,
+                anchorRange: hint.commandRange,
+                anchorText: hint.commandText,
+                startLocation: hint.caretLocation,
+                text: hint.frameText
+            )
+        }
+        removeClickMonitorIfIdle()
+        return hint
+    }
+
+    /// Forgets the hint without touching any host.
+    private func discardInstructedReplyHint() {
+        guard let hint = instructedReplyHint else { return }
+        instructedReplyHint = nil
+        hint.task?.cancel()
+        removeClickMonitorIfIdle()
+    }
+
+    /// A ghost's own `setMarkedText` replaced whatever hint or label was
+    /// marked; forget them without touching the host again.
+    private func discardInstructedReplyOverlays() {
+        if let hint = instructedReplyHint {
+            instructedReplyHint = nil
+            hint.task?.cancel()
+        }
+        if let label = instructedReplyFlipLabel {
+            instructedReplyFlipLabel = nil
+            label.cancelTasks()
+        }
+    }
+
+    // MARK: Fresh reply, A/B flip, and steering
+
+    private func rememberFreshInstructedReply(
+        job: InstructedReplyJob,
+        text: String,
+        alternate: String?,
+        bundle: String
+    ) {
+        pendingInstructedReplyFlip?.task.cancel()
+        pendingInstructedReplyFlip = nil
+        freshInstructedReply = FreshInstructedReply(
+            replyID: job.replyID,
+            takes: alternate.map { [text, $0] } ?? [text],
+            index: 0,
+            location: job.commandRange.location,
+            bundleIdentifier: bundle,
+            fieldGeneration: replyLabFieldGeneration,
+            insertedAt: currentTime()
+        )
+    }
+
+    /// The fresh reply, while it still belongs to this exact field.
+    private func liveFreshInstructedReply(bundle: String) -> FreshInstructedReply? {
+        guard let fresh = freshInstructedReply else { return nil }
+        guard fresh.bundleIdentifier == bundle,
+              fresh.fieldGeneration == replyLabFieldGeneration,
+              currentTime().timeIntervalSince(fresh.insertedAt) < Self.cloudReplyOutcomeWindowSeconds else {
+            forgetFreshInstructedReply()
+            return nil
+        }
+        return fresh
+    }
+
+    private func forgetFreshInstructedReply() {
+        freshInstructedReply = nil
+        pendingInstructedReplyFlip?.task.cancel()
+        pendingInstructedReplyFlip = nil
+    }
+
+    /// A command typed right after a fresh, unedited `@@` reply (only spaces
+    /// between them) steers that reply. Every piece is read back from the
+    /// host before it counts.
+    private func refinableInstructedReply(
+        command: InstructedReplyCommand,
+        textBeforeCaret text: String,
+        caretLocation: Int,
+        bundle: String,
+        client: IMKTextInput
+    ) -> InstructedReplyRefine? {
+        guard freshInstructedReply != nil, let fresh = liveFreshInstructedReply(bundle: bundle) else { return nil }
+        let previous = fresh.current
+        guard previous.count <= GhostBrainRequest.maximumRefineCharacters,
+              !previous.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let ns = text as NSString
+        let windowStart = caretLocation - ns.length
+        let replyRange = fresh.range
+        let replyStart = replyRange.location - windowStart
+        let gapLength = command.commandRange.location - NSMaxRange(replyRange)
+        guard windowStart >= 0,
+              replyStart >= 0,
+              gapLength >= 0,
+              gapLength <= Self.instructedReplyMaximumRefineGap,
+              replyStart + replyRange.length + gapLength <= ns.length else { return nil }
+        let gap = ns.substring(with: NSRange(location: replyStart + replyRange.length, length: gapLength))
+        guard gap.allSatisfy({ $0 == " " }),
+              ns.substring(with: NSRange(location: replyStart, length: replyRange.length)) == previous,
+              client.attributedSubstring(from: replyRange)?.string == previous else { return nil }
+        return InstructedReplyRefine(
+            range: NSRange(location: replyRange.location, length: NSMaxRange(command.commandRange) - replyRange.location),
+            text: ns.substring(from: replyStart),
+            draft: ns.substring(to: replyStart),
+            previousReply: previous
+        )
+    }
+
+    /// ⌥Tab over a fresh two-take reply: replace the visible take with the
+    /// other one in one `insertText`, verified like the main insert. Only
+    /// while the label is up or the reply is untouched with the caret at its
+    /// end; anything else leaves ⌥Tab to the host.
+    private func handleInstructedReplyFlip(_ client: IMKTextInput) -> Bool {
+        guard freshInstructedReply != nil,
+              instructedReplyJob == nil,
+              ServedConfiguration.cloudPauseEnabled,
+              Self.suggestionsActiveInDefaults(),
+              !isSecureEventInputEnabled() else { return false }
+        let bundle = client.bundleIdentifier() ?? ""
+        guard let fresh = liveFreshInstructedReply(bundle: bundle), fresh.takes.count > 1 else { return false }
+        clearInstructedReplyFlipLabel(client)
+        let range = fresh.range
+        let selection = client.selectedRange()
+        guard selection.location == NSMaxRange(range),
+              selection.length == 0,
+              client.attributedSubstring(from: range)?.string == fresh.current else { return false }
+        let toIndex = (fresh.index + 1) % fresh.takes.count
+        let other = fresh.takes[toIndex]
+        dismiss(client, reason: .replaced)
+        client.insertText(other, replacementRange: range)
+        lastScheduledContextTail = ""
+        breakHistorySegment()
+        resetFallback()
+        guard usesCalmReveal(for: bundle) else {
+            finishInstructedReplyFlip(client: client, toIndex: toIndex, showsLabel: true, settled: true)
+            return true
+        }
+        let flipID = UUID()
+        let sleep = sleepNanosecondsForTesting
+        let delay = Self.instructedReplyAsyncPostInsertVerifyNanoseconds
+        let task = Task { @MainActor [weak self] in
+            if let sleep {
+                try? await sleep(delay)
+            } else {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  let pending = self.pendingInstructedReplyFlip,
+                  pending.id == flipID else { return }
+            self.pendingInstructedReplyFlip = nil
+            guard !self.isSecureEventInputEnabled(),
+                  let liveClient = self.activeClient(),
+                  (liveClient.bundleIdentifier() ?? "") == pending.bundle,
+                  self.replyLabFieldGeneration == pending.fieldGeneration else {
+                self.forgetFreshInstructedReply()
+                return
+            }
+            self.finishInstructedReplyFlip(client: liveClient, toIndex: pending.toIndex, showsLabel: true, settled: true)
+        }
+        pendingInstructedReplyFlip = PendingInstructedReplyFlip(
+            id: flipID,
+            toIndex: toIndex,
+            bundle: bundle,
+            fieldGeneration: replyLabFieldGeneration,
+            task: task
+        )
+        return true
+    }
+
+    /// A key arriving while a calm-host flip settles: verify now. An
+    /// unsettled read is inconclusive, so freshness ends quietly instead of
+    /// reporting a false `replacement-ignored`.
+    private func flushPendingInstructedReplyFlipIfNeeded(client: IMKTextInput) {
+        guard let pending = pendingInstructedReplyFlip else { return }
+        pendingInstructedReplyFlip = nil
+        pending.task.cancel()
+        guard !isSecureEventInputEnabled(),
+              (client.bundleIdentifier() ?? "") == pending.bundle,
+              replyLabFieldGeneration == pending.fieldGeneration else {
+            forgetFreshInstructedReply()
+            return
+        }
+        finishInstructedReplyFlip(client: client, toIndex: pending.toIndex, showsLabel: false, settled: false)
+    }
+
+    private func finishInstructedReplyFlip(client: IMKTextInput, toIndex: Int, showsLabel: Bool, settled: Bool) {
+        guard var fresh = freshInstructedReply, toIndex < fresh.takes.count else { return }
+        let other = fresh.takes[toIndex]
+        let newRange = NSRange(location: fresh.location, length: other.utf16.count)
+        let selection = client.selectedRange()
+        let applied = client.attributedSubstring(from: newRange)?.string == other
+            && selection.location == NSMaxRange(newRange)
+            && selection.length == 0
+        guard applied else {
+            // The host did not replace the take where expected: never insert
+            // again, and stop offering flips for this reply.
+            forgetFreshInstructedReply()
+            if settled {
+                recordInstructedReplyStage("replacement-ignored")
+                reportInstructedReplyFailure(.replacementIgnored, job: nil)
+            } else {
+                recordInstructedReplyStage("flip-unsettled")
+            }
+            return
+        }
+        fresh.index = toIndex
+        freshInstructedReply = fresh
+        recordInstructedReplyStage("flipped")
+        if showsLabel {
+            showInstructedReplyFlipLabel(client, justFlipped: true)
+        }
+    }
+
+    /// Marks the `1/2 ⇅` label right after the fresh reply, caret before it,
+    /// for a few seconds. A just-flipped label plays its cue and dims.
+    private func showInstructedReplyFlipLabel(_ client: IMKTextInput, justFlipped: Bool) {
+        guard let fresh = freshInstructedReply,
+              fresh.takes.count > 1,
+              instructedReplyJob == nil,
+              instructedReplyHint == nil,
+              instructedReplyDeclinedNote == nil,
+              !state.isVisible,
+              !isSecureEventInputEnabled() else { return }
+        discardInstructedReplyFlipLabel()
+        let range = fresh.range
+        let selection = client.selectedRange()
+        guard selection.location == NSMaxRange(range),
+              selection.length == 0,
+              client.markedRange().location == NSNotFound else { return }
+        let calm = usesCalmReveal(for: fresh.bundleIdentifier)
+        let host: FeelHost = calm ? .calm : .native
+        let style = ghostStyle(client)
+        cachedGhostStyle = nil
+        let frame = InstructedReplyFeel.flipLabel(
+            index: fresh.index,
+            count: fresh.takes.count,
+            justFlipped: justFlipped,
+            host: host
+        )
+        client.setMarkedText(
+            FeelMarkedText.attributedString(frame, base: style, calm: calm),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        playFeel(frame)
+        let labelID = UUID()
+        var label = InstructedReplyFlipLabel(
+            id: labelID,
+            bundleIdentifier: fresh.bundleIdentifier,
+            anchorRange: range,
+            anchorText: fresh.current,
+            startLocation: NSMaxRange(range),
+            style: style,
+            isCalmHost: calm,
+            text: frame.text
+        )
+        if justFlipped {
+            let rest = InstructedReplyFeel.flipLabel(
+                index: fresh.index,
+                count: fresh.takes.count,
+                justFlipped: false,
+                host: host
+            )
+            let feelSleep = feelSleeper()
+            label.dimTask = Task { @MainActor [weak self] in
+                try? await feelSleep(Self.instructedReplyFlipDimNanoseconds)
+                guard !Task.isCancelled, let self else { return }
+                self.dimInstructedReplyFlipLabel(to: rest, labelID: labelID)
+            }
+        }
+        let sleep = sleepNanosecondsForTesting
+        let lifetime = instructedReplyFlipLabelNanoseconds
+        label.dismissTask = Task { @MainActor [weak self] in
+            if let sleep {
+                try? await sleep(lifetime)
+            } else {
+                try? await Task.sleep(nanoseconds: lifetime)
+            }
+            guard !Task.isCancelled, let self, self.instructedReplyFlipLabel?.id == labelID else { return }
+            self.clearInstructedReplyFlipLabel(self.activeClient())
+        }
+        instructedReplyFlipLabel = label
+        installClickMonitorIfNeeded(bundle: fresh.bundleIdentifier)
+        recordInstructedReplyStage(justFlipped ? "flip-label-flipped" : "flip-label")
+    }
+
+    private func dimInstructedReplyFlipLabel(to frame: FeelFrame, labelID: UUID) {
+        guard var label = instructedReplyFlipLabel,
+              label.id == labelID,
+              !isSecureEventInputEnabled(),
+              let client = activeClient(),
+              (client.bundleIdentifier() ?? "") == label.bundleIdentifier else { return }
+        let marked = client.markedRange()
+        guard marked.location != NSNotFound, marked.length > 0 else { return }
+        client.setMarkedText(
+            FeelMarkedText.attributedString(frame, base: label.style, calm: label.isCalmHost),
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: Self.unset
+        )
+        label.text = frame.text
+        instructedReplyFlipLabel = label
+    }
+
+    private func clearInstructedReplyFlipLabel(_ client: IMKTextInput?) {
+        guard let label = instructedReplyFlipLabel else { return }
+        instructedReplyFlipLabel = nil
+        label.cancelTasks()
+        clearInstructedReplyOverlay(
+            client,
+            bundle: label.bundleIdentifier,
+            anchorRange: label.anchorRange,
+            anchorText: label.anchorText,
+            startLocation: label.startLocation,
+            text: label.text
+        )
+        removeClickMonitorIfIdle()
+    }
+
+    private func discardInstructedReplyFlipLabel() {
+        guard let label = instructedReplyFlipLabel else { return }
+        instructedReplyFlipLabel = nil
+        label.cancelTasks()
+    }
+
+    // MARK: Sent check
+
+    /// A plain Return over a field that holds a fresh `@@` reply: watch for
+    /// the field to clear (the message really sent) so the menu bar can show
+    /// its check. Works with Reply Lab on or off; costs nothing while Cloud
+    /// Pause is off or no fresh reply exists.
+    private func armPendingInstructedReplySend(
+        _ client: IMKTextInput,
+        prefetchedSnapshot: (bundle: String, text: String?)?
+    ) -> Int? {
+        cancelPendingInstructedReplySend()
+        guard freshInstructedReply != nil,
+              ServedConfiguration.cloudPauseEnabled,
+              !isSecureEventInputEnabled() else { return nil }
+        let bundle = prefetchedSnapshot?.bundle ?? (client.bundleIdentifier() ?? "")
+        guard let fresh = liveFreshInstructedReply(bundle: bundle) else { return nil }
+        let snapshot = prefetchedSnapshot != nil
+            ? prefetchedSnapshot?.text
+            : readableReplyLabContextBeforeCaret(client)
+        guard let snapshot, snapshot.contains(fresh.current) else { return nil }
+        instructedReplySendGeneration &+= 1
+        pendingInstructedReplySend = PendingInstructedReplySend(
+            generation: instructedReplySendGeneration,
+            bundleIdentifier: bundle,
+            snapshot: snapshot
+        )
+        return instructedReplySendGeneration
+    }
+
+    private func cancelPendingInstructedReplySend() {
+        pendingInstructedReplySend = nil
+        instructedReplySendGeneration &+= 1
+    }
+
+    private func resolvePendingInstructedReplySend(client providedClient: IMKTextInput?, final: Bool, generation: Int?) {
+        guard let pending = pendingInstructedReplySend else { return }
+        if let generation, pending.generation != generation { return }
+        guard ServedConfiguration.cloudPauseEnabled, !isSecureEventInputEnabled() else {
+            cancelPendingInstructedReplySend()
+            return
+        }
+        guard let client = providedClient ?? activeClient() else {
+            if final { cancelPendingInstructedReplySend() }
+            return
+        }
+        guard (client.bundleIdentifier() ?? "") == pending.bundleIdentifier else {
+            cancelPendingInstructedReplySend()
+            return
+        }
+        switch Self.evaluatePendingReplyLabSend(
+            snapshot: pending.snapshot,
+            postCommitContext: readableReplyLabContextBeforeCaret(client),
+            final: final
+        ) {
+        case .send:
+            cancelPendingInstructedReplySend()
+            forgetFreshInstructedReply()
+            recordInstructedReplyStage("sent")
+            sendInstructedReplyEvent(InstructedReplyEvent(kind: .sent))
+            playFeelCue(.send)
+        case .wait:
+            break
+        case .drop:
+            cancelPendingInstructedReplySend()
+        }
+    }
+
+    var instructedReplyHintTextForTesting: String? { instructedReplyHint?.frameText }
+    var instructedReplyFlipLabelTextForTesting: String? { instructedReplyFlipLabel?.text }
+    var isInstructedReplyRevealingForTesting: Bool { instructedReplyJob?.reveal != nil }
+    var freshInstructedReplyTakeForTesting: String? { freshInstructedReply?.current }
+    var instructedReplyPhaseForTesting: WritingPhase? { instructedReplyJob?.phase }
 
     var isInstructedReplyWritingForTesting: Bool { instructedReplyJob != nil }
     var isInstructedReplyDeclinedNoteVisibleForTesting: Bool { instructedReplyDeclinedNote != nil }

@@ -101,6 +101,22 @@ struct TildeConfigurationTests {
         #expect(served.policy == .tuned9B)
     }
 
+    @Test("The keyboard adopts the @@ sounds stamp, starting and staying off when an app omits it")
+    func keyboardAdoptsInstructedReplySounds() throws {
+        var served = ServedInteractionPolicy(default: .conservative)
+        #expect(!served.instructedReplySounds)
+        let legacy = GhostBrainResponse.decode(Data(#"{"outcome":"recorded","cloudPauseEnabled":true}"#.utf8))
+        served.adopt(legacy)
+        #expect(!served.instructedReplySounds)
+        served.adopt(GhostBrainResponse.recorded.stamped(cloudPauseEnabled: true, instructedReplySounds: true))
+        #expect(served.instructedReplySounds)
+        // A line that says nothing about sounds keeps the last stamp.
+        served.adopt(GhostBrainResponse.recorded.stamped(cloudPauseEnabled: true))
+        #expect(served.instructedReplySounds)
+        served.adopt(GhostBrainResponse.recorded.stamped(cloudPauseEnabled: true, instructedReplySounds: false))
+        #expect(!served.instructedReplySounds)
+    }
+
     @Test("A newer keyboard reads an older app's interaction object with conservative defaults")
     func olderInteractionObjectDecodes() throws {
         let legacy = Data(#"{"chainsCompletionAfterAccept":true,"calmRevealPostSpaceMilliseconds":120,"calmRevealMidWordMilliseconds":80,"requestsAfterPunctuation":true}"#.utf8)
