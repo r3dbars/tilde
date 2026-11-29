@@ -325,6 +325,25 @@ struct VoiceInstructionTests {
         #expect(!sessions.isListening)
     }
 
+    @Test("End of speech: a read is final only 200 ms after the last loud frame with nothing loud after it")
+    func endpointRules() {
+        let loud = [Float](repeating: 0.2, count: 16_000)
+        let quiet = [Float](repeating: 0.001, count: 4_800)
+        let audio = loud + quiet
+        #expect(ParakeetEndpoint.endsQuiet(audio))
+        #expect(!ParakeetEndpoint.endsQuiet(loud + [Float](repeating: 0.001, count: 1_600)))
+        #expect(!ParakeetEndpoint.endsQuiet([Float](repeating: 0.001, count: 16_000)))
+        // Read 200 ms into the quiet: settled. 100 ms: not yet.
+        #expect(ParakeetEndpoint.isSettled(audio, covered: 16_000 + 3_200))
+        #expect(!ParakeetEndpoint.isSettled(audio, covered: 16_000 + 1_600))
+        // Speech again after the read: not settled.
+        #expect(!ParakeetEndpoint.isSettled(audio + loud, covered: 16_000 + 3_200))
+        // Soft speech well above the room still counts as speech.
+        let soft = [Float](repeating: 0.02, count: 3_200)
+        #expect(!ParakeetEndpoint.isSettled(audio + soft, covered: audio.count))
+        #expect(!ParakeetEndpoint.isSettled(audio, covered: 0))
+    }
+
     @Test("Letting go wakes the listener at once: finish never waits out a poll")
     func finishWakesImmediately() async throws {
         let sessions = VoiceInstructionSessions()
@@ -753,6 +772,51 @@ struct ParakeetTests {
         }
     }
 
+    /// Same gate: speech streamed in real time, then quiet. The live loop
+    /// reads it once the writer goes quiet, so letting go reuses that read
+    /// (no pass after release) and the words match a fresh read.
+    @Test("Real model: letting go after the writer went quiet needs no final pass", .enabled(if: ProcessInfo.processInfo.environment["TILDE_PARAKEET_MODEL_DIR"] != nil))
+    func realModelReusesEndpointPass() async throws {
+        let model = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TILDE_PARAKEET_MODEL_DIR"]!)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("parakeet-root-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent(ParakeetModelAsset.directoryName),
+            withDestinationURL: model
+        )
+        let marker = model.appendingPathComponent(ParakeetModelStore.markerName)
+        let hadMarker = FileManager.default.fileExists(atPath: marker.path)
+        if !hadMarker { try Data().write(to: marker) }
+        defer { if !hadMarker { try? FileManager.default.removeItem(at: marker) } }
+        let store = ParakeetModelStore(rootDirectory: root)
+        let cache = ParakeetRecognizerCache(store: store)
+        let speech = try Self.speech("Tell them yes, Monday works.")
+        let fresh = try cache.recognizer().transcribe(speech + [Float](repeating: 0, count: 9_600))
+
+        let transcriber = ParakeetVoiceInstructionTranscriber(store: store, cache: cache)
+        transcriber.startLivePassesForTesting { _ in }
+        // 100 ms chunks in real time, then 600 ms of a quiet room.
+        var rng = SystemRandomNumberGenerator()
+        let audio = speech + [Float](repeating: 0, count: 9_600)
+        var offset = 0
+        while offset < audio.count {
+            let chunk = audio[offset..<min(audio.count, offset + 1_600)].map {
+                $0 + Float.random(in: -0.002...0.002, using: &rng)
+            }
+            transcriber.append(chunk)
+            offset += 1_600
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let began = ProcessInfo.processInfo.systemUptime
+        let text = await transcriber.finish()
+        let finishMilliseconds = (ProcessInfo.processInfo.systemUptime - began) * 1_000
+        print(String(format: "parakeet-finish after quiet: %.1f ms, timing %@", finishMilliseconds, transcriber.lastTiming.description))
+        #expect(transcriber.lastTiming["finalPassReused"] == "true")
+        #expect(text.lowercased().filter(\.isLetter) == fresh.lowercased().filter(\.isLetter))
+        #expect(finishMilliseconds < 20)
+    }
+
     private static func speech(_ sentence: String) throws -> [Float] {
         let audio = FileManager.default.temporaryDirectory.appendingPathComponent("parakeet-\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: audio) }
@@ -847,7 +911,7 @@ struct InstructedReplySpeedScoreboardTests {
                     "postMilliseconds", "promptChars", "outputChars", "memories", "startMilliseconds",
                     "listenedMilliseconds", "finishMilliseconds", "transcriptChars", "loadMilliseconds",
                     "livePasses", "livePassMaxMilliseconds", "livePassAverageMilliseconds",
-                    "finalPassMilliseconds", "windows", "audioMilliseconds"] {
+                    "finalPassMilliseconds", "windows", "audioMilliseconds", "endpointPasses"] {
             #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: key, value: "1234") == "\(key)=1234")
             #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: key, value: "hello") != "\(key)=hello")
         }
@@ -855,5 +919,7 @@ struct InstructedReplySpeedScoreboardTests {
             #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "sessionKind", value: kind) == "sessionKind=\(kind)")
         }
         #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "spoken", value: "true") == "spoken=true")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "finalPassReused", value: "true") == "finalPassReused=true")
+        #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "finalPassReused", value: "hello") != "finalPassReused=hello")
     }
 }

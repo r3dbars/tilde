@@ -169,7 +169,9 @@ public enum DiagnosticsMetadataRedactor {
              // live and final Parakeet passes, and audio length. Never audio.
              "startMilliseconds", "listenedMilliseconds", "finishMilliseconds", "transcriptChars",
              "loadMilliseconds", "livePasses", "livePassMaxMilliseconds",
-             "livePassAverageMilliseconds", "finalPassMilliseconds", "windows", "audioMilliseconds":
+             "livePassAverageMilliseconds", "finalPassMilliseconds", "windows", "audioMilliseconds",
+             // How many live passes ran because the writer went quiet.
+             "endpointPasses":
             safe = matches(value, #"^(?:[0-9]+(?:\.[0-9]+)?|none|unknown)$"#)
         case "willRestart", "firstInstall", "lora",
              // `voice-instruction` refusals: which gate was off.
@@ -181,6 +183,9 @@ public enum DiagnosticsMetadataRedactor {
              // `cloud-pause-timing`: whether the turn finished on the reply's
              // end marker rather than the CLI's own "turn done".
              "endedAtMarker",
+             // `voice-transcribe-timing`: whether letting go reused the
+             // last live read instead of a final pass.
+             "finalPassReused",
              // `llama-completion-timing`: whether the stream was cut once the
              // display cap had settled the visible text. A bare flag, no text.
              "stoppedAtCap",
