@@ -100,6 +100,34 @@ enum GhostBrainClient {
         )
     }
 
+    /// Asks the app to start writing an `@@` reply ahead of the writer's
+    /// send (a pause while typing the instruction, or while talking). The
+    /// request is built exactly like the real one, so the app can serve the
+    /// real request from it when they match; the app answers at once.
+    static func speculateInstructedReply(
+        context: String,
+        app: String,
+        fieldSessionIdentifier: String?,
+        opportunityID: String,
+        instruction: String,
+        instructionIsSpoken: Bool
+    ) async -> GhostBrainResponse {
+        await send(
+            GhostBrainRequest(
+                context: context,
+                app: app,
+                fieldSessionIdentifier: fieldSessionIdentifier,
+                opportunityID: opportunityID,
+                requestKind: .instructedReply,
+                instruction: instruction,
+                streamResponses: true,
+                instructionIsSpoken: instructionIsSpoken ? true : nil,
+                speculative: true
+            ),
+            timeoutNanoseconds: 2_000_000_000
+        )
+    }
+
     /// Return while listening: asks the app to stop and send what it heard
     /// on the listen connection.
     static func finishVoiceInstruction(sessionID: String) async -> GhostBrainResponse {

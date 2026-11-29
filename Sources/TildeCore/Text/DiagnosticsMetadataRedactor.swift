@@ -112,6 +112,10 @@ public enum DiagnosticsMetadataRedactor {
         // `sessionKind`: a reused warm session, the pre-primed standby, or a
         // fresh one.
         "warm", "standby", "fresh",
+        // `instructed-reply-speculation` `outcome`: a speculative `@@` reply
+        // started, served the real request, did not match, could not be
+        // used, or hit the per-reply cap.
+        "hit", "miss", "unusable", "capped",
     ]
 
     public static func logSafeEvent(_ event: String) -> String {
@@ -172,6 +176,8 @@ public enum DiagnosticsMetadataRedactor {
              "cloudPause", "voiceSetting",
              // `instructed-reply-latency`: whether the instruction was spoken.
              "spoken",
+             // `instructed-reply-timing`: whether the run was speculative.
+             "speculative",
              // `llama-completion-timing`: whether the stream was cut once the
              // display cap had settled the visible text. A bare flag, no text.
              "stoppedAtCap",

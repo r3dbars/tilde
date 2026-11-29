@@ -80,6 +80,12 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     /// tells the prompt to take intent and facts, not wording. Every other
     /// request kind must omit it.
     public let instructionIsSpoken: Bool?
+    /// `.instructedReply` only: `true` asks the app to start writing this
+    /// reply ahead of the writer's send (while they pause typing or keep
+    /// talking) and keep the result in memory; the app answers at once.
+    /// The real request is served from it only when it matches exactly.
+    /// Absent (never `false`) otherwise.
+    public let speculative: Bool?
     /// The `@@` voice option's listen/finish control message. Local IPC only;
     /// carries no audio and no text. `nil` for every other request.
     public let voiceInstruction: VoiceInstructionCommand?
@@ -97,7 +103,8 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         instruction: String? = nil,
         refineText: String? = nil,
         streamResponses: Bool? = nil,
-        instructionIsSpoken: Bool? = nil
+        instructionIsSpoken: Bool? = nil,
+        speculative: Bool? = nil
     ) {
         self.v = Self.version
         self.context = context
@@ -118,6 +125,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.refineText = refineText
         self.instructedReplyEvent = nil
         self.instructionIsSpoken = instructionIsSpoken
+        self.speculative = speculative
         self.voiceInstruction = nil
     }
 
@@ -132,11 +140,12 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
     /// `.instructedReply`; absent for every other kind.
     public var hasValidInstructionForKind: Bool {
         guard effectiveKind == .instructedReply else {
-            return instruction == nil && instructionIsSpoken == nil
+            return instruction == nil && instructionIsSpoken == nil && speculative == nil
         }
-        // `instructionIsSpoken` is either absent or `true`; `false` is not a
-        // separate wire state.
+        // `instructionIsSpoken` and `speculative` are either absent or
+        // `true`; `false` is not a separate wire state.
         guard instructionIsSpoken != false,
+              speculative != false,
               let instruction,
               !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               instruction.count <= maximumInstructionCharactersForRequest else {
@@ -186,7 +195,10 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
                 instruction: instruction,
                 refineText: refineText,
                 streamResponses: streamResponses,
-                instructionIsSpoken: instructionIsSpoken
+                instructionIsSpoken: instructionIsSpoken,
+                // Always counted, so a speculative request and the real one
+                // fit the draft identically and can match.
+                speculative: true
             )
             guard let data = try? JSONEncoder().encode(request) else { return false }
             return data.count + 1 <= maximumWireBytes
@@ -243,6 +255,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.refineText = nil
         self.instructedReplyEvent = nil
         self.instructionIsSpoken = nil
+        self.speculative = nil
         self.voiceInstruction = nil
     }
 
@@ -262,6 +275,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.refineText = nil
         self.instructedReplyEvent = nil
         self.instructionIsSpoken = nil
+        self.speculative = nil
         self.voiceInstruction = nil
     }
 
@@ -281,6 +295,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.refineText = nil
         self.instructedReplyEvent = instructedReplyEvent
         self.instructionIsSpoken = nil
+        self.speculative = nil
         self.voiceInstruction = nil
     }
 
@@ -300,6 +315,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.refineText = nil
         self.instructedReplyEvent = nil
         self.instructionIsSpoken = nil
+        self.speculative = nil
         self.voiceInstruction = nil
     }
 
@@ -322,6 +338,7 @@ public struct GhostBrainRequest: Codable, Equatable, Sendable {
         self.refineText = nil
         self.instructedReplyEvent = nil
         self.instructionIsSpoken = nil
+        self.speculative = nil
         self.voiceInstruction = voiceInstruction
     }
 }
@@ -990,6 +1007,12 @@ public struct GhostBrainResponse: Codable, Equatable, Sendable {
             instructedReplySounds: instructedReplySounds.map { .some($0) },
             instructedReplyVoice: instructedReplyVoice.map { .some($0) }
         )
+    }
+
+    /// The same line answering a different request: a speculative `@@`
+    /// reply served to the real request carries that request's ID.
+    public func withOpportunityID(_ opportunityID: String?) -> Self {
+        with(opportunityID: .some(opportunityID))
     }
 
     /// The same line with the decision receipt attached. Terminal lines

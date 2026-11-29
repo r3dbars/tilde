@@ -279,6 +279,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
     private let voiceTranscriberFactory: @Sendable () -> any VoiceInstructionTranscribing
     /// The one listening session allowed at a time.
     let voiceSessions = VoiceInstructionSessions()
+    /// `@@` replies written ahead of the writer's send (memory only).
+    let instructedReplySpeculations = InstructedReplySpeculations()
     /// Receives each validated text-free `@@` lifecycle event while Cloud
     /// Pause is on (the menu bar check and failure explainer). Never given
     /// any text and never persisted. `nil` drops events.
@@ -626,6 +628,13 @@ final class GhostBrainServerHost: @unchecked Sendable {
                         .silence(reason: .suggestionsPaused, opportunityID: opportunityID),
                         to: connection
                     )
+                    return
+                }
+                if completionRequest.effectiveKind == .instructedReply, completionRequest.speculative == true {
+                    // Written ahead of the writer's send; held in memory and
+                    // served to the real request only if it matches exactly.
+                    let started = self.startInstructedReplySpeculation(completionRequest)
+                    _ = self.writeStamped(started ? .recorded : .silence(reason: .noSuggestion, opportunityID: opportunityID), to: connection)
                     return
                 }
                 self.onCompletionActivity?()
@@ -1726,6 +1735,50 @@ final class GhostBrainServerHost: @unchecked Sendable {
         ])
     }
 
+    /// Writes one served instructed reply to Reply Lab under `replyID`
+    /// (the request's, or for a used speculation, the real request's).
+    private func recordInstructedReplyServed(
+        replyID: String?,
+        trace: CloudPauseFunnelTrace,
+        appBundle: String,
+        origin: CloudPauseProviderResponse.Origin,
+        turn: CloudPauseTurnTrace?,
+        generatorMilliseconds: Int,
+        scene: ScreenScene.Scene?,
+        context: String,
+        served: String,
+        register: ContinuationRegister,
+        instruction: String,
+        richContext: Bool
+    ) {
+        guard isReplyLabEnabled,
+              let replyLabServedRecorder,
+              let replyID,
+              UUID(uuidString: replyID) != nil else { return }
+        let expectedGeneration = trace.replyLabGeneration ?? replyLabGenerationProvider?()
+        var record = ReplyLabServedRecord(
+            replyID: replyID,
+            app: appBundle,
+            kind: .instructedReply,
+            origin: origin,
+            generatorMilliseconds: generatorMilliseconds,
+            scene: scene,
+            context: context,
+            reply: served
+        )
+        record.source = "cloud"
+        record.model = turn?.model
+        record.prompt = turn?.prompt
+        record.rawOutput = turn?.rawOutput
+        record.register = register.rawValue
+        record.requestMilliseconds = Self.milliseconds(since: trace.startedAt)
+        record.instruction = instruction
+        record.richContext = richContext ? true : nil
+        Task.detached(priority: .utility) {
+            await replyLabServedRecorder(record, expectedGeneration)
+        }
+    }
+
     /// Every privacy and identity gate an instructed reply re-checks before
     /// and after the cloud turn. `nil` means every gate passed.
     private func instructedReplyBlockedReason(
@@ -1778,7 +1831,8 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// after a gate has failed. `internal` for deterministic host-level tests.
     func handleInstructedReply(
         _ completionRequest: GhostBrainRequest,
-        progress: InstructedReplyProgressSink? = nil
+        progress: InstructedReplyProgressSink? = nil,
+        speculation: SpeculativeReplyLabWrites? = nil
     ) async -> GhostBrainResponse {
         let kind = GhostBrainRequestKind.instructedReply
         let opportunityID = completionRequest.opportunityID
@@ -1787,6 +1841,11 @@ final class GhostBrainServerHost: @unchecked Sendable {
               completionRequest.hasValidRefineTextForKind,
               let rawInstruction = completionRequest.instruction else {
             return .silence(reason: .noSuggestion, opportunityID: opportunityID)
+        }
+        // The real request: served from a matching speculation when one is
+        // ready or still writing.
+        if speculation == nil, let served = await serveFromSpeculation(completionRequest) {
+            return served
         }
         let trace = CloudPauseFunnelTrace(
             replyLabGeneration: isReplyLabEnabled ? replyLabGenerationProvider?() : nil
@@ -1804,13 +1863,15 @@ final class GhostBrainServerHost: @unchecked Sendable {
             var metadata = timing.metadata
             metadata["stage"] = trace.stage
             metadata["spoken"] = String(completionRequest.instructionIsSpoken == true)
+            metadata["speculative"] = String(speculation != nil)
             metadata["totalMilliseconds"] = String(InstructedReplyTimingTrace.milliseconds(since: requestStartedAt))
             if let providerEndedAt {
                 metadata["postMilliseconds"] = String(InstructedReplyTimingTrace.milliseconds(since: providerEndedAt))
             }
             diagnostics.record("instructed-reply-timing", metadata: metadata)
             recordInstructedReplyFunnel(trace)
-            if recordsToReplyLab {
+            // A speculation that is never used was never seen: no attempt.
+            if recordsToReplyLab, speculation == nil {
                 recordCloudPauseAttempt(kind: kind, opportunityID: opportunityID, trace: trace)
             }
         }
@@ -2117,32 +2178,29 @@ final class GhostBrainServerHost: @unchecked Sendable {
         let alternates = servedTakes.count > 1 ? Array(servedTakes.dropFirst()) : nil
 
         trace.stage = "served"
-        if recordsToReplyLab,
-           isReplyLabEnabled,
-           let replyLabServedRecorder,
-           let replyID = opportunityID,
-           UUID(uuidString: replyID) != nil {
-            let expectedGeneration = trace.replyLabGeneration ?? replyLabGenerationProvider?()
-            var record = ReplyLabServedRecord(
+        let writeReplyLab: @Sendable (String?) -> Void = { [weak self] replyID in
+            guard let self else { return }
+            self.recordInstructedReplyServed(
                 replyID: replyID,
-                app: appBundle,
-                kind: kind,
+                trace: trace,
+                appBundle: appBundle,
                 origin: providerResponse?.origin ?? .live,
+                turn: providerResponse?.turn,
                 generatorMilliseconds: generatorMilliseconds,
                 scene: scrubbedScene,
                 context: scrubbedContext,
-                reply: served
+                served: served,
+                register: register,
+                instruction: scrubbedInstruction,
+                richContext: richContext
             )
-            record.source = "cloud"
-            record.model = providerResponse?.turn?.model
-            record.prompt = providerResponse?.turn?.prompt
-            record.rawOutput = providerResponse?.turn?.rawOutput
-            record.register = register.rawValue
-            record.requestMilliseconds = Self.milliseconds(since: trace.startedAt)
-            record.instruction = scrubbedInstruction
-            record.richContext = richContext ? true : nil
-            Task.detached(priority: .utility) {
-                await replyLabServedRecorder(record, expectedGeneration)
+        }
+        if recordsToReplyLab {
+            if let speculation {
+                // Written under the real reply's ID, and only if it is used.
+                speculation.add(writeReplyLab)
+            } else {
+                writeReplyLab(opportunityID)
             }
         }
         return GhostBrainResponse.suggestion(
@@ -2843,6 +2901,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.instructedReplyEvent == nil,
                   request.voiceInstruction == nil,
                   request.instructionIsSpoken == nil,
+                  request.speculative == nil,
                   PersonalHistoryEvent.validBatch(events) else {
                 return .failure(WireError.invalid)
             }
@@ -2862,6 +2921,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.instructedReplyEvent == nil,
                   request.voiceInstruction == nil,
                   request.instructionIsSpoken == nil,
+                  request.speculative == nil,
                   event.isValid else {
                 return .failure(WireError.invalid)
             }
@@ -2881,6 +2941,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.refineText == nil,
                   request.voiceInstruction == nil,
                   request.instructionIsSpoken == nil,
+                  request.speculative == nil,
                   event.isValid else {
                 return .failure(WireError.invalid)
             }
@@ -2902,6 +2963,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.refineText == nil,
                   request.instructedReplyEvent == nil,
                   request.instructionIsSpoken == nil,
+                  request.speculative == nil,
                   command.isValid else {
                 return .failure(WireError.invalid)
             }
@@ -2921,6 +2983,7 @@ final class GhostBrainServerHost: @unchecked Sendable {
                   request.instructedReplyEvent == nil,
                   request.voiceInstruction == nil,
                   request.instructionIsSpoken == nil,
+                  request.speculative == nil,
                   UUID(uuidString: event.sessionIdentifier) != nil else {
                 return .failure(WireError.invalid)
             }
@@ -3442,4 +3505,84 @@ final class GhostBrainServerHost: @unchecked Sendable {
             && info.st_mode & 0o777 == 0o600
     }
 
+}
+
+// MARK: - Speculative @@ replies
+
+extension GhostBrainServerHost {
+    /// Starts writing a `@@` reply ahead of the writer's send, through the
+    /// exact same pipeline (gates, scrubbing, prompt, filters) as the real
+    /// request; its Reply Lab writes wait for the real reply's ID. Returns
+    /// whether it started.
+    func startInstructedReplySpeculation(_ request: GhostBrainRequest) -> Bool {
+        guard isCloudPauseEnabled,
+              request.hasValidInstructionForKind,
+              request.hasValidRefineTextForKind,
+              !secureEventInputChecker(),
+              let key = InstructedReplySpeculations.key(for: request) else { return false }
+        if instructedReplySpeculations.isWriting(key) { return true }
+        guard instructedReplySpeculations.canStart else {
+            diagnostics.record("instructed-reply-speculation", metadata: ["outcome": "capped"])
+            return false
+        }
+        let replyLab = SpeculativeReplyLabWrites()
+        let task = Task { [weak self] () -> GhostBrainResponse in
+            guard let self else { return .silence(reason: .noSuggestion, opportunityID: request.opportunityID) }
+            return await self.handleInstructedReply(request, speculation: replyLab)
+        }
+        instructedReplySpeculations.replace(with: .init(
+            key: key,
+            startedAt: ProcessInfo.processInfo.systemUptime,
+            task: task,
+            replyLab: replyLab
+        ))
+        diagnostics.record("instructed-reply-speculation", metadata: [
+            "outcome": "started",
+            "spoken": String(request.instructionIsSpoken == true),
+        ])
+        return true
+    }
+
+    /// The real request's reply from a matching speculation (waiting for it
+    /// if it is still writing), after re-checking the gates that can change
+    /// in between. `nil` means write it fresh.
+    func serveFromSpeculation(_ request: GhostBrainRequest) async -> GhostBrainResponse? {
+        guard let key = InstructedReplySpeculations.key(for: request) else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let entry = instructedReplySpeculations.take(key: key, now: now) else {
+            diagnostics.record("instructed-reply-speculation", metadata: [
+                "outcome": "miss",
+                "spoken": String(request.instructionIsSpoken == true),
+            ])
+            return nil
+        }
+        let response = await entry.task.value
+        let waited = InstructedReplyTimingTrace.milliseconds(since: now)
+        let age = InstructedReplyTimingTrace.milliseconds(since: entry.startedAt)
+        // Only a finished reply is reused; a cancelled, declined, or failed
+        // speculation is written fresh.
+        guard response.final, response.outcome == .suggestion, response.suggestion?.isEmpty == false,
+              isCloudPauseEnabled,
+              !secureEventInputChecker(),
+              let app = request.app,
+              !DefaultExcludedApps.isExcluded(
+                  app,
+                  configuredExcludedApps: excludedAppsProvider?() ?? TildeSettings().personalHistoryExcludedApps
+              ) else {
+            diagnostics.record("instructed-reply-speculation", metadata: [
+                "outcome": "unusable",
+                "spoken": String(request.instructionIsSpoken == true),
+                "waitedMilliseconds": String(waited),
+            ])
+            return nil
+        }
+        entry.replyLab.flush(replyID: request.opportunityID)
+        diagnostics.record("instructed-reply-speculation", metadata: [
+            "outcome": "hit",
+            "spoken": String(request.instructionIsSpoken == true),
+            "waitedMilliseconds": String(waited),
+            "ageMilliseconds": String(age),
+        ])
+        return response.withOpportunityID(request.opportunityID)
+    }
 }
