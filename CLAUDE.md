@@ -53,7 +53,19 @@ removes only the spinner without rewriting the command or touching a non-empty
 selection; a genuine decline or post-generation filter rejection shows a brief
 gray marked-text note (`"declined-note"`), and an infrastructure failure or
 timeout shows a distinct brief gray note (`"unreachable-note"`), cleared on
-key, click, blur, or timeout; never read ahead or cached. **Rich
+key, click, blur, or timeout; never read ahead or cached. The owner-approved
+`@@` feel animates only marked text:
+- an armed hint and runway while typing the command;
+- spinner words from real app progress lines;
+- a ≤0.7 s typewriter reveal after the untouched command, before the single
+  verified insert;
+- an ⌥Tab flip to one alternate take;
+- `@@ <instruction>` right after a fresh reply rewrites it (`refineText`);
+- text-free sent/failed events for the menu bar;
+- the only allowed sounds: `@@` cues behind `InstructedReplySoundsEnabled`
+  (ON by default, Cloud Pause ON only). Ghost accept sounds stay banned.
+
+**Rich
 context** (`CloudPauseSendsRichContext`, owner opt-in, OFF by default, effective
 only with Cloud Pause ON): every cloud prompt surface is scrubbed with
 `SecretRules.ScrubConfig.forPromptContext` and local paths are kept, so

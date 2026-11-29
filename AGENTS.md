@@ -88,6 +88,36 @@ safer, or simpler.
     failure or timeout shows a distinct brief gray note (`"unreachable-note"`)
     under the same gates. It is a live turn only: never read ahead, never
     cached.
+  - **`@@` feel (owner-approved, 2026-11-28):** the input method animates
+    only its own marked text, never committed text. While the writer types
+    `@@`, an armed hint and a trailing `⏎` sit after the caret. They are
+    never acceptable, and every key clears them first. With Cloud Pause OFF
+    the hint is a local-only "needs Cloud Pause" note. With Cloud Pause ON, a
+    plain Return on an empty `@@` is swallowed, never sent.
+
+    The waiting spinner's words come only from the app's real progress
+    lines:
+    - `reading`: only when a conversation is in the prompt
+    - `notes`: only when memories are
+    - `drafting`: when the cloud call starts
+
+    The finished reply types out in at most 0.7 s as marked text after the
+    still-untouched command, before the same single verified `insertText`.
+    Escape, a click, focus loss, or Secure Input during that reveal restores
+    exactly as above.
+
+    A fresh reply may carry one alternate take. The prompt asks for two takes
+    separated by a `===` line, and each take passes every filter on its own.
+    ⌥Tab swaps the other take in place with the same replacement
+    verification. Typing `@@ <instruction>` right after a fresh, unedited
+    reply rewrites that reply: `refineText` is scrubbed like the instruction
+    and counts as grounding, and the reply plus command are replaced in one
+    verified insert.
+
+    After a send or a failure, the keyboard sends a text-free
+    `InstructedReplyEvent` (fixed tokens and an elapsed time only), so the
+    menu bar can flash a check or show a red dot and
+    `Last @@: <reason> (<n> s, <backend>)`.
   - **Rich context (owner opt-in, 2026-11-28):** `CloudPauseSendsRichContext`,
     strictly OFF by default and effective only while Cloud Pause Thinker is
     ON. When ON, every cloud prompt surface (text before cursor, scene and
@@ -197,7 +227,11 @@ safer, or simpler.
   decision, not a bug — and the menu bar carries a persistent, honest status
   line with a one-click path to grant access or open System Settings, plus a
   first-launch explanation dialog offering the same two actions. Do not add
-  cloud sync, accept sounds, or hidden telemetry. Personal History must remain
+  cloud sync, ghost-suggestion accept sounds, or hidden telemetry. The only
+  sounds are the owner-approved `@@` workflow cues (2026-11-28). They are
+  short, synthesized on-device, and played by the input method only while
+  Cloud Pause is ON and `InstructedReplySoundsEnabled` (ON by default; menu
+  "Sounds for @@") is on, never under Secure Input. Personal History must remain
   explicit, local, and user-controlled (subject only to the separate opt-in
   `CloudPauseSendsPersonalVoice` exception above). Screen Memory must
   remain explicit, local, and user-controlled (subject to the opt-in Cloud
