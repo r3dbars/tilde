@@ -1289,8 +1289,15 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     }
     func length() -> Int { (readsLagMutations ? cachedText : text)?.utf16.count ?? 0 }
     func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
+    /// Where this host says one character is on screen, by its index in
+    /// the field (`nil`: it does not say), and every index it was asked
+    /// about.
+    var characterRect: ((Int) -> NSRect)?
+    private(set) var attributesIndexes: [Int] = []
     func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! {
         attributesCalls += 1
+        attributesIndexes.append(index)
+        if let characterRect, let lineRect { lineRect.pointee = characterRect(index) }
         return nil
     }
     func validAttributesForMarkedText() -> [Any]! { [] }
@@ -1305,7 +1312,35 @@ private final class FakeIMKTextInputClient: NSObject, IMKTextInput {
     func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
     func uniqueClientIdentifierString() -> String! { "fake-client" }
     func string(from range: NSRange, actualRange: NSRangePointer!) -> String! { "" }
-    func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect { .zero }
+    /// Where this host says a character range is on screen (`.zero`: it
+    /// does not say), and every range it was asked about.
+    var firstRectResult: NSRect = .zero
+    /// The range this host says its rectangle covers (`nil`: it leaves the
+    /// range unset).
+    var firstRectActualRange: NSRange?
+    private(set) var firstRectRanges: [NSRange] = []
+    func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect {
+        firstRectRanges.append(aRange)
+        if let firstRectActualRange, let actualRange { actualRange.pointee = firstRectActualRange }
+        return firstRectResult
+    }
+}
+
+/// Stands in for the drawn voice meter's window.
+private final class VoiceMeterRecorder: VoiceMeterPresenting {
+    private(set) var shown: [(rect: NSRect, loudness: Double)] = []
+    private(set) var hides = 0
+    private(set) var isVisible = false
+    private(set) var owners: [String] = []
+    func show(over rect: NSRect, loudness: Double, owner: String) {
+        shown.append((rect, loudness))
+        owners.append(owner)
+        isVisible = true
+    }
+    func hide(owner: String) {
+        hides += 1
+        isVisible = false
+    }
 }
 
 /// Runs `operation` with a bounded timeout so a broken wait records a test
@@ -3103,6 +3138,8 @@ struct GhostInputControllerInstructedReplyTests {
         /// `.landed` lines are in `landedEvents`.
         let replyEvents: () -> [InstructedReplyEvent]
         let landedEvents: () -> [InstructedReplyEvent]
+        /// The drawn voice meter's per-app scoreboard lines.
+        let meterReports: () -> [VoiceMeterReport]
     }
 
     /// One waiting step (launch frame or loom tick) on the manual clock.
@@ -3180,8 +3217,9 @@ struct GhostInputControllerInstructedReplyTests {
             events: { events },
             cues: { cues },
             haptics: { haptics },
-            replyEvents: { replyEvents.filter { $0.kind != .landed } },
-            landedEvents: { replyEvents.filter { $0.kind == .landed } }
+            replyEvents: { replyEvents.filter { $0.kind != .landed && $0.kind != .meter } },
+            landedEvents: { replyEvents.filter { $0.kind == .landed } },
+            meterReports: { replyEvents.compactMap(\.meter) }
         )
     }
 
@@ -6399,7 +6437,7 @@ struct GhostInputControllerInstructedReplyTests {
             // Return asks the app to stop and send; nothing is written yet.
             #expect(h.controller.handle(returnKey, client: h.client))
             #expect(voice.finishedSessionIDs == [sessionID])
-            #expect(h.client.markedText.hasPrefix("  " + InstructedReplyFeel.voiceLines([]).text))
+            #expect(h.client.markedText.hasSuffix(InstructedReplyFeel.voiceMeter(levels: [], elapsedMilliseconds: 0).text))
             #expect(!h.client.markedText.contains("⏎"))
             #expect(recorder.calls.isEmpty)
 
@@ -6509,28 +6547,33 @@ struct GhostInputControllerInstructedReplyTests {
         }
     }
 
-    @Test("Listening frames: three lines, everything heard, a countdown only in the last 30 s, hold vs hands-free, and a calm-host underline")
+    @Test("Listening frames: everything heard, then the meter where the next word lands, a countdown only in the last 30 s, hold vs hands-free, and a calm-host underline")
     func listeningFrames() {
-        let quiet = InstructedReplyFeel.voiceLines([]).text
         let early = InstructedReplyFeel.listeningFrame(tail: "", elapsedMilliseconds: 1_000, host: .native)
-        #expect(early.text == "  " + quiet + " listening… talk, then ⏎  ⏎")
+        #expect(early.text == " ▁ listening… talk, then ⏎  ⏎")
         let held = InstructedReplyFeel.listeningFrame(tail: "", elapsedMilliseconds: 0, host: .native, mode: .hold)
-        #expect(held.text == "  " + quiet + " listening…")
+        #expect(held.text == " ▁ listening…")
+        // The meter trails the words, at the loudest band's height.
         let words = InstructedReplyFeel.listeningFrame(tail: "tell him thursday", elapsedMilliseconds: 10_000, levels: [8, 4, 1], host: .native, mode: .hold)
-        #expect(words.text == "  l\u{200A}|\u{200A}ı tell him thursday")
+        #expect(words.text == " tell him thursday █")
+        #expect(words.runs.last?.hueDegrees != nil)
+        let soft = InstructedReplyFeel.listeningFrame(tail: "tell him", elapsedMilliseconds: 10_000, levels: [3, 5, 2], host: .native, mode: .hold)
+        #expect(soft.text == " tell him ▅")
         let late = InstructedReplyFeel.listeningFrame(tail: "ok", elapsedMilliseconds: 275_500, levels: [8], host: .native)
-        #expect(late.text.hasSuffix(" 0:25 ok  ⏎"))
+        #expect(late.text == " ok █ 0:25  ⏎")
         // Everything heard shows; nothing is cut.
         let said = String(repeating: "and then I said ", count: 20)
         let long = InstructedReplyFeel.listeningFrame(tail: said, elapsedMilliseconds: 0, host: .native, mode: .hold)
-        #expect(long.text.hasSuffix(said.trimmingCharacters(in: .whitespaces)))
+        #expect(long.text == " " + said.trimmingCharacters(in: .whitespaces) + " ▁")
         #expect(!long.text.contains("…"))
         let calm = InstructedReplyFeel.listeningFrame(tail: "hi", elapsedMilliseconds: 0, levels: [8, 4, 1], host: .calm)
         #expect(calm.runs.allSatisfy { $0.underline == .dotted })
         #expect(calm.text == InstructedReplyFeel.listeningFrame(tail: "hi", elapsedMilliseconds: 0, levels: [8, 4, 1], host: .native).text)
         #expect(InstructedReplyFeel.listeningStartFrame(host: .native).cue == .arm)
         let finishing = InstructedReplyFeel.listeningFinishingFrame(tail: "ok", host: .native)
-        #expect(finishing.text == "  " + quiet + " ok")
+        #expect(finishing.text == " ok ▁")
+        #expect(finishing.runs.last?.alpha == 0.3)
+        #expect(InstructedReplyFeel.listeningFinishingFrame(tail: "", host: .native).text == " ▁")
         // The level scale: the room stays at the baseline; ordinary speech reaches the top.
         #expect(VoiceInstructionPolicy.level(forRMS: 0) == 0)
         #expect(VoiceInstructionPolicy.level(forRMS: 0.002) == 0)
@@ -6568,14 +6611,15 @@ struct GhostInputControllerInstructedReplyTests {
         recorder: InstructedCallRecorder = InstructedCallRecorder(),
         spaceDown: SpaceKeyState = SpaceKeyState(),
         timer: HoldTimer = HoldTimer(),
-        voice: VoiceListenGate = VoiceListenGate()
+        voice: VoiceListenGate = VoiceListenGate(),
+        bundle: String? = nil
     ) async -> Harness {
-        let h = makeHarness(text: "", recorder: recorder)
+        let h = makeHarness(text: "", bundle: bundle, recorder: recorder)
         attachVoice(h, voice)
         h.controller.spaceKeyIsDownForTesting = { spaceDown.isDown }
         h.controller.voiceHoldSleepForTesting = { _ in await timer.wait() }
         type(typed, h)
-        let voiceHint = InstructedReplyFeel.armedHintFrame(host: .native, cloudPauseEnabled: true, voiceEnabled: true).text
+        let voiceHint = InstructedReplyFeel.armedHintFrame(host: bundle == nil ? .native : .calm, cloudPauseEnabled: true, voiceEnabled: true).text
         await eventually("hold hint") { h.client.markedText == voiceHint }
         readoptVoice()
         return h
@@ -6609,7 +6653,7 @@ struct GhostInputControllerInstructedReplyTests {
             clock.now += 0.03
             #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
             voice.send(.listening(tail: "tell her thursday", elapsedMilliseconds: 900, levels: [8, 4, 1]))
-            await eventually("voice lines") { h.client.markedText.contains("l\u{200A}|\u{200A}ı tell her thursday") }
+            await eventually("voice meter") { h.client.markedText == " tell her thursday █" }
             readoptVoice()
             #expect(!h.client.markedText.contains("⏎"))
             #expect(voice.finishedSessionIDs.isEmpty)
@@ -6619,7 +6663,7 @@ struct GhostInputControllerInstructedReplyTests {
             voice.send(.listening(tail: "tell her thursday works", elapsedMilliseconds: 1_400, levels: [2]))
             await eventually("finish") { voice.finishedSessionIDs == [sessionID] }
             readoptVoice()
-            #expect(h.client.markedText.hasPrefix("  " + InstructedReplyFeel.voiceLines([]).text))
+            #expect(h.client.markedText.hasSuffix(InstructedReplyFeel.voiceMeter(levels: [], elapsedMilliseconds: 0).text))
             #expect(!h.client.markedText.contains("⏎"))
 
             let transcript = "tell her thursday works but not before two"
@@ -6632,6 +6676,554 @@ struct GhostInputControllerInstructedReplyTests {
             #expect(call.instructionIsSpoken)
             #expect(call.draft == "Hey Maya, ")
         }
+    }
+
+    @Test("Drawn meter: the line reserves a gap after the pencil, the meter is shown over where the host says the gap is, and it goes away when listening ends")
+    func drawnMeterFollowsTheGap() async throws {
+        try await withVoice {
+            let recorder = InstructedCallRecorder()
+            let voice = VoiceListenGate()
+            let clock = UptimeBox()
+            let meter = VoiceMeterRecorder()
+            let h = await holdHarness("Hey Maya, @@", recorder: recorder, voice: voice)
+            h.controller.voiceUptimeForTesting = { clock.now }
+            h.controller.voiceMeterPresenterForTesting = meter
+            h.controller.voiceMeterScreensForTesting = [NSRect(x: 0, y: 0, width: 1_280, height: 800)]
+            let gap = InstructedReplyFeel.voiceMeterGapText
+            h.client.firstRectResult = NSRect(x: 300, y: 400, width: 48, height: 20)
+
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            #expect(h.controller.isVoiceListeningForTesting)
+            // The gap stands where the text meter would, and nothing else changes.
+            #expect(h.client.markedText == gap + " listening…")
+            #expect(meter.shown.count == 1)
+            // Just clear of the caret at the gap's left edge.
+            let first = try #require(meter.shown.last?.rect)
+            #expect(abs(first.minX - 302.4) < 0.001 && abs(first.width - 45.6) < 0.001)
+            #expect(first.minY == 400 && first.height == 20)
+            #expect(meter.shown.last?.loudness == 0)
+            #expect(h.stages.stages.contains("meter-drawn"))
+            // The host was asked about exactly the gap's characters.
+            let marked = h.client.markedRange()
+            #expect(h.client.firstRectRanges.last == NSRange(location: marked.location, length: (gap as NSString).length))
+            let sessionID = await voice.waitForListen()
+            readoptVoice()
+
+            clock.now += 0.03
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            h.client.firstRectResult = NSRect(x: 420, y: 400, width: 48, height: 20)
+            voice.send(.listening(tail: "tell her thursday", elapsedMilliseconds: 900, levels: [8, 4, 1]))
+            await eventually("drawn meter line") { h.client.markedText == gap + " tell her thursday" }
+            readoptVoice()
+            #expect(abs((meter.shown.last?.rect.origin.x ?? 0) - 422.4) < 0.001)
+            #expect(meter.shown.last?.loudness == 1)
+            #expect(meter.isVisible)
+
+            // Letting go: the meter rests, then leaves with the listening line.
+            clock.now += GhostInputController.voiceHoldReleaseGap + 0.05
+            voice.send(.listening(tail: "tell her thursday works", elapsedMilliseconds: 1_400, levels: [6]))
+            await eventually("finish") { voice.finishedSessionIDs == [sessionID] }
+            readoptVoice()
+            #expect(h.client.markedText == gap + " tell her thursday works")
+            #expect(meter.shown.last?.loudness == 0)
+            voice.release(with: GhostBrainResponse.voiceTranscript("tell her thursday works", elapsedMilliseconds: 3_000)
+                .stamped(cloudPauseEnabled: true, replyLabEnabled: true, instructedReplyVoice: true))
+            #expect(await waitUntilDone(h) == "inserted")
+            readoptVoice()
+            #expect(!meter.isVisible)
+            #expect(!(h.client.text ?? "").contains(gap))
+        }
+    }
+
+    @Test("Drawn meter: a host that never says where the gap is gets the text meter after four lines and a second, and Escape always hides the drawn one")
+    func drawnMeterFallsBackToText() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let clock = UptimeBox()
+            let meter = VoiceMeterRecorder()
+            let h = await holdHarness("Hey Maya, @@", recorder: InstructedCallRecorder(), voice: voice)
+            h.controller.voiceUptimeForTesting = { clock.now }
+            h.controller.voiceMeterPresenterForTesting = meter
+            h.controller.voiceMeterScreensForTesting = [NSRect(x: 0, y: 0, width: 1_280, height: 800)]
+            let gap = InstructedReplyFeel.voiceMeterGapText
+            // A caret-thin rectangle is not a place for the meter.
+            h.client.firstRectResult = NSRect(x: 300, y: 400, width: 0, height: 20)
+
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            #expect(meter.shown.isEmpty)
+            // A host gets a second to lay the line out before misses count.
+            for step in 1...3 {
+                #expect(!h.stages.stages.contains("meter-text"))
+                clock.now += 0.4
+                #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+                let tail = String(repeating: "word ", count: step)
+                voice.send(.listening(tail: tail, elapsedMilliseconds: 300 * step, levels: [6]))
+                await eventually("line \(step)") { h.client.markedText == gap + " " + tail.trimmingCharacters(in: .whitespaces) }
+                readoptVoice()
+            }
+            #expect(h.stages.stages.contains("meter-text"))
+            #expect(meter.shown.isEmpty)
+            clock.now += 0.03
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            voice.send(.listening(tail: "tell her thursday", elapsedMilliseconds: 1_500, levels: [8]))
+            await eventually("text meter") { h.client.markedText == " tell her thursday █" }
+            readoptVoice()
+            #expect(!h.client.markedText.contains(gap))
+
+            let hidesBefore = meter.hides
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            #expect(!h.controller.isVoiceListeningForTesting)
+            #expect(meter.hides > hidesBefore)
+        }
+    }
+
+    /// Answers like a Chromium host for the marked line `client` shows,
+    /// which starts at x 216: figure spaces are `figure` wide, the end
+    /// mark nothing, spaces 7, other characters 12. Characters are counted
+    /// from the start of the marked line (or of the whole field, with
+    /// `fromFieldStart`); `lead` 0 is a character's near edge, 1 its far
+    /// edge.
+    private func chromiumCharacterRects(
+        _ client: FakeIMKTextInputClient,
+        lead: Int,
+        fromFieldStart: Bool = false,
+        figure: CGFloat = 15,
+        other: CGFloat = 12
+    ) -> (Int) -> NSRect {
+        { [unowned client] index in
+            let marked = client.markedRange()
+            let offset = fromFieldStart ? index - marked.location : index
+            guard marked.location != NSNotFound, offset >= 0, offset < marked.length else { return .zero }
+            let characters = Array(client.markedText.utf16.prefix(offset + lead))
+            let x = characters.reduce(CGFloat(216)) { $0 + ($1 == 0x2007 ? figure : $1 == 0x2060 ? 0 : $1 == 0x20 ? 7 : other) }
+            return NSRect(x: x, y: 534, width: 1, height: 30)
+        }
+    }
+
+    private func chromiumHarness(voice: VoiceListenGate, clock: UptimeBox, meter: VoiceMeterRecorder) async -> Harness {
+        let h = await holdHarness("Hey Maya, @@", recorder: InstructedCallRecorder(), voice: voice, bundle: "com.google.Chrome")
+        h.controller.voiceUptimeForTesting = { clock.now }
+        h.controller.voiceMeterPresenterForTesting = meter
+        h.controller.voiceMeterScreensForTesting = [NSRect(x: 0, y: 0, width: 1_280, height: 800)]
+        // A range question would cost this host its marked line.
+        h.client.firstRectResult = NSRect(x: 0, y: 368_663, width: 0, height: 1)
+        return h
+    }
+
+    /// One more listening line; `mark` is whether it should carry the
+    /// invisible refresh mark.
+    private func sendLine(_ h: Harness, _ voice: VoiceListenGate, _ clock: UptimeBox, tail: String, mark: Bool? = nil, step: TimeInterval = 0.03) async {
+        clock.now += step
+        #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+        voice.send(.listening(tail: tail, elapsedMilliseconds: 900, levels: [8, 4, 1]))
+        let plain = InstructedReplyFeel.voiceMeterGapText + " " + tail
+        let marked = plain + InstructedReplyFeel.voiceMeterRefreshMark
+        // `mark` nil: either (once placed, the mark comes and goes every few lines).
+        await eventually("line \(tail)") {
+            mark == nil ? [plain, marked].contains(h.client.markedText) : h.client.markedText == (mark == true ? marked : plain)
+        }
+        readoptVoice()
+    }
+
+    @Test("Drawn meter on a Chromium host: it is asked one character at a time, never for a range, and the meter covers the gap whichever edge the host answers with")
+    func drawnMeterOnAChromiumHost() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let clock = UptimeBox()
+            let meter = VoiceMeterRecorder()
+            let h = await chromiumHarness(voice: voice, clock: clock, meter: meter)
+            let gap = InstructedReplyFeel.voiceMeterGapText
+            h.client.characterRect = chromiumCharacterRects(h.client, lead: 0)
+
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            #expect(h.controller.isVoiceListeningForTesting)
+            #expect(h.client.markedText == gap + " listening…")
+            // The whole gap (216...276), just clear of the caret at its left edge.
+            let first = try #require(meter.shown.last?.rect)
+            #expect(abs(first.minX - 219.6) < 0.001 && abs(first.maxX - 276) < 0.001)
+            #expect(first.minY == 534 && first.height == 30)
+            #expect(h.stages.stages.contains("meter-drawn"))
+            // Asked about the gap's four figure spaces, its end mark, and
+            // the space after, counted from the start of the marked line
+            // (the draft before it is not counted).
+            #expect(h.client.markedRange().location > 6)
+            #expect(Array(h.client.attributesIndexes.suffix(6)) == Array(0..<6))
+            _ = await voice.waitForListen()
+            readoptVoice()
+
+            // The same host answering with the far edge, or two ahead: same place.
+            for lead in [1, 2] {
+                h.client.characterRect = chromiumCharacterRects(h.client, lead: lead)
+                await sendLine(h, voice, clock, tail: "tell her thursday \(lead)")
+                let rect = try #require(meter.shown.last?.rect)
+                #expect(abs(rect.minX - 219.6) < 0.001 && abs(rect.maxX - 276) < 0.001, "lead \(lead)")
+                #expect(meter.isVisible && meter.shown.last?.loudness == 1)
+            }
+
+            // Measured twice and unmoved: from then on a line asks only two questions.
+            await sendLine(h, voice, clock, tail: "tell her thursday works")
+            let before = h.client.attributesIndexes.count
+            await sendLine(h, voice, clock, tail: "tell her thursday works but")
+            #expect(h.client.attributesIndexes.count == before + 2)
+            #expect(meter.isVisible)
+            // The text scrolling moves the gap: measured in full again, and followed.
+            let still = chromiumCharacterRects(h.client, lead: 2)
+            h.client.characterRect = { index in still(index).offsetBy(dx: 0, dy: 40) }
+            await sendLine(h, voice, clock, tail: "tell her thursday works but not")
+            #expect(h.client.attributesIndexes.count == before + 2 + 2 + 6)
+            #expect(meter.shown.last?.rect.minY == 574 && meter.isVisible)
+            #expect(h.client.firstRectRanges.isEmpty)
+
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            #expect(!meter.isVisible)
+            // The scoreboard line: this app got the dots.
+            let report = try #require(h.meterReports().last)
+            #expect(report.app == "com.google.Chrome" && report.outcome == .drawn && report.chromium)
+            #expect(report.lines == 6 && report.drawnLines == 6)
+            #expect(report.lead == 2 && report.figureWidth == 15 && report.lineHeight == 30)
+            #expect(InstructedReplyEvent(kind: .meter, meter: report).isValid)
+            #expect(Set(meter.owners).count == 1)
+        }
+    }
+
+    @Test("Drawn meter on a Chromium host: nothing is drawn from answers that do not show the gap on this very line (another text, every index alike, a wrapped gap, a place outside the app's windows), and the dots come back when they do")
+    func drawnMeterIsNeverDrawnOnAGuess() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let clock = UptimeBox()
+            let meter = VoiceMeterRecorder()
+            let h = await chromiumHarness(voice: voice, clock: clock, meter: meter)
+            let mark = InstructedReplyFeel.voiceMeterRefreshMark
+            let good = chromiumCharacterRects(h.client, lead: 1)
+            // The host still answers for the text it showed before (as
+            // measured on a real one): no figure steps, no end mark.
+            let stale: [CGFloat] = [221.3, 232.3, 238.2, 252.3, 266.2, 272.3]
+            h.client.characterRect = { index in
+                index < stale.count ? NSRect(x: stale[index], y: 534, width: 1, height: 30) : .zero
+            }
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            #expect(meter.shown.isEmpty)
+            // Until the meter has its place every line differs by the
+            // invisible mark, so a real host catches up; five such lines
+            // inside the first second cost nothing.
+            for step in 1...5 {
+                await sendLine(h, voice, clock, tail: "word \(step)", mark: step % 2 == 1)
+            }
+            #expect(meter.shown.isEmpty && !h.stages.stages.contains("meter-text"))
+
+            // It catches up: drawn, and the mark is gone from then on.
+            h.client.characterRect = good
+            await sendLine(h, voice, clock, tail: "tell her", mark: false)
+            #expect(meter.isVisible && h.stages.stages.contains("meter-drawn"))
+            // Placed: the mark now comes and goes only every few lines.
+            var texts: [String] = []
+            for step in 1...6 {
+                await sendLine(h, voice, clock, tail: "tell her \(step)")
+                texts.append(h.client.markedText)
+            }
+            let withMark = texts.filter { $0.hasSuffix(InstructedReplyFeel.voiceMeterRefreshMark) }.count
+            #expect(withMark >= 1 && withMark <= 5 && meter.isVisible)
+            await sendLine(h, voice, clock, tail: "tell her thursday")
+            await sendLine(h, voice, clock, tail: "tell her thursday works")
+            #expect(meter.isVisible)
+
+            // Every index answered alike (the caret): the old measurement
+            // is not trusted, and nothing is drawn over the pencil.
+            let shown = meter.shown.count
+            h.client.characterRect = { _ in NSRect(x: 216, y: 534, width: 1, height: 30) }
+            await sendLine(h, voice, clock, tail: "tell her thursday works but")
+            #expect(!meter.isVisible && meter.shown.count == shown)
+            // The gap wrapped onto two lines.
+            h.client.characterRect = { index in
+                var answer = good(index)
+                if index >= 2 { answer.origin.y -= 30 }
+                return answer
+            }
+            await sendLine(h, voice, clock, tail: "tell her thursday works but not")
+            #expect(!meter.isVisible && meter.shown.count == shown)
+            // A place outside every window of the app.
+            h.client.characterRect = good
+            h.controller.voiceMeterWindowsForTesting = { _ in [NSRect(x: 600, y: 0, width: 600, height: 700)] }
+            await sendLine(h, voice, clock, tail: "tell her thursday works but not before")
+            #expect(!meter.isVisible && meter.shown.count == shown)
+            #expect(!h.stages.stages.contains("meter-text"))
+            // Inside one: back at once.
+            h.controller.voiceMeterWindowsForTesting = { bundle in
+                bundle == "com.google.Chrome" ? [NSRect(x: 100, y: 300, width: 900, height: 400)] : []
+            }
+            await sendLine(h, voice, clock, tail: "tell her thursday works but not before two")
+            #expect(meter.isVisible && meter.shown.count == shown + 1)
+            #expect(h.client.firstRectRanges.isEmpty)
+            #expect(h.controller.handle(escapeKey, client: h.client))
+        }
+    }
+
+    @Test("Drawn meter on a host that counts characters from the start of the whole field: the first way of asking shows no gap, the other does, and it is asked first from then on")
+    func drawnMeterOnAHostThatCountsFromTheFieldStart() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let clock = UptimeBox()
+            let meter = VoiceMeterRecorder()
+            let h = await chromiumHarness(voice: voice, clock: clock, meter: meter)
+            h.client.characterRect = chromiumCharacterRects(h.client, lead: 0, fromFieldStart: true)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            let start = h.client.markedRange().location
+            #expect(start > 6)
+            #expect(Array(h.client.attributesIndexes.suffix(12)) == Array(0..<6) + Array(start..<start + 6))
+            let first = try #require(meter.shown.last?.rect)
+            #expect(abs(first.minX - 219.6) < 0.001 && abs(first.maxX - 276) < 0.001)
+            // Asked the way that worked, first.
+            await sendLine(h, voice, clock, tail: "tell her")
+            #expect(Array(h.client.attributesIndexes.suffix(6)) == Array(start..<start + 6))
+            await sendLine(h, voice, clock, tail: "tell her thursday")
+            #expect(Array(h.client.attributesIndexes.suffix(2)) == [start, start + 1])
+            #expect(meter.isVisible && meter.shown.count == 3)
+            #expect(h.client.firstRectRanges.isEmpty)
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            #expect(h.meterReports().last?.outcome == .drawn)
+        }
+    }
+
+    @Test("Drawn meter on a Chromium host that gives no place: nothing is drawn on a guess, the text meter takes over after four lines and a second, and the host is still never asked for a range")
+    func drawnMeterOnASilentChromiumHost() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let clock = UptimeBox()
+            let meter = VoiceMeterRecorder()
+            let h = await chromiumHarness(voice: voice, clock: clock, meter: meter)
+            let gap = InstructedReplyFeel.voiceMeterGapText
+
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            #expect(h.controller.isVoiceListeningForTesting)
+            #expect(meter.shown.isEmpty)
+            _ = await voice.waitForListen()
+            readoptVoice()
+            for step in 1...3 {
+                #expect(!h.stages.stages.contains("meter-text"))
+                await sendLine(h, voice, clock, tail: "word \(step)", mark: step % 2 == 1, step: 0.4)
+            }
+            #expect(h.stages.stages.contains("meter-text"))
+            clock.now += 0.03
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            voice.send(.listening(tail: "tell her thursday", elapsedMilliseconds: 1_500, levels: [8]))
+            await eventually("text meter") { h.client.markedText.hasPrefix(" tell her thursday") }
+            readoptVoice()
+            #expect(!h.client.markedText.contains(gap))
+            #expect(!h.client.markedText.contains(InstructedReplyFeel.voiceMeterRefreshMark))
+            #expect(meter.shown.isEmpty)
+            #expect(h.client.firstRectRanges.isEmpty)
+            // The scoreboard line: this app got the text meter.
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            let report = try #require(h.meterReports().last)
+            #expect(report.app == "com.google.Chrome" && report.outcome == .text && report.chromium)
+            #expect(report.lines == 4 && report.drawnLines == 0 && report.lead == nil)
+        }
+    }
+
+    @Test("Drawn meter on a native host: a rectangle for some other stretch of text, or one far wider than the gap, is not a place; a session that ends before any place reports neither meter")
+    func drawnMeterOnANativeHostChecksTheAnswer() async throws {
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let clock = UptimeBox()
+            let meter = VoiceMeterRecorder()
+            let h = await holdHarness("Hey Maya, @@", recorder: InstructedCallRecorder(), voice: voice)
+            h.controller.voiceUptimeForTesting = { clock.now }
+            h.controller.voiceMeterPresenterForTesting = meter
+            h.controller.voiceMeterScreensForTesting = [NSRect(x: 0, y: 0, width: 1_280, height: 800)]
+            let gap = InstructedReplyFeel.voiceMeterGapText
+            // The host answers for the whole marked line.
+            h.client.firstRectResult = NSRect(x: 300, y: 400, width: 48, height: 20)
+            h.client.firstRectActualRange = NSRange(location: 0, length: 40)
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            #expect(meter.shown.isEmpty)
+            // No refresh mark on a native host.
+            #expect(h.client.markedText == gap + " listening…")
+            // A rectangle as wide as the line.
+            h.client.firstRectActualRange = nil
+            h.client.firstRectResult = NSRect(x: 300, y: 400, width: 260, height: 20)
+            await sendLine(h, voice, clock, tail: "tell her")
+            #expect(meter.shown.isEmpty)
+            // The gap itself.
+            h.client.firstRectResult = NSRect(x: 300, y: 400, width: 48, height: 20)
+            h.client.firstRectActualRange = NSRange(location: h.client.markedRange().location, length: (gap as NSString).length)
+            await sendLine(h, voice, clock, tail: "tell her thursday")
+            #expect(meter.isVisible)
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            let report = try #require(h.meterReports().last)
+            #expect(report.outcome == .drawn && !report.chromium && report.lines == 3 && report.drawnLines == 1)
+            #expect(report.lead == nil && report.figureWidth == 12 && report.lineHeight == 20)
+        }
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let meter = VoiceMeterRecorder()
+            let h = await holdHarness("Hey Maya, @@", recorder: InstructedCallRecorder(), voice: voice)
+            h.controller.voiceMeterPresenterForTesting = meter
+            h.controller.voiceMeterScreensForTesting = [NSRect(x: 0, y: 0, width: 1_280, height: 800)]
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            #expect(h.controller.handle(escapeKey, client: h.client))
+            let report = try #require(h.meterReports().last)
+            #expect(report.outcome == .unplaced && report.lines == 1 && report.drawnLines == 0)
+        }
+        // The line the gap is on is the answer that stands where the gap
+        // starts, whichever way the host counts; answers that are all
+        // somewhere else leave the gap empty.
+        try await withVoice {
+            let voice = VoiceListenGate()
+            let clock = UptimeBox()
+            let meter = VoiceMeterRecorder()
+            let h = await holdHarness("Hey Maya, @@", recorder: InstructedCallRecorder(), voice: voice)
+            h.controller.voiceUptimeForTesting = { clock.now }
+            h.controller.voiceMeterPresenterForTesting = meter
+            h.controller.voiceMeterScreensForTesting = [NSRect(x: 0, y: 0, width: 1_280, height: 800)]
+            h.client.firstRectResult = NSRect(x: 300, y: 380, width: 48, height: 18)
+            let elsewhere = NSRect(x: 80, y: 600, width: 1, height: 22)
+            h.client.characterRect = { index in
+                index == h.client.markedRange().location ? NSRect(x: 300, y: 420, width: 1, height: 22) : elsewhere
+            }
+            #expect(h.controller.handle(spaceEvent(.keyDown), client: h.client))
+            #expect(h.controller.handle(spaceEvent(.keyDown, isARepeat: true), client: h.client))
+            _ = await voice.waitForListen()
+            readoptVoice()
+            let placed = try #require(meter.shown.last?.rect)
+            #expect(placed.minY == 420 && placed.height == 22 && abs(placed.minX - 302.64) < 0.001)
+            let start = h.client.markedRange().location
+            #expect(Array(h.client.attributesIndexes.suffix(2)) == [0, start])
+            // Asked the way that worked, first.
+            await sendLine(h, voice, clock, tail: "tell her")
+            #expect(h.client.attributesIndexes.last == start && meter.shown.count == 2)
+            h.client.characterRect = { _ in elsewhere }
+            await sendLine(h, voice, clock, tail: "tell her thursday")
+            #expect(!meter.isVisible && meter.shown.count == 2)
+            #expect(h.controller.handle(escapeKey, client: h.client))
+        }
+    }
+
+    @Test("A place for the drawn meter must be a real gap on a screen")
+    func voiceMeterRects() throws {
+        let screens = [NSRect(x: 0, y: 0, width: 1_280, height: 800)]
+        func answers(_ xs: [CGFloat], y: CGFloat = 534) -> [NSRect] {
+            xs.map { NSRect(x: $0, y: y, width: 1, height: 30) }
+        }
+        // A Chromium text box answers with each character's far edge: four
+        // figure spaces 15 wide from 216, the end mark (no width), a space.
+        let farEdge = answers([231, 246, 261, 276, 276, 283])
+        let measured = try #require(GhostInputController.voiceMeterCalibration(answers: farEdge, figures: 4))
+        #expect(measured == .init(figureWidth: 15, lead: 1))
+        // The place is the whole gap, just clear of the caret at its left
+        // edge, so the dots end before the space and the first word.
+        let placed = try #require(GhostInputController.voiceMeterRect(firstAnswer: farEdge[0], calibration: measured, figures: 4, screens: screens))
+        #expect(abs(placed.minX - 219.6) < 0.001 && placed.minY == 534)
+        #expect(abs(placed.maxX - 276) < 0.001 && placed.height == 30)
+        // A host that answers with the near edge, or two characters ahead,
+        // is measured as that and lands on the same place.
+        let nearEdge = answers([216, 231, 246, 261, 276, 276])
+        let near = try #require(GhostInputController.voiceMeterCalibration(answers: nearEdge, figures: 4))
+        #expect(near == .init(figureWidth: 15, lead: 0))
+        #expect(GhostInputController.voiceMeterRect(firstAnswer: nearEdge[0], calibration: near, figures: 4, screens: screens) == placed)
+        let twoAhead = answers([246, 261, 276, 276, 283, 295])
+        let far = try #require(GhostInputController.voiceMeterCalibration(answers: twoAhead, figures: 4))
+        #expect(far == .init(figureWidth: 15, lead: 2))
+        #expect(GhostInputController.voiceMeterRect(firstAnswer: twoAhead[0], calibration: far, figures: 4, screens: screens) == placed)
+        // A fixed-width font (every character 15 wide) measures the same:
+        // the end mark has no width in any font.
+        #expect(GhostInputController.voiceMeterCalibration(answers: answers([231, 246, 261, 276, 276, 291]), figures: 4) == measured)
+        #expect(GhostInputController.voiceMeterCalibration(answers: answers([216, 231, 246, 261, 276, 276]), figures: 4) == near)
+        // An editor that answers for the gap's first character with where
+        // the caret was a while ago (as a real one did): the rest still
+        // shows the gap, and it is placed from the second answer.
+        let staleCaret = [NSRect(x: 451, y: 687, width: 1, height: 30)] + answers([822, 838, 854, 870, 870, 876], y: 718).dropFirst(0)
+        let skipped = try #require(GhostInputController.voiceMeterCalibration(answers: Array(staleCaret.prefix(6)), figures: 4))
+        #expect(skipped == .init(figureWidth: 16, lead: 1, anchor: 1))
+        let skippedPlace = try #require(GhostInputController.voiceMeterRect(firstAnswer: staleCaret[1], calibration: skipped, figures: 4, screens: screens))
+        #expect(abs(skippedPlace.minX - 809.6) < 0.001 && abs(skippedPlace.maxX - 870) < 0.001 && skippedPlace.minY == 718)
+        // Hosts answer in whole points: figure spaces 7.7 wide land 8, 7, 8
+        // apart, and the width is their average.
+        let rounded = try #require(GhostInputController.voiceMeterCalibration(answers: answers([224, 231, 239, 247, 247, 251]), figures: 4))
+        #expect(rounded.lead == 1 && abs(rounded.figureWidth - 23.0 / 3) < 0.001)
+        // Not the gap: another text (as a real host answered before it
+        // caught up), three ahead, every step alike, an odd step that is
+        // not the end mark, another line, out of order, too few.
+        var wrapped = farEdge
+        wrapped[3] = NSRect(x: 276, y: 500, width: 1, height: 30)
+        let notTheGap: [[NSRect]] = [
+            answers([221.3, 232.3, 238.2, 252.3, 266.2, 272.3]),
+            answers([261, 276, 276, 283, 295, 307]),
+            answers([231, 246, 261, 276, 291, 306]),
+            answers([231, 246, 261, 276, 283, 295]),
+            wrapped,
+            answers([231, 246, 240, 276, 276, 283]),
+            answers([231, 231, 231, 231, 231, 231]),
+            answers([231, 600, 615, 630, 645, 650]),
+            Array(farEdge.prefix(5)),
+            Array(repeating: .zero, count: 6),
+        ]
+        for (index, wrong) in notTheGap.enumerated() {
+            #expect(GhostInputController.voiceMeterCalibration(answers: wrong, figures: 4) == nil, "case \(index)")
+        }
+        // Once measured, two answers confirm it: same place, one figure apart.
+        #expect(GhostInputController.voiceMeterStillStands(first: farEdge[0], second: farEdge[1], settledFirst: farEdge[0], calibration: measured))
+        #expect(!GhostInputController.voiceMeterStillStands(first: farEdge[0], second: farEdge[0], settledFirst: farEdge[0], calibration: measured))
+        #expect(!GhostInputController.voiceMeterStillStands(first: farEdge[0].offsetBy(dx: 0, dy: 20), second: farEdge[1].offsetBy(dx: 0, dy: 20), settledFirst: farEdge[0], calibration: measured))
+        #expect(!GhostInputController.voiceMeterStillStands(first: farEdge[0], second: wrapped[3], settledFirst: farEdge[0], calibration: measured))
+        #expect(GhostInputController.voiceMeterRect(firstAnswer: .zero, calibration: measured, figures: 4, screens: screens) == nil)
+        #expect(GhostInputController.voiceMeterRect(firstAnswer: NSRect(x: 0, y: 368_663, width: 0, height: 1), calibration: measured, figures: 4, screens: screens) == nil)
+        #expect(GhostInputController.voiceMeterRect(firstAnswer: NSRect(x: 9_000, y: 534, width: 1, height: 30), calibration: measured, figures: 4, screens: screens) == nil)
+        #expect(GhostInputController.voiceMeterRect(firstAnswer: NSRect(x: 216, y: 534, width: 300, height: 30), calibration: measured, figures: 4, screens: screens) == nil)
+        // A native host's line for the gap is the answer standing where the gap starts.
+        let gapRect = NSRect(x: 300, y: 380, width: 48, height: 18)
+        #expect(GhostInputController.voiceMeterLine(NSRect(x: 300, y: 400, width: 1, height: 20), startsWith: gapRect, figures: 4))
+        #expect(GhostInputController.voiceMeterLine(NSRect(x: 310, y: 400, width: 1, height: 20), startsWith: gapRect, figures: 4))
+        #expect(!GhostInputController.voiceMeterLine(NSRect(x: 80, y: 520, width: 1, height: 20), startsWith: gapRect, figures: 4))
+        #expect(!GhostInputController.voiceMeterLine(.zero, startsWith: gapRect, figures: 4))
+        // A native host is believed only for the range it was asked about.
+        let asked = NSRange(location: 12, length: 5)
+        #expect(GhostInputController.voiceMeterAnswerCovers(asked, actual: asked))
+        #expect(GhostInputController.voiceMeterAnswerCovers(asked, actual: NSRange(location: NSNotFound, length: 0)))
+        #expect(!GhostInputController.voiceMeterAnswerCovers(asked, actual: NSRange(location: 12, length: 40)))
+        #expect(!GhostInputController.voiceMeterAnswerCovers(asked, actual: NSRange(location: 0, length: 5)))
+        // Only inside a window of the app being typed in.
+        let windows = [NSRect(x: 100, y: 300, width: 900, height: 400)]
+        #expect(GhostInputController.voiceMeterRect(placed, isInsideOneOf: windows))
+        #expect(!GhostInputController.voiceMeterRect(placed, isInsideOneOf: [NSRect(x: 240, y: 300, width: 900, height: 400)]))
+        #expect(!GhostInputController.voiceMeterRect(placed, isInsideOneOf: []))
+        // A gap cut short, far wider than a gap, or hanging off the screen's edge, is no place for the dots.
+        #expect(!GhostInputController.isUsableVoiceMeterRect(NSRect(x: 300, y: 400, width: 10, height: 20), screens: screens))
+        // A font whose figure space is a sliver (as a real rich-text view's was): no room for dots.
+        #expect(!GhostInputController.isUsableVoiceMeterRect(NSRect(x: 154.5, y: 758, width: 13.3, height: 14), screens: screens))
+        #expect(!GhostInputController.isUsableVoiceMeterRect(NSRect(x: 300, y: 400, width: 70, height: 20), screens: screens))
+        #expect(!GhostInputController.isUsableVoiceMeterRect(NSRect(x: 1_260, y: 400, width: 48, height: 20), screens: screens))
+        // Dots are never left behind: a meter nobody re-placed takes itself down,
+        // and a session that ends late cannot take down a newer session's meter.
+        #expect(!VoiceMeterOverlay.isStale(lastShown: 100, now: 100 + VoiceMeterOverlay.staleSeconds))
+        #expect(VoiceMeterOverlay.isStale(lastShown: 100, now: 100.1 + VoiceMeterOverlay.staleSeconds))
+        #expect(VoiceMeterOverlay.isStale(lastShown: 100, now: 50))
+        #expect(VoiceMeterOverlay.mayHide(shownFor: "a", askedBy: "a") && VoiceMeterOverlay.mayHide(shownFor: nil, askedBy: "a"))
+        #expect(!VoiceMeterOverlay.mayHide(shownFor: "b", askedBy: "a"))
+        #expect(GhostInputController.isUsableVoiceMeterRect(NSRect(x: 300, y: 400, width: 48, height: 20), screens: screens))
+        #expect(!GhostInputController.isUsableVoiceMeterRect(.zero, screens: screens))
+        #expect(!GhostInputController.isUsableVoiceMeterRect(NSRect(x: 300, y: 400, width: 1, height: 20), screens: screens))
+        #expect(!GhostInputController.isUsableVoiceMeterRect(NSRect(x: 300, y: 400, width: 48, height: 2), screens: screens))
+        #expect(!GhostInputController.isUsableVoiceMeterRect(NSRect(x: 5_000, y: 400, width: 48, height: 20), screens: screens))
+        #expect(!GhostInputController.isUsableVoiceMeterRect(NSRect(x: 300, y: 400, width: 900, height: 20), screens: screens))
+        #expect(!GhostInputController.isUsableVoiceMeterRect(NSRect(x: CGFloat.nan, y: 400, width: 48, height: 20), screens: screens))
     }
 
     @Test("Talk to @@: letting go sends the moment the repeat gap ends, without waiting for the app's next listening line")

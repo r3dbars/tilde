@@ -140,6 +140,10 @@ struct CloudPauseRequest: Equatable, Sendable {
     /// request was scrubbed. The prompt builder, output check, read-ahead
     /// cache, and Reply Lab all follow it so they agree with what was sent.
     let richContext: Bool
+    /// `.instructedReply` only: this is the one automatic retry after the
+    /// fact check rejected the first reply, so the prompt adds a fixed line
+    /// asking for the writer's own names, numbers, and dates only.
+    let retriesAfterUnsupportedFact: Bool
 
     init(
         kind: GhostBrainRequestKind,
@@ -152,8 +156,10 @@ struct CloudPauseRequest: Equatable, Sendable {
         instruction: String? = nil,
         refineText: String? = nil,
         instructionIsSpoken: Bool = false,
-        richContext: Bool = false
+        richContext: Bool = false,
+        retriesAfterUnsupportedFact: Bool = false
     ) {
+        self.retriesAfterUnsupportedFact = retriesAfterUnsupportedFact
         self.refineText = refineText
         self.instructionIsSpoken = instructionIsSpoken
         self.kind = kind
@@ -170,6 +176,24 @@ struct CloudPauseRequest: Equatable, Sendable {
     /// The scrub configuration this request was built with.
     var scrubConfig: SecretRules.ScrubConfig {
         CloudPausePromptBuilder.scrubConfig(richContext: richContext)
+    }
+
+    /// The same request as the retry after a fact-check rejection.
+    func retryingAfterUnsupportedFact() -> CloudPauseRequest {
+        CloudPauseRequest(
+            kind: kind,
+            scrubbedContext: scrubbedContext,
+            register: register,
+            scrubbedScene: scrubbedScene,
+            appBundleIdentifier: appBundleIdentifier,
+            fieldSessionIdentifier: fieldSessionIdentifier,
+            windowTitleDigest: windowTitleDigest,
+            instruction: instruction,
+            refineText: refineText,
+            instructionIsSpoken: instructionIsSpoken,
+            richContext: richContext,
+            retriesAfterUnsupportedFact: true
+        )
     }
 }
 
@@ -2285,11 +2309,16 @@ final class GhostBrainServerHost: @unchecked Sendable {
         var evaluation = evaluate(rawCandidate, snippets: providerResponse?.groundingSnippets ?? [])
         if evaluation.served == nil {
             // One version only, so no second take can stand in for a
-            // rejected one: ask once more before giving up.
+            // rejected one: ask once more before giving up. Asking the
+            // same way tends to get the same reply, so after a fact-check
+            // rejection the retry says what to hold to.
             timing.set("retries", count: 1)
+            let retryRequest = evaluation.rejection?.skip == .unsupportedFact
+                ? cloudRequest.retryingAfterUnsupportedFact()
+                : cloudRequest
             let retry = await InstructedReplyTimingTrace.$current.withValue(timing) {
                 await CloudPauseAttemptSink.$current.withValue(attemptSink) {
-                    await cloudPauseProvider(cloudRequest)
+                    await cloudPauseProvider(retryRequest)
                 }
             }
             guard !Task.isCancelled else {
@@ -2733,6 +2762,26 @@ final class GhostBrainServerHost: @unchecked Sendable {
     /// while Cloud Pause is on and drops it otherwise. Writes nothing to
     /// disk; the only diagnostic is fixed tokens. Always answers `.recorded`.
     func recordInstructedReplyEvent(_ event: InstructedReplyEvent) -> GhostBrainResponse {
+        if event.kind == .meter {
+            // The drawn voice meter's per-app scoreboard: which apps got
+            // the dots, which fell back to the text meter, and what the
+            // keyboard measured there. A bundle identifier, fixed tokens,
+            // and whole numbers only; never shown in the menu bar.
+            if isCloudPauseEnabled, let meter = event.meter {
+                var metadata = [
+                    "app": meter.app,
+                    "outcome": meter.outcome.rawValue,
+                    "chromium": String(meter.chromium),
+                    "lines": String(meter.lines),
+                    "drawnLines": String(meter.drawnLines),
+                ]
+                if let lead = meter.lead { metadata["lead"] = String(lead) }
+                if let figureWidth = meter.figureWidth { metadata["figureWidth"] = String(figureWidth) }
+                if let lineHeight = meter.lineHeight { metadata["lineHeight"] = String(lineHeight) }
+                diagnostics.record("voice-meter", metadata: metadata)
+            }
+            return stampedAvailability(.recorded)
+        }
         if isCloudPauseEnabled, event.kind == .landed,
            let firstVisible = event.firstVisibleMilliseconds, let landed = event.landedMilliseconds {
             // The `@@` speed scoreboard: what the writer waited, by stage.

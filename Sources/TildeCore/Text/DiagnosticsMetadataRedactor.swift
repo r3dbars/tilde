@@ -32,6 +32,9 @@ public enum DiagnosticsMetadataRedactor {
         // the register scaffold or scene prefix was prefilled into the helper's
         // slot. No text.
         "warmed", "failed", "scaffold", "scene",
+        // `voice-meter`'s outcome: the dots were drawn, the text meter
+        // stood in, or the session ended before either showed.
+        "drawn", "text", "unplaced",
         // `SensitiveScenePolicy`'s suppression reason, logged by the
         // `suggestion-suppressed` diagnostic (`GhostBrainServerHost`) —
         // count-only, never the matched category or any scene text.
@@ -173,7 +176,14 @@ public enum DiagnosticsMetadataRedactor {
              "livePassAverageMilliseconds", "finalPassMilliseconds", "windows", "audioMilliseconds",
              // How many live passes ran because the writer went quiet, and
              // the last pass's Parakeet stages.
-             "endpointPasses", "preprocessorMilliseconds", "encoderMilliseconds", "decodeMilliseconds":
+             "endpointPasses", "preprocessorMilliseconds", "encoderMilliseconds", "decodeMilliseconds",
+             // `voice-meter`: the drawn meter's per-app scoreboard. Line
+             // counts, how far ahead the host answers, and two sizes in
+             // whole points. Never a position on screen.
+             "lines", "drawnLines", "lead", "figureWidth", "lineHeight",
+             // `voice-timing`: the loudest moment of the listen, as whole
+             // decibels below full scale. A number, never audio.
+             "peakBelowFullDecibels":
             safe = matches(value, #"^(?:[0-9]+(?:\.[0-9]+)?|none|unknown)$"#)
         case "willRestart", "firstInstall", "lora",
              // `voice-instruction` refusals: which gate was off.
@@ -188,6 +198,8 @@ public enum DiagnosticsMetadataRedactor {
              // `voice-transcribe-timing`: whether letting go reused the
              // last live read instead of a final pass.
              "finalPassReused",
+             // `voice-meter`: the host family.
+             "chromium",
              // `llama-completion-timing`: whether the stream was cut once the
              // display cap had settled the visible text. A bare flag, no text.
              "stoppedAtCap",

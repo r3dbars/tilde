@@ -112,7 +112,9 @@ safer, or simpler.
     single message, a reply carries no alternate take, and there is no flip.
     Should a model still write several versions, the first that passes every
     filter is served. When the filters reject a reply, the app asks the model
-    once more before showing the note. A different result comes from asking
+    once more before showing the note; after a fact-check rejection that
+    retry adds one fixed line asking for only the names, numbers, dates,
+    and times the writer gave (nothing from the rejected reply is sent). A different result comes from asking
     again. Typing `@@ <instruction>` right after a fresh, unedited
     reply rewrites that reply: `refineText` is scrubbed like the instruction
     and counts as grounding, and the reply plus command are replaced in one
@@ -160,18 +162,82 @@ safer, or simpler.
       quiet the open window is read once more, and letting go reuses that
       read instead of a final pass when nothing louder than 26 dB below the
       loudest frame came after it (quieter speech counts as silence).
-    - The keyboard marks a live line after the untouched `@@`: a five-bar
-      level meter (block elements ▁–█, the voice's five speech bands from
-      one small on-device FFT mirrored out from the middle bar, height from
-      loudness: the room sits at the baseline and ordinary speech reaches
-      the top; each bar warms with its height from teal through sky,
-      indigo, and pink to rose, all `FeelPalette` roles; bars rise gently
-      and fall back slowly; 20 frames a second; a
-      small bump drifts along the baseline while quiet; numbers only on the
-      wire, never text or audio), everything heard so far (live lines carry
-      the whole transcript up to 6,000 UTF-8 bytes, then its newest words;
-      the marked line grows and wraps with the field), and (hands-free
-      only) `⏎`.
+    - The keyboard marks a live line after the untouched `@@`: the voice
+      meter, everything heard so far (live lines carry the whole transcript
+      up to 6,000 UTF-8 bytes, then its newest words; the marked line grows
+      and wraps with the field), and (hands-free only) `⏎`.
+    - **The meter is drawn (owner decision, 2026-11-29):** a small dot
+      matrix (15 by 7; one calm row of dots while quiet, opening up and
+      down with the voice and scrolling right to left, 60 frames a second)
+      painted by the keyboard in its own click-through window over a gap
+      the line reserves right after the pencil, before the words: four
+      figure spaces and then an invisible end mark (a word joiner, which
+      has no width in any font). That window shows only while the writer
+      talks, takes no input, and holds nothing but loudness numbers.
+    - **Where the gap is (measured, never assumed).** Native hosts are
+      asked for the gap's rectangle, believed only for the range asked
+      about, and for the line it is on (the answer that stands where the
+      gap starts). Chromium and Electron hosts are asked only where
+      single characters are, never for a range (that cancels the marked
+      line, and the held Space is then typed into the box). Characters
+      are counted from the start of the marked line, not of the field
+      (the other way is tried when the first shows no gap, and the one
+      that worked is asked first). Their answers must show the gap's own
+      shape on one line: equal figure-space steps, then the end mark's
+      empty step. Where that empty step falls says how far ahead the host
+      answers; a first answer that is no use (some editors answer for the
+      caret's character with an old caret position) is skipped. Once two
+      lines agree, a line asks only two questions to confirm it, and
+      measures in full again when anything moved.
+    - **Chromium answers one text change late**, so a line that does not
+      change keeps old positions. Until the meter has its place every
+      listening line differs from the last by one invisible mark at its
+      end, and every third line after that, so the place is found within
+      about 0.15 s of starting and follows a page that moves under a
+      silent writer.
+    - **Nothing is drawn on a guess.** The dots show only where this very
+      line's answers confirm the gap and the place is sound: between 1.2
+      and 3.2 line heights wide (a font whose figure space is a sliver has
+      no room for dots), wholly on one screen, and inside an on-screen
+      window of the app being typed in (window sizes and owners only, no
+      titles or contents; no permission needed). A line without such a
+      place shows an empty gap. Four such lines in a row, and at least a
+      second since the session first looked, give that session the text
+      meter. The window takes itself down when it has not been re-placed
+      for 2.5 seconds, and only the session that put it up can take it
+      down, so dots are never left behind or removed by a stale session.
+      With nothing heard, letting go keeps the listening line as it is
+      until the transcript arrives (never a bare, invisible gap).
+    - The keyboard cannot see the page it draws over, so every dot is a
+      disc in the accent indigo (`#6366F1`, the tone that reads on white
+      and on black alike); in dark mode loud dots add a white center and
+      a soft halo, in light mode they deepen slightly.
+    - **Per-app scoreboard:** each listening session that tried to draw
+      the meter logs one `voice-meter` diagnostics line: the app's bundle
+      identifier, `drawn`, `text` or `unplaced`, whether the host is
+      Chromium, lines looked for and lines placed, how far ahead the host
+      answers, and two sizes in whole points (figure space and line
+      height). Never text, never a position on screen, and nothing while
+      Cloud Pause is off.
+    - **A quiet room is not speech.** A speech model handed near-silence
+      makes up small talk. Words reach the listening line, anything
+      written ahead, and the sent instruction only once the microphone
+      has heard three buffers in a row at a speaking level (-45 dB below
+      full scale or louder), or the transcript is six words or more (so a
+      very soft voice is never thrown away); otherwise the listen ends as
+      no speech. `voice-timing` also logs the loudest moment as whole
+      decibels below full scale (a number, never audio).
+    - Letting go, Return, a listening line, and the let-go timer all fail
+      closed under Secure Input: nothing is marked, asked, or sent.
+    - The text meter (the fallback) is one block standing after the words
+      heard so far (block elements ▁–█, as tall as the loudest of the
+      voice's five speech bands from one small on-device FFT; it rises
+      gently and falls back slowly, 20 frames a second). Hosts draw marked
+      text in their own color, so it carries no color of its own.
+    - Each listening line carries six levels, 0–8: the five smoothed
+      speech bands, then the moment's own loudness measured against the
+      loudest recent syllable (`VoiceLoudnessScale`), which is what the
+      drawn meter follows. Numbers only on the wire, never text or audio.
       Letting go of Space or Return sends, Escape cancels, and any other
       key, a click, focus loss, or Secure Input cancels and drops
       everything heard. Excluded apps and Secure Input fail closed.
@@ -217,9 +283,10 @@ safer, or simpler.
     icon is a pencil too. The armed hint keeps its wording. While writing,
     the line shows only the real step ("reading the thread", "checking your
     notes", "writing") with a highlight sweeping across it, and an ellipsis
-    before any step is known. While listening, three small lines bounce
-    with the voice (one color; the app still sends one level per speech
-    band). The declined note reads "I need a bit more to go on". A typed
+    before any step is known. While listening, a drawn dot matrix right
+    after the pencil moves with the voice (owner decision, 2026-11-29,
+    replacing the three small lines; a one-block text meter is the
+    fallback where a host gives no place to draw). The declined note reads "I need a bit more to go on". A typed
     `@@` is still parsed as a marker, as an unadvertised fallback for hosts
     where Space cannot summon; there is no other mid-message trigger.
   - **Space in an empty box summons the pencil (owner-approved, 2026-11-29):**
@@ -247,7 +314,10 @@ safer, or simpler.
   - **Fact check sources:** the instructed-reply grounding check counts the
     same scrubbed window title the prompt showed the model (nothing new is
     sent), alongside the instruction, draft, scene, memories, and refine
-    text.
+    text. A number the writer gave in words grounds its digits ("a hundred
+    percent" supports "100", "seven thirty" supports "7:30", "twenty twenty
+    six" supports "2026", "the fifth" supports "5th"); a number the writer
+    never gave stays unsupported.
   - **Rich context (owner opt-in, 2026-11-28):** `CloudPauseSendsRichContext`,
     strictly OFF by default and effective only while Cloud Pause Thinker is
     ON. When ON, every cloud prompt surface (text before cursor, scene and

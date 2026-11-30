@@ -24,7 +24,8 @@ enum FeelMarkedText {
         calm: Bool
     ) -> [NSAttributedString.Key: Any] {
         var attributes = base
-        if let rgb = FeelPalette.inlineRGB(run.role) {
+        let hue = run.hueDegrees.map(FeelPalette.hueRGB)
+        if let rgb = hue ?? FeelPalette.inlineRGB(run.role) {
             attributes[.foregroundColor] = NSColor(
                 srgbRed: CGFloat(rgb.r),
                 green: CGFloat(rgb.g),
@@ -38,7 +39,7 @@ enum FeelMarkedText {
 
         if let style = underlineStyle(run.underline) {
             attributes[.underlineStyle] = style
-            if let role = run.underlineRole, let rgb = FeelPalette.inlineRGB(role) {
+            if let rgb = hue ?? run.underlineRole.flatMap(FeelPalette.inlineRGB) {
                 attributes[.underlineColor] = NSColor(
                     srgbRed: CGFloat(rgb.r),
                     green: CGFloat(rgb.g),

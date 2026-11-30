@@ -216,4 +216,47 @@ struct FactualGroundingPolicyTests {
             mode: .numbersAndNames
         ))
     }
+
+    private func rejects(_ reply: String, saying instruction: String) -> Bool {
+        FactualGroundingPolicy.containsUnsupportedFact(
+            reply, typedContext: "", scene: nil, wordSources: [instruction], mode: .numbersAndNames
+        )
+    }
+
+    @Test("A number said in words grounds the digits a reply writes it with")
+    func spokenNumbersGroundDigits() {
+        #expect(!rejects("The first two lines jump to 100 percent.", saying: "the two first lines are a hundred percent"))
+        #expect(!rejects("Let's meet at 7:30.", saying: "tell her seven thirty works"))
+        #expect(!rejects("See you at 7:05.", saying: "say seven oh five"))
+        #expect(!rejects("I can do 7pm or 7:30pm.", saying: "say I can do seven p.m. or seven thirty pm"))
+        #expect(!rejects("That was back in 2026.", saying: "say that was back in twenty twenty six"))
+        #expect(!rejects("It costs 1,250 a month.", saying: "say it costs one thousand two hundred and fifty a month"))
+        #expect(!rejects("There are 25 of them, and 2,500 more coming.", saying: "say there are twenty-five of them and twenty five hundred more coming"))
+        #expect(!rejects("It ships on the 21st.", saying: "say it ships on the twenty first"))
+        #expect(!rejects("Call me at 555-1212.", saying: "say call me at five five five one two one two"))
+        #expect(!rejects("We need 12 of them.", saying: "say we need a dozen of them"))
+    }
+
+    @Test("A number the writer never said stays unsupported")
+    func unsaidNumbersStayUnsupported() {
+        #expect(rejects("The lines jump to 90 percent.", saying: "the lines are a hundred percent"))
+        #expect(rejects("Let's meet at 8:30.", saying: "tell her seven thirty works"))
+        #expect(rejects("See you at 7pm.", saying: "tell her seven works"))
+        #expect(rejects("It ships on the 22nd.", saying: "say it ships on the twenty first"))
+        #expect(rejects("We need 3 of them.", saying: "say we need a couple of them"))
+        // Number words inside other words are not numbers.
+        #expect(rejects("We have 1 left.", saying: "say someone took the phone"))
+    }
+
+    @Test("Number words read as the numbers a person means")
+    func spokenNumberForms() {
+        #expect(SpokenNumberAnchors.anchors(in: "a hundred percent") == ["100"])
+        #expect(SpokenNumberAnchors.anchors(in: "seven thirty") == ["7", "30", "730"])
+        #expect(SpokenNumberAnchors.anchors(in: "two thousand twenty six") == ["2026", "2", "026"])
+        #expect(SpokenNumberAnchors.anchors(in: "nineteen hundred") == ["1900", "1", "900"])
+        #expect(SpokenNumberAnchors.anchors(in: "the fifth") == ["5", "5th"])
+        #expect(SpokenNumberAnchors.anchors(in: "three point five") == ["3", "5"])
+        #expect(SpokenNumberAnchors.anchors(in: "five hundred thousand").contains("500000"))
+        #expect(SpokenNumberAnchors.anchors(in: "no numbers here").isEmpty)
+    }
 }

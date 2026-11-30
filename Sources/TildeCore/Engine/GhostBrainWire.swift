@@ -534,6 +534,9 @@ public struct InstructedReplyEvent: Codable, Equatable, Sendable {
         /// A reply landed in the field: carries only how long the writer
         /// waited (the speed scoreboard). No text, ever.
         case landed
+        /// A listening session ended: carries only how the drawn voice
+        /// meter fared in that app (`meter`). No text, ever.
+        case meter
     }
 
     public enum Reason: String, Codable, Sendable {
@@ -563,6 +566,8 @@ public struct InstructedReplyEvent: Codable, Equatable, Sendable {
     /// transcript arriving and the reply starting — what the voice step
     /// adds. `landedMilliseconds` already runs from that same release.
     public let voiceMilliseconds: Int?
+    /// `.meter` only (required there): the session's meter report.
+    public let meter: VoiceMeterReport?
 
     public init(
         kind: Kind,
@@ -571,7 +576,8 @@ public struct InstructedReplyEvent: Codable, Equatable, Sendable {
         firstVisibleMilliseconds: Int? = nil,
         landedMilliseconds: Int? = nil,
         spoken: Bool? = nil,
-        voiceMilliseconds: Int? = nil
+        voiceMilliseconds: Int? = nil,
+        meter: VoiceMeterReport? = nil
     ) {
         let clamp: (Int) -> Int = { min(max(0, $0), Self.maximumElapsedMilliseconds) }
         self.kind = kind
@@ -581,6 +587,7 @@ public struct InstructedReplyEvent: Codable, Equatable, Sendable {
         self.landedMilliseconds = landedMilliseconds.map(clamp)
         self.spoken = spoken
         self.voiceMilliseconds = voiceMilliseconds.map(clamp)
+        self.meter = meter
     }
 
     /// The speed scoreboard line for one landed reply.
@@ -605,7 +612,13 @@ public struct InstructedReplyEvent: Codable, Equatable, Sendable {
     public var isValid: Bool {
         let timed = firstVisibleMilliseconds != nil || landedMilliseconds != nil || spoken != nil
             || voiceMilliseconds != nil
+        if kind == .meter {
+            return reason == nil && elapsedMilliseconds == nil && !timed && meter?.isValid == true
+        }
+        guard meter == nil else { return false }
         switch kind {
+        case .meter:
+            return false
         case .sent:
             return reason == nil && elapsedMilliseconds == nil && !timed
         case .landed:
@@ -622,6 +635,77 @@ public struct InstructedReplyEvent: Codable, Equatable, Sendable {
             guard let elapsedMilliseconds else { return true }
             return elapsedMilliseconds >= 0 && elapsedMilliseconds <= Self.maximumElapsedMilliseconds
         }
+    }
+}
+
+/// How the drawn voice meter fared in one listening session, for the
+/// per-app scoreboard in the diagnostics log (`voice-meter`). An app's
+/// bundle identifier, fixed tokens, and whole numbers only: no text, no
+/// audio, no position on screen.
+public struct VoiceMeterReport: Codable, Equatable, Sendable {
+    public enum Outcome: String, Codable, Sendable {
+        /// The dots were drawn for the whole session.
+        case drawn
+        /// The host gave no usable place: the text meter stood in.
+        case text
+        /// The session ended before the host gave a place and before the
+        /// text meter took over: neither was shown.
+        case unplaced
+    }
+
+    public static let maximumLines = 100_000
+    public static let maximumPoints = 400
+
+    /// The app the writer was typing in (its bundle identifier).
+    public let app: String
+    public let outcome: Outcome
+    /// Whether the app is a Chromium or Electron host (asked one
+    /// character at a time) or a native one (asked for the gap).
+    public let chromium: Bool
+    /// Listening lines on which a place for the meter was looked for, and
+    /// on how many of them the host gave one.
+    public let lines: Int
+    public let drawnLines: Int
+    /// Chromium and Electron only: how many characters ahead the host
+    /// answers, as measured.
+    public let lead: Int?
+    /// The last placement's figure-space width and line height, in whole
+    /// points.
+    public let figureWidth: Int?
+    public let lineHeight: Int?
+
+    public init(
+        app: String,
+        outcome: Outcome,
+        chromium: Bool,
+        lines: Int,
+        drawnLines: Int,
+        lead: Int? = nil,
+        figureWidth: Int? = nil,
+        lineHeight: Int? = nil
+    ) {
+        self.app = app
+        self.outcome = outcome
+        self.chromium = chromium
+        self.lines = min(max(0, lines), Self.maximumLines)
+        self.drawnLines = min(max(0, drawnLines), self.lines)
+        self.lead = lead
+        self.figureWidth = figureWidth.map { min(max(0, $0), Self.maximumPoints) }
+        self.lineHeight = lineHeight.map { min(max(0, $0), Self.maximumPoints) }
+    }
+
+    /// Wire validity: a plain bundle identifier and numbers in range.
+    public var isValid: Bool {
+        guard app.utf8.count <= 128,
+              app.range(
+                  of: #"[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9-]*)+"#,
+                  options: .regularExpression
+              ) == app.startIndex..<app.endIndex,
+              (0...Self.maximumLines).contains(lines), (0...lines).contains(drawnLines) else { return false }
+        if let lead, !(0...8).contains(lead) { return false }
+        if let figureWidth, !(0...Self.maximumPoints).contains(figureWidth) { return false }
+        if let lineHeight, !(0...Self.maximumPoints).contains(lineHeight) { return false }
+        return true
     }
 }
 

@@ -373,6 +373,8 @@ final class GhostInputController: IMKInputController {
         _ onPartial: @escaping @Sendable (GhostBrainResponse) -> Void
     ) async -> GhostBrainResponse
     var voiceListenForTesting: VoiceListenHandler?
+    /// Test seam: the screens the drawn voice meter may appear on.
+    var voiceMeterScreensForTesting: [NSRect]?
     /// Test seam: observes the voice option's finish request.
     var onVoiceFinishForTesting: ((String) -> Void)?
     /// Test seam: whether Space is physically down, instead of asking the
@@ -469,7 +471,22 @@ final class GhostInputController: IMKInputController {
     /// The one `@@` instructed reply this controller is writing, if any.
     private var instructedReplyJob: InstructedReplyJob?
     /// The `@@` voice option listening after a bare `@@`, if any.
-    private var voiceListening: VoiceListening?
+    private var voiceListening: VoiceListening? {
+        didSet {
+            // The drawn meter never outlives the listening it belongs to.
+            if voiceListening == nil, let ended = oldValue {
+                voiceMeterPresenter?.hide(owner: ended.id)
+                reportVoiceMeter(ended)
+            }
+        }
+    }
+    /// Test seam: stands in for the drawn voice meter's window.
+    var voiceMeterPresenterForTesting: VoiceMeterPresenting?
+    /// The drawn voice meter. Unit tests (which always override the client)
+    /// get none unless they supply one, so they keep the text meter.
+    private var voiceMeterPresenter: VoiceMeterPresenting? {
+        voiceMeterPresenterForTesting ?? (clientOverrideForTesting == nil ? VoiceMeterOverlay.shared : nil)
+    }
     /// A Space pressed after a bare `@@` with Talk to `@@` on, waiting to
     /// learn whether it is a tap (a space) or a hold (listen).
     private var voiceHoldPending: VoiceHoldPending?
@@ -6778,6 +6795,38 @@ final class GhostInputController: IMKInputController {
         var finishing = false
         /// Set once the host stops reporting the marked line: never re-mark.
         var framesStopped = false
+        /// The meter is drawn by the keyboard over a gap in the line. Off
+        /// when there is no presenter, or once the host has failed to say
+        /// where the gap is: then the line carries the text meter.
+        var drawsMeter = false
+        /// Whether the drawn meter has been placed at least once.
+        var meterPlaced = false
+        /// Consecutive listening lines on which the host gave no usable
+        /// place for the meter.
+        var meterMisses = 0
+        /// Chromium and Electron hosts: the latest measurement of how the
+        /// host answers for the gap, how many lines in a row agreed on it,
+        /// and (once two have) the first answer it was measured at: while
+        /// that answer stands, a line only checks it.
+        var meterCalibration: VoiceMeterCalibration?
+        var meterAgreeingLines = 0
+        var meterSettledFirstAnswer: NSRect?
+        /// Whether this host counts the characters it is asked about from
+        /// the start of the whole field rather than from the start of the
+        /// marked line (see `placeVoiceMeter`).
+        var meterCountsFromFieldStart = false
+        /// Chromium and Electron hosts: whether the next line carries the
+        /// refresh mark (it alternates until the meter is first placed).
+        var meterRefreshMark = false
+        /// When a place for the meter was first looked for.
+        var meterFirstTriedAt: TimeInterval?
+        /// For the per-app scoreboard: whether this session ever tried to
+        /// draw the meter, the lines it looked for a place on, the lines
+        /// the host gave one, and the last place's size.
+        var meterAttempted = false
+        var meterLines = 0
+        var meterDrawnLines = 0
+        var meterLastGap: NSRect?
         var task: Task<Void, Never>?
 
         var host: FeelHost { isCalmHost ? .calm : .native }
@@ -6838,7 +6887,12 @@ final class GhostInputController: IMKInputController {
         let style = ghostStyle(client)
         cachedGhostStyle = nil
         let calm = usesCalmReveal(for: bundle)
-        let first = InstructedReplyFeel.listeningStartFrame(host: calm ? .calm : .native, mode: mode)
+        let drawsMeter = voiceMeterPresenter != nil
+        let first = InstructedReplyFeel.listeningStartFrame(
+            host: calm ? .calm : .native,
+            mode: mode,
+            drawnMeter: drawsMeter
+        )
         let id = UUID().uuidString
         // State first (see `markInstructedReplyHintFrame`): a key IMKit
         // delivers during the synchronous mark must find the session to
@@ -6856,6 +6910,8 @@ final class GhostInputController: IMKInputController {
             pollsSpaceKey: pollsSpaceKey,
             frameText: first.text
         )
+        voiceListening?.drawsMeter = drawsMeter
+        voiceListening?.meterAttempted = drawsMeter
         client.setMarkedText(
             FeelMarkedText.attributedString(first, base: style, calm: calm),
             selectionRange: NSRange(location: 0, length: 0),
@@ -6863,6 +6919,7 @@ final class GhostInputController: IMKInputController {
         )
         // A key during the mark already cancelled it: nothing to start.
         guard voiceListening?.id == id else { return true }
+        placeVoiceMeter(client: client)
         playFeel(first)
         installClickMonitorIfNeeded(bundle: bundle)
         recordInstructedReplyStage(mode == .hold ? "listening-hold" : "listening")
@@ -6934,7 +6991,21 @@ final class GhostInputController: IMKInputController {
             // The host no longer shows the line; never mark a second copy.
             listening.framesStopped = true
             voiceListening = listening
+            voiceMeterPresenter?.hide(owner: listening.id)
             return
+        }
+        // A Chromium host reports where characters are one text change
+        // late: until the meter has its place, every line differs from the
+        // last by one invisible mark, so the host catches up at once.
+        // Once placed, every few lines still differ, so a page that moves
+        // under a silent writer (a message arriving above the box) is
+        // noticed within a moment instead of at the next spoken word.
+        if listening.isCalmHost, listening.drawsMeter {
+            if !listening.meterPlaced || listening.meterLines % Self.voiceMeterRefreshLines == 0 {
+                listening.meterRefreshMark.toggle()
+            }
+        } else {
+            listening.meterRefreshMark = false
         }
         let frame = InstructedReplyFeel.listeningFrame(
             tail: live.tail,
@@ -6942,7 +7013,9 @@ final class GhostInputController: IMKInputController {
             levels: live.levels,
             tick: live.elapsedMilliseconds / VoiceListeningPulse.milliseconds,
             host: listening.host,
-            mode: listening.mode
+            mode: listening.mode,
+            drawnMeter: listening.drawsMeter,
+            refreshMark: listening.meterRefreshMark
         )
         // State first: a key IMKit delivers during the synchronous mark may
         // cancel listening, and a write-back afterwards would resurrect it.
@@ -6953,6 +7026,412 @@ final class GhostInputController: IMKInputController {
             selectionRange: NSRange(location: 0, length: 0),
             replacementRange: Self.unset
         )
+        guard voiceListening?.id == id else { return }
+        placeVoiceMeter(client: client)
+    }
+
+    /// Once the meter is placed on a Chromium or Electron host, how many
+    /// listening lines pass between lines that carry (or drop) the refresh
+    /// mark: about seven times a second.
+    static let voiceMeterRefreshLines = 3
+
+    /// How many listening lines in a row may come back without a usable
+    /// place before the session gives up on the drawn meter.
+    static let voiceMeterMaximumMisses = 4
+    /// How long a session keeps looking for the meter's first place before
+    /// those misses count: a busy host may not have laid the line out yet.
+    static let voiceMeterStartupSeconds: TimeInterval = 1
+
+    /// The narrowest and widest a place for the meter may be, as shares of
+    /// its height. Slimmer is a gap cut short (wrapped onto the next line,
+    /// or clipped) or set in a font whose figure space is a sliver, where
+    /// the dots would be a smudge; wider is not the gap
+    /// (four figure spaces are never this wide) but some longer stretch of
+    /// the line.
+    static let voiceMeterMinimumAspect: CGFloat = 1.2
+    static let voiceMeterMaximumAspect: CGFloat = 3.2
+
+    /// Whether `rect` (screen coordinates) can be a gap in a line of text:
+    /// a real size, shaped like the gap, wholly on one screen. A caret-thin
+    /// or empty rectangle means the host did not say where the gap is.
+    static func isUsableVoiceMeterRect(_ rect: NSRect, screens: [NSRect]) -> Bool {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.height >= 6, rect.height <= 160,
+              rect.width >= max(8, rect.height * voiceMeterMinimumAspect),
+              rect.width <= rect.height * voiceMeterMaximumAspect else { return false }
+        return screens.contains { $0.contains(rect) }
+    }
+
+    /// Whether `rect` lies inside one of `windows` (the on-screen windows
+    /// of the app being typed in). A place outside them is an answer in
+    /// the wrong coordinates, or for a window on another Space.
+    static func voiceMeterRect(_ rect: NSRect, isInsideOneOf windows: [NSRect]) -> Bool {
+        windows.contains { $0.insetBy(dx: -1, dy: -1).contains(rect) }
+    }
+
+    /// The gap's place on screen from a native host's two answers: `first`
+    /// (the rectangle of the gap's characters) says where the gap starts
+    /// and how wide it is; `line` (the line the gap is on) says how high it
+    /// sits, which is the answer hosts keep right for candidate windows. A
+    /// host that gives no line keeps `first` whole.
+    static func voiceMeterRect(first: NSRect, line: NSRect, screens: [NSRect]) -> NSRect {
+        guard line.origin.y.isFinite, line.height >= 6, line.height <= 160,
+              screens.contains(where: { $0.intersects(line.insetBy(dx: -1, dy: 0)) }) else { return first }
+        return NSRect(x: first.minX, y: line.minY, width: first.width, height: line.height)
+    }
+
+    /// Whether `line` (a native host's answer for where the gap's first
+    /// character is: a thin rectangle as high as its line) stands where
+    /// the gap's rectangle `first` starts, give or take one figure space.
+    /// An answer somewhere else on screen is for some other character.
+    static func voiceMeterLine(_ line: NSRect, startsWith first: NSRect, figures: Int) -> Bool {
+        guard line.origin.x.isFinite, line.origin.y.isFinite, line.height >= 6, line.height <= 160,
+              first.width > 0 else { return false }
+        return abs(line.minX - first.minX) <= max(2, first.width / CGFloat(max(1, figures)))
+    }
+
+    /// Whether a native host answered for the range it was asked about. A
+    /// host that says its rectangle covers some other stretch of text has
+    /// not said where the gap is. (A host that leaves the range unset is
+    /// taken at its word.)
+    static func voiceMeterAnswerCovers(_ asked: NSRange, actual: NSRange) -> Bool {
+        actual.location == NSNotFound || actual.length == 0 || actual == asked
+    }
+
+    /// How far past the gap's left edge (where the caret stands) the dots
+    /// start, as a share of the line height: close to the pencil, never on
+    /// top of the caret.
+    static let voiceMeterGapClearance: CGFloat = 0.12
+    /// The furthest ahead a host may answer and still be believed.
+    static let voiceMeterMaximumLead = 2
+
+    /// How a Chromium or Electron host answers when asked where one
+    /// character of the gap is.
+    struct VoiceMeterCalibration: Equatable {
+        /// One figure space's width on screen.
+        var figureWidth: CGFloat
+        /// How many characters past the one asked about the answer is: a
+        /// plain Chromium text box answers with a character's far edge
+        /// (1), other editors differ.
+        var lead: Int
+        /// Which answer the gap is placed from: the first (0), or the
+        /// second (1) where the first is no use. The caret stands on the
+        /// gap's first character, and some editors answer for it with
+        /// wherever the caret was a while ago.
+        var anchor = 0
+
+        /// Whether `other` is the same measurement, give or take the
+        /// whole-point rounding hosts answer in.
+        func agrees(with other: VoiceMeterCalibration) -> Bool {
+            lead == other.lead && anchor == other.anchor && abs(figureWidth - other.figureWidth) <= 0.5
+        }
+    }
+
+    /// The furthest answer the gap may be placed from.
+    static let voiceMeterMaximumAnchor = 1
+
+    /// How close two answers must be to count as one place, in points.
+    private static let voiceMeterSamePlace: CGFloat = 0.5
+    /// How far a step may be from the figure-space width and still be one
+    /// (hosts answer in whole points, so equal characters land 7, 8, 7
+    /// apart), and how wide the end mark's step may be and still be none.
+    private static func voiceMeterStepTolerance(_ figure: CGFloat) -> CGFloat { max(1.01, figure * 0.15) }
+    private static let voiceMeterEndMarkStep: CGFloat = 1.01
+
+    private static func voiceMeterAnswers(_ a: NSRect, _ b: NSRect) -> Bool {
+        abs(a.minY - b.minY) < 1 && abs(a.height - b.height) < 1
+    }
+
+    /// Measures a Chromium or Electron host from where it says the gap's
+    /// characters and the two after them are (`answers[i]` is the answer
+    /// for the marked line's character `i`; the gap is `figures` figure
+    /// spaces and then the end mark, which has no width). Neighboring
+    /// answers are one character apart, so they step by one figure space
+    /// along the gap and by nothing across the end mark: where that empty
+    /// step falls says how far ahead the host answers.
+    ///
+    /// `nil` unless the answers show exactly that shape on one line: equal
+    /// figure steps (two at least), then the empty one, with the gap
+    /// starting no more than `voiceMeterMaximumLead` characters before
+    /// the answer it is read from. Answers for some other text (a host
+    /// that has not caught up with the line), for a wrapped or clipped
+    /// gap, or from a host that does not answer per character never pass.
+    /// A first answer that is no use is skipped; the rest must still show
+    /// the shape.
+    static func voiceMeterCalibration(answers: [NSRect], figures: Int) -> VoiceMeterCalibration? {
+        guard figures > voiceMeterMaximumLead else { return nil }
+        for anchor in 0...voiceMeterMaximumAnchor {
+            if let found = voiceMeterCalibration(answers: answers, figures: figures, anchor: anchor) { return found }
+        }
+        return nil
+    }
+
+    private static func voiceMeterCalibration(answers: [NSRect], figures: Int, anchor: Int) -> VoiceMeterCalibration? {
+        guard answers.count >= figures + 2, answers.count >= anchor + 4 else { return nil }
+        let first = answers[anchor]
+        guard first.origin.x.isFinite, first.origin.y.isFinite, first.height >= 6, first.height <= 160 else { return nil }
+        let figure = answers[anchor + 1].minX - first.minX
+        guard voiceMeterAnswers(answers[anchor + 1], first), figure.isFinite,
+              figure >= first.height * 0.2, figure <= first.height * 1.2 else { return nil }
+        let tolerance = voiceMeterStepTolerance(figure)
+        for index in (anchor + 2)..<answers.count {
+            let answer = answers[index]
+            let step = answer.minX - answers[index - 1].minX
+            guard voiceMeterAnswers(answer, first), step.isFinite else { return nil }
+            if abs(step - figure) <= tolerance { continue }
+            // The first step that is not a figure space must be the end mark's.
+            let figureSteps = index - 1 - anchor
+            let lead = figures - figureSteps
+            guard abs(step) <= voiceMeterEndMarkStep, (0...voiceMeterMaximumLead).contains(lead) else { return nil }
+            return VoiceMeterCalibration(
+                figureWidth: (answers[index - 1].minX - first.minX) / CGFloat(figureSteps),
+                lead: lead,
+                anchor: anchor
+            )
+        }
+        return nil
+    }
+
+    /// Whether a host that was measured a moment ago still answers the
+    /// same way for the gap's first two characters: both on one line, one
+    /// figure space apart, the first where it was.
+    static func voiceMeterStillStands(
+        first: NSRect,
+        second: NSRect,
+        settledFirst: NSRect,
+        calibration: VoiceMeterCalibration
+    ) -> Bool {
+        guard abs(first.minX - settledFirst.minX) <= voiceMeterSamePlace,
+              abs(first.minY - settledFirst.minY) <= voiceMeterSamePlace,
+              abs(first.height - settledFirst.height) <= voiceMeterSamePlace,
+              voiceMeterAnswers(second, first) else { return false }
+        return abs(second.minX - first.minX - calibration.figureWidth) <= voiceMeterStepTolerance(calibration.figureWidth)
+    }
+
+    /// The gap's place on a Chromium or Electron host. Those hosts cancel
+    /// the marked line when asked for the rectangle of part of it (and then
+    /// type the held Space into the box), so they are only asked where one
+    /// character is: `firstAnswer` is the answer for the gap's first
+    /// character, `calibration.lead` figure spaces past the gap's left
+    /// edge. The place is the whole gap, starting just clear of that edge,
+    /// so the dots never reach the first word.
+    static func voiceMeterRect(
+        firstAnswer: NSRect,
+        calibration: VoiceMeterCalibration,
+        figures: Int,
+        screens: [NSRect]
+    ) -> NSRect? {
+        guard firstAnswer.origin.x.isFinite, firstAnswer.origin.y.isFinite,
+              firstAnswer.height >= 6, firstAnswer.height <= 160, firstAnswer.width <= 40 else { return nil }
+        let place = voiceMeterRect(clearOfCaretIn: NSRect(
+            x: firstAnswer.minX - CGFloat(calibration.lead) * calibration.figureWidth,
+            y: firstAnswer.minY,
+            width: CGFloat(figures) * calibration.figureWidth,
+            height: firstAnswer.height
+        ))
+        return isUsableVoiceMeterRect(place, screens: screens) ? place : nil
+    }
+
+    /// `gap` without its left sliver, where the caret stands.
+    static func voiceMeterRect(clearOfCaretIn gap: NSRect) -> NSRect {
+        let clearance = min(gap.width / 4, gap.height * voiceMeterGapClearance)
+        return NSRect(x: gap.minX + clearance, y: gap.minY, width: gap.width - clearance, height: gap.height)
+    }
+
+    /// Test seam: the on-screen windows of the app being typed in (screen
+    /// coordinates). Unit tests, which have no windows, skip that check
+    /// unless they set this.
+    var voiceMeterWindowsForTesting: ((String) -> [NSRect])?
+    private var voiceMeterWindowsCache: (bundle: String, at: TimeInterval, frames: [NSRect])?
+
+    /// The on-screen windows of the app with `bundle`, in screen
+    /// coordinates, read at most four times a second. Sizes and owners
+    /// only (no titles, no contents), which needs no permission. `nil`
+    /// where the check does not apply.
+    private func voiceMeterClientWindows(bundle: String) -> [NSRect]? {
+        if let voiceMeterWindowsForTesting { return voiceMeterWindowsForTesting(bundle) }
+        guard clientOverrideForTesting == nil else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cache = voiceMeterWindowsCache, cache.bundle == bundle, now - cache.at < 0.25, now >= cache.at {
+            return cache.frames
+        }
+        let owners = Set(NSRunningApplication.runningApplications(withBundleIdentifier: bundle).map(\.processIdentifier))
+        guard !owners.isEmpty, let primaryHeight = NSScreen.screens.first?.frame.height,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return nil }
+        let frames = list.compactMap { window -> NSRect? in
+            guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owners.contains(owner),
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let quartz = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  quartz.width > 0, quartz.height > 0 else { return nil }
+            // Window bounds count down from the top of the first screen.
+            return NSRect(x: quartz.minX, y: primaryHeight - quartz.maxY, width: quartz.width, height: quartz.height)
+        }
+        voiceMeterWindowsCache = (bundle, now, frames)
+        return frames
+    }
+
+    /// The per-app scoreboard line for a listening session that tried to
+    /// draw the meter: which app, whether the dots held or the text meter
+    /// stood in, and what the keyboard measured. No text, no position.
+    private func reportVoiceMeter(_ ended: VoiceListening) {
+        guard ended.meterAttempted, ended.meterLines > 0 else { return }
+        let calibration = ended.isCalmHost ? ended.meterCalibration : nil
+        let outcome: VoiceMeterReport.Outcome = !ended.drawsMeter ? .text : (ended.meterPlaced ? .drawn : .unplaced)
+        sendInstructedReplyEvent(InstructedReplyEvent(kind: .meter, meter: VoiceMeterReport(
+            app: ended.bundleIdentifier,
+            outcome: outcome,
+            chromium: ended.isCalmHost,
+            lines: ended.meterLines,
+            drawnLines: ended.meterDrawnLines,
+            lead: calibration?.lead,
+            figureWidth: (calibration?.figureWidth ?? ended.meterLastGap.map {
+                $0.width / CGFloat(InstructedReplyFeel.voiceMeterGapFigures)
+            }).map { Int($0.rounded()) },
+            lineHeight: ended.meterLastGap.map { Int($0.height.rounded()) }
+        )))
+    }
+
+    /// Puts the drawn meter over the gap the listening line reserves for
+    /// it after the pencil, where the host says that gap is. Nothing is
+    /// ever drawn on a guess: a line whose answers do not show the gap
+    /// leaves it empty, and a host that keeps failing gets the text meter
+    /// for the rest of the session.
+    private func placeVoiceMeter(client: IMKTextInput) {
+        guard var listening = voiceListening, listening.drawsMeter, !listening.framesStopped,
+              let presenter = voiceMeterPresenter else { return }
+        let now = voiceUptime()
+        if listening.meterFirstTriedAt == nil { listening.meterFirstTriedAt = now }
+        var rect: NSRect?
+        var gapRect: NSRect?
+        let marked = client.markedRange()
+        let gap = (listening.frameText as NSString).range(of: InstructedReplyFeel.voiceMeterGapText)
+        let figures = InstructedReplyFeel.voiceMeterGapFigures
+        if marked.location != NSNotFound, marked.length > 0, gap.location != NSNotFound,
+           (client.bundleIdentifier() ?? "") == listening.bundleIdentifier {
+            let screens = voiceMeterScreensForTesting ?? NSScreen.screens.map(\.frame)
+            // "Where is this character" counts from the start of the marked
+            // line. Hosts that count from the start of the whole field
+            // exist too, so when the first way shows no gap the other is
+            // tried, and the one that worked is asked first from then on.
+            let lineStart = gap.location
+            let fieldStart = marked.location + gap.location
+            func ask(_ start: Int, _ count: Int) -> [NSRect] {
+                (0..<count).map { offset in
+                    var answer = NSRect.zero
+                    _ = client.attributes(forCharacterIndex: start + offset, lineHeightRectangle: &answer)
+                    return answer
+                }
+            }
+            var starts = listening.meterCountsFromFieldStart ? [fieldStart, lineStart] : [lineStart, fieldStart]
+            if fieldStart == lineStart { starts = [lineStart] }
+            if listening.isCalmHost {
+                // One question per character, never a range (see
+                // `voiceMeterRect(firstAnswer:...)`).
+                let asked = max(0, min(figures + 2, marked.length - gap.location))
+                var answers: [NSRect] = []
+                var anchorAnswer: NSRect?
+                var calibration: VoiceMeterCalibration?
+                if asked >= 2, let settledFirst = listening.meterSettledFirstAnswer, let settled = listening.meterCalibration {
+                    // Measured and unmoved: two questions confirm it.
+                    answers = ask(starts[0] + settled.anchor, 2)
+                    if Self.voiceMeterStillStands(first: answers[0], second: answers[1], settledFirst: settledFirst, calibration: settled) {
+                        calibration = settled
+                        anchorAnswer = answers[0]
+                    } else {
+                        listening.meterSettledFirstAnswer = nil
+                        listening.meterAgreeingLines = 0
+                    }
+                }
+                if calibration == nil, asked >= figures + 2 {
+                    for start in starts {
+                        answers = ask(start, asked)
+                        guard let measured = Self.voiceMeterCalibration(answers: answers, figures: figures) else { continue }
+                        let fromFieldStart = start == fieldStart && fieldStart != lineStart
+                        let agrees = fromFieldStart == listening.meterCountsFromFieldStart
+                            && (listening.meterCalibration.map(measured.agrees(with:)) ?? false)
+                        listening.meterAgreeingLines = agrees ? listening.meterAgreeingLines + 1 : 1
+                        listening.meterCountsFromFieldStart = fromFieldStart
+                        listening.meterCalibration = measured
+                        calibration = measured
+                        anchorAnswer = answers[measured.anchor]
+                        if listening.meterAgreeingLines >= 2 { listening.meterSettledFirstAnswer = answers[measured.anchor] }
+                        break
+                    }
+                    if calibration == nil { listening.meterAgreeingLines = 0 }
+                }
+                // Drawn only from what this very line's answers confirm.
+                if let calibration, let first = anchorAnswer {
+                    rect = Self.voiceMeterRect(firstAnswer: first, calibration: calibration, figures: figures, screens: screens)
+                    if rect != nil {
+                        gapRect = NSRect(
+                            x: first.minX - CGFloat(calibration.lead) * calibration.figureWidth,
+                            y: first.minY,
+                            width: CGFloat(figures) * calibration.figureWidth,
+                            height: first.height
+                        )
+                    }
+                }
+            } else {
+                var actual = NSRange(location: NSNotFound, length: 0)
+                let asked = NSRange(location: marked.location + gap.location, length: gap.length)
+                let first = client.firstRect(forCharacterRange: asked, actualRange: &actual)
+                // The line the gap is on: the answer for the gap's first
+                // character that stands where the gap starts.
+                var line = NSRect.zero
+                var lines: [NSRect] = []
+                for start in starts {
+                    let answer = ask(start, 1)[0]
+                    lines.append(answer)
+                    if Self.voiceMeterLine(answer, startsWith: first, figures: figures) {
+                        line = answer
+                        listening.meterCountsFromFieldStart = start == fieldStart && fieldStart != lineStart
+                        break
+                    }
+                }
+                let candidate = Self.voiceMeterRect(first: first, line: line, screens: screens)
+                // A host that gives line rectangles, none of them at the
+                // gap, has not said which line the gap is on.
+                let lineKnown = line != .zero || lines.allSatisfy { $0.height < 6 }
+                if lineKnown, Self.voiceMeterAnswerCovers(asked, actual: actual),
+                   Self.isUsableVoiceMeterRect(candidate, screens: screens) {
+                    gapRect = candidate
+                    rect = Self.voiceMeterRect(clearOfCaretIn: candidate)
+                }
+            }
+            // Only ever inside a window of the app being typed in.
+            if let found = rect, let windows = voiceMeterClientWindows(bundle: listening.bundleIdentifier),
+               !Self.voiceMeterRect(found, isInsideOneOf: windows) {
+                rect = nil
+                gapRect = nil
+            }
+        }
+        listening.meterLines += 1
+        if let rect {
+            listening.meterLastGap = gapRect
+            presenter.show(
+                over: rect,
+                loudness: listening.finishing ? 0 : VoiceDotMatrix.loudness(levels: listening.levels),
+                owner: listening.id
+            )
+            if !listening.meterPlaced { recordInstructedReplyStage("meter-drawn") }
+            listening.meterPlaced = true
+            listening.meterMisses = 0
+            listening.meterDrawnLines += 1
+        } else {
+            // Nothing is drawn where the host did not say: the gap stays
+            // empty for this line.
+            presenter.hide(owner: listening.id)
+            listening.meterMisses += 1
+            let started = listening.meterFirstTriedAt ?? now
+            let patient = !listening.meterPlaced && now - started < Self.voiceMeterStartupSeconds && now >= started
+            if listening.meterMisses >= Self.voiceMeterMaximumMisses, !patient {
+                // The next line carries the text meter instead.
+                listening.drawsMeter = false
+                recordInstructedReplyStage("meter-text")
+            }
+        }
+        voiceListening = listening
     }
 
     private enum VoiceListeningPulse {
@@ -6964,14 +7443,29 @@ final class GhostInputController: IMKInputController {
     /// The transcript arrives as the listen connection's terminal line.
     private func finishVoiceListening(_ client: IMKTextInput) {
         guard var listening = voiceListening, !listening.finishing else { return }
+        // Every way here (a key, a listening line, the let-go timer) fails
+        // closed under Secure Input: nothing is marked, asked, or sent.
+        guard !isSecureEventInputEnabled() else {
+            cancelVoiceListening(client, reason: .secureInput)
+            return
+        }
         listening.finishing = true
         listening.finishRequestedAt = currentTime()
         let id = listening.id
         var frame: FeelFrame?
         if !listening.framesStopped {
             let marked = client.markedRange()
-            if marked.location != NSNotFound, marked.length > 0 {
-                frame = InstructedReplyFeel.listeningFinishingFrame(tail: listening.tail, host: listening.host)
+            // With the drawn meter and nothing heard, the line stays as it
+            // is until the transcript arrives: the finishing line would be
+            // the bare gap, an invisible line that a host which mishandles
+            // two quick changes could leave behind unseen.
+            let bareGap = listening.drawsMeter && listening.tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if marked.location != NSNotFound, marked.length > 0, !bareGap {
+                frame = InstructedReplyFeel.listeningFinishingFrame(
+                    tail: listening.tail,
+                    host: listening.host,
+                    drawnMeter: listening.drawsMeter
+                )
                 listening.frameText = frame!.text
             }
         }
@@ -6985,6 +7479,7 @@ final class GhostInputController: IMKInputController {
             )
             // A key during the mark cancelled listening: send nothing.
             guard voiceListening?.id == id else { return }
+            placeVoiceMeter(client: client)
         }
         recordInstructedReplyStage("listening-finish")
         if let onVoiceFinishForTesting {
