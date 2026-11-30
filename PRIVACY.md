@@ -300,8 +300,14 @@ language, which also carries none of your data. Parakeet TDT 0.6B v2 is
 published by NVIDIA under CC-BY-4.0.
 
 Audio is kept in memory only while you talk. It is never saved, logged, or sent
-anywhere. While you talk, the field shows a small five-bar meter of your
-voice's loudness: levels only, never audio. The
+anywhere. While you talk, the keyboard draws a small dot-matrix meter of your
+voice's loudness next to the words heard so far: levels only, never audio. To
+keep the meter inside the box you are typing in, the keyboard reads the sizes
+and positions of that app's on-screen windows (never their titles or
+contents). Tilde's local diagnostics note, per app, whether the meter could be
+drawn there and how loud the loudest moment was, as numbers only. Words count
+only once the microphone has heard sound at a speaking level, so a quiet room
+sends nothing. The
 text transcript becomes your `@@` instruction and is treated exactly like a
 typed one: secrets are scrubbed on the Mac before it goes to your Cloud Pause
 model. Excluded apps never listen.

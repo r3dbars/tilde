@@ -302,6 +302,8 @@ struct HybridCloudPauseInstructedReplyTests {
         #expect(served.outcome == .suggestion)
         #expect(served.suggestion == "Thursday works, but I'll be a little late.")
         #expect(recorder.requests.count == 2)
+        // The retry after a fact-check rejection says so; the first ask never does.
+        #expect(recorder.requests.map(\.retriesAfterUnsupportedFact) == [false, true])
 
         let again = RequestRecorder()
         let givesUp = makeHost(cloudPauseProvider: { request in
@@ -311,6 +313,21 @@ struct HybridCloudPauseInstructedReplyTests {
         let rejected = await givesUp.handleInstructedReply(request())
         #expect(rejected.outcome != .suggestion)
         #expect(again.requests.count == 2)
+    }
+
+    @Test("A spoken number written in digits is the writer's own number, served on the first try")
+    func spokenNumberInDigitsIsServed() async {
+        let recorder = RequestRecorder()
+        let host = makeHost(cloudPauseProvider: { request in
+            recorder.record(request)
+            return CloudPauseProviderResponse(text: "When I talk, the first two lines jump to 100 percent.")
+        })
+        let response = await host.handleInstructedReply(request(
+            instruction: "when you talk the two first lines are a hundred percent"
+        ))
+        #expect(response.outcome == .suggestion)
+        #expect(response.suggestion == "When I talk, the first two lines jump to 100 percent.")
+        #expect(recorder.requests.count == 1)
     }
 
     @Test("A non-actionable composing scene still gets a message")
@@ -1220,6 +1237,84 @@ struct HybridCloudPauseInstructedReplyFeelTests {
         #expect(lines.contains { $0.contains("kind=failed") && $0.contains("reason=replacement-ignored") })
         #expect(lines.contains { $0.contains("kind=sent") })
         #expect(try FileManager.default.contentsOfDirectory(atPath: logDir.path) == ["diagnostics.log"])
+    }
+
+    @Test("The voice-meter scoreboard: one log line per listening session with the app, fixed tokens and whole numbers; never the menu bar, never while Cloud Pause is off, never a malformed report")
+    func voiceMeterScoreboard() throws {
+        let logDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("tilde-meter-diag-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: logDir) }
+        let logURL = logDir.appendingPathComponent("diagnostics.log")
+        let diagnostics = DiagnosticsLog(logURL: logURL, enabled: true)
+        let events = EventRecorder()
+        let host = makeHost(eventHandler: { events.record($0) }, cloudPauseProvider: reply("unused"), diagnostics: diagnostics)
+
+        let drawn = InstructedReplyEvent(kind: .meter, meter: VoiceMeterReport(
+            app: "com.google.Chrome", outcome: .drawn, chromium: true, lines: 42, drawnLines: 40,
+            lead: 1, figureWidth: 15, lineHeight: 30
+        ))
+        let fellBack = InstructedReplyEvent(kind: .meter, meter: VoiceMeterReport(
+            app: "com.example.notes", outcome: .text, chromium: false, lines: 4, drawnLines: 0
+        ))
+        #expect(drawn.isValid && fellBack.isValid)
+        let response = host.handleInstructedReplyEventWireData(try JSONEncoder().encode(GhostBrainRequest(instructedReplyEvent: drawn)))
+        #expect(response.outcome == .recorded)
+        #expect(host.recordInstructedReplyEvent(fellBack).outcome == .recorded)
+        // A scoreboard line is never a menu-bar event.
+        #expect(events.events.isEmpty)
+
+        diagnostics.flush()
+        let lines = try String(contentsOf: logURL, encoding: .utf8).split(separator: "\n").filter { $0.contains("voice-meter") }
+        #expect(lines.count == 2)
+        #expect(lines.contains {
+            $0.contains("app=com.google.Chrome") && $0.contains("outcome=drawn") && $0.contains("chromium=true")
+                && $0.contains("lines=42") && $0.contains("drawnLines=40") && $0.contains("lead=1")
+                && $0.contains("figureWidth=15") && $0.contains("lineHeight=30")
+        })
+        #expect(lines.contains {
+            $0.contains("app=com.example.notes") && $0.contains("outcome=text") && $0.contains("chromium=false")
+                && $0.contains("drawnLines=0") && !$0.contains("lead=")
+        })
+        #expect(!lines.contains { $0.contains("String(") })
+
+        // Cloud Pause off: answered, nothing written.
+        let offLog = logDir.appendingPathComponent("off.log")
+        let offDiagnostics = DiagnosticsLog(logURL: offLog, enabled: true)
+        let off = makeHost(cloudPauseGate: { false }, cloudPauseProvider: reply("unused"), diagnostics: offDiagnostics)
+        #expect(off.recordInstructedReplyEvent(drawn).outcome == .recorded)
+        offDiagnostics.flush()
+        #expect(((try? String(contentsOf: offLog, encoding: .utf8)) ?? "").contains("voice-meter") == false)
+
+        // Malformed reports, smuggled text, and reports on the wrong kind never parse.
+        let report: [String: Any] = ["app": "com.google.Chrome", "outcome": "drawn", "chromium": true, "lines": 4, "drawnLines": 4]
+        func with(_ changes: [String: Any]) -> [String: Any] { report.merging(changes) { $1 } }
+        let invalid: [[String: Any]] = [
+            ["kind": "meter"],
+            ["kind": "meter", "meter": with(["app": "tell her thursday"])],
+            ["kind": "meter", "meter": with(["app": "Chrome"])],
+            ["kind": "meter", "meter": with(["app": "com.google.Chrome\n"])],
+            ["kind": "meter", "meter": with(["app": "see com.google.Chrome"])],
+            ["kind": "meter", "meter": with(["app": String(repeating: "a.", count: 80) + "b"])],
+            ["kind": "meter", "meter": with(["outcome": "tell her"])],
+            ["kind": "meter", "meter": with(["drawnLines": 5])],
+            ["kind": "meter", "meter": with(["lines": -1])],
+            ["kind": "meter", "meter": with(["lines": 100_001])],
+            ["kind": "meter", "meter": with(["lead": 9])],
+            ["kind": "meter", "meter": with(["figureWidth": 401])],
+            ["kind": "meter", "meter": with(["lineHeight": -3])],
+            ["kind": "meter", "meter": report, "reason": "timeout"],
+            ["kind": "meter", "meter": report, "elapsedMilliseconds": 10],
+            ["kind": "meter", "meter": report, "spoken": true],
+            ["kind": "sent", "meter": report],
+            ["kind": "failed", "reason": "timeout", "meter": report],
+        ]
+        for object in invalid {
+            let payload = try JSONSerialization.data(withJSONObject: ["v": 1, "context": "", "instructedReplyEvent": object])
+            #expect(host.handleInstructedReplyEventWireData(payload) == .invalidRequest, "\(object)")
+        }
+        let valid = try JSONSerialization.data(withJSONObject: ["v": 1, "context": "", "instructedReplyEvent": ["kind": "meter", "meter": report]])
+        #expect(host.handleInstructedReplyEventWireData(valid).outcome == .recorded)
     }
 
     @Test("Sounds are stamped on only when the setting and Cloud Pause are both on")

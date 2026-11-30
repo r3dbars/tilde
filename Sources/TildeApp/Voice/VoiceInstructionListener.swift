@@ -145,6 +145,7 @@ enum VoiceInstructionListener {
         sessionID: String,
         sessions: VoiceInstructionSessions,
         makeTranscriber: () -> any VoiceInstructionTranscribing,
+        speechGate: Bool = true,
         blockedReason: @Sendable () -> VoiceInstructionPolicy.StopReason?,
         write: @Sendable (GhostBrainResponse) -> Bool,
         isDisconnected: @Sendable () -> Bool,
@@ -169,15 +170,28 @@ enum VoiceInstructionListener {
         let heard = LockedText()
         let loudest = LockedLevel()
         var bars = LevelBars()
+        var loudness = VoiceLoudnessScale()
+        // Words count only once the writer has actually been heard: a
+        // speech model makes up small talk out of a quiet room.
+        let gate = LockedSpeechGate(enabled: speechGate)
         let transcriber = makeTranscriber()
         if let onSettledRead, let settling = transcriber as? VoiceInstructionSettledReads {
-            settling.onSettledRead(onSettledRead)
+            settling.onSettledRead { text in
+                gate.note(text: text)
+                if gate.isOpen { onSettledRead(text) }
+            }
         }
         let startBeganAt = uptime()
         do {
             try await transcriber.start(
-                onText: { heard.set($0) },
-                onLevel: { loudest.note($0) }
+                onText: {
+                    heard.set($0)
+                    gate.note(text: $0)
+                },
+                onLevel: {
+                    loudest.note($0)
+                    gate.note(rms: $0.rms)
+                }
             )
         } catch {
             record("refused-\(error.stopReason.rawValue)")
@@ -205,7 +219,11 @@ enum VoiceInstructionListener {
             if session.isFinishRequested || now >= maximumListeningMilliseconds {
                 let capped = now >= maximumListeningMilliseconds && !session.isFinishRequested
                 let finishBeganAt = uptime()
-                let transcript = await transcriber.finish()
+                let finished = await transcriber.finish()
+                gate.note(text: finished)
+                // Nothing at a speaking level was heard: no speech, whatever
+                // the model wrote.
+                let transcript = gate.heard(finished)
                 let finishMilliseconds = max(0, Int(((uptime() - finishBeganAt) * 1_000).rounded()))
                 let line = GhostBrainResponse.voiceTranscript(transcript, elapsedMilliseconds: min(now, maximumListeningMilliseconds))
                 let stage = line.outcome == .suggestion ? (capped ? "sent-at-cap" : "sent") : "no-speech"
@@ -219,11 +237,17 @@ enum VoiceInstructionListener {
                     "listenedMilliseconds": String(now),
                     "finishMilliseconds": String(finishMilliseconds),
                     "transcriptChars": String(line.suggestion?.count ?? 0),
+                    // How loud the loudest moment was, as whole decibels
+                    // below full scale (a number, never audio).
+                    "peakBelowFullDecibels": gate.peakDecibels.map { String(Int((-$0).rounded())) } ?? "none",
                 ])
                 return line
             }
-            let levels = Self.nextFrame(&bars, heard: loudest.take())
-            let tail = VoiceInstructionPolicy.liveText(heard.value)
+            // Five smoothed band levels for the text meter, then this
+            // moment's own loudness for the drawn one.
+            let level = loudest.take()
+            let levels = Self.nextFrame(&bars, heard: level) + [loudness.level(rms: level.rms)]
+            let tail = VoiceInstructionPolicy.liveText(gate.heard(heard.value))
             guard write(.listening(tail: tail, elapsedMilliseconds: now, levels: levels)) else {
                 await transcriber.cancel()
                 record("cancelled")
@@ -237,6 +261,38 @@ enum VoiceInstructionListener {
                 group.cancelAll()
             }
         }
+    }
+}
+
+/// `VoiceSpeechGate` shared between the microphone's thread and the
+/// listening loop. Disabled, it is always open.
+private final class LockedSpeechGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var gate = VoiceSpeechGate()
+    private let enabled: Bool
+
+    init(enabled: Bool) {
+        self.enabled = enabled
+    }
+
+    func note(rms: Float) {
+        lock.withLock { gate.note(rms: rms) }
+    }
+
+    func note(text: String) {
+        lock.withLock { gate.note(text: text) }
+    }
+
+    var isOpen: Bool {
+        !enabled || lock.withLock { gate.isOpen }
+    }
+
+    var peakDecibels: Double? {
+        lock.withLock { gate.peakDecibels }
+    }
+
+    func heard(_ text: String) -> String {
+        isOpen ? text : ""
     }
 }
 

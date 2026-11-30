@@ -28,6 +28,9 @@ public struct FeelRun: Sendable, Equatable {
     /// Underline color; `nil` lets the host pick.
     public var underlineRole: FeelRole?
     public var underlineAlpha: Double
+    /// When set, the run (and its underline) is painted in
+    /// `FeelPalette.hueRGB` at this angle instead of its role's color.
+    public var hueDegrees: Double?
 
     public init(
         _ text: String,

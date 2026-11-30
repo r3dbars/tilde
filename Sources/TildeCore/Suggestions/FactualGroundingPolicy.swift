@@ -27,7 +27,9 @@ public enum FactualGroundingPolicy {
     /// `wordSources` is text the writer typed as an explicit request (an
     /// `@@` instruction): every word in it grounds the matching anchor, so
     /// "tell maya" supports "Maya" even though the writer did not capitalize
-    /// it. Numbers and names the writer never typed stay unsupported.
+    /// it, and a number given in words supports its digits ("a hundred
+    /// percent" supports "100", "seven thirty" supports "7:30"). Numbers and
+    /// names the writer never gave stay unsupported.
     public static func containsUnsupportedFact(
         _ candidate: String,
         typedContext: String,
@@ -81,6 +83,9 @@ public enum FactualGroundingPolicy {
             for word in text.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "@" }) {
                 allowed.insert(word.lowercased())
             }
+            // "a hundred percent" grounds "100": the writer's own number,
+            // in the digits a reply writes it with.
+            allowed.formUnion(SpokenNumberAnchors.anchors(in: text))
         }
         return PreparedAnchors(mode: mode, allowed: allowed)
     }

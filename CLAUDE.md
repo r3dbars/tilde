@@ -54,7 +54,7 @@ selection; a genuine decline or post-generation filter rejection shows a brief
 gray marked-text note (`"declined-note"`), and an infrastructure failure or
 timeout shows a distinct brief gray note (`"unreachable-note"`), cleared on
 key, click, blur, or timeout; never read ahead or cached. The owner-approved
-`@@` feel animates only marked text:
+`@@` feel animates only marked text (plus the drawn voice meter below):
 - an armed hint and runway while typing the command;
 - the real step from app progress lines, in words with a sweeping highlight;
 - the finished reply shown tinted for 160 ms after the untouched command,
@@ -76,10 +76,16 @@ space), and a plain Return listens hands-free until Return (Escape or any
 other key cancels; 5-minute cap). It transcribes on-device with NVIDIA
 Parakeet TDT 0.6B v2 (Core ML, pinned commit, 21 SHA-256-checked files
 downloaded from huggingface.co only when the option is turned on; Apple's
-`SpeechAnalyzer` until then), shows a five-bar level meter and everything
-heard so far in the marked line, never saves or sends audio, and sends only the scrubbed
+`SpeechAnalyzer` until then), shows a drawn dot-matrix level meter right
+after the pencil (the keyboard's own click-through window over a gap in the
+marked line, holding only loudness numbers, placed only where the host's
+answers are measured and never on a guess; a one-block text meter where a
+host gives no place to draw) and everything heard so far in the marked line, never saves or sends audio, and sends only the scrubbed
 transcript as a spoken instruction (`instructionIsSpoken`, up to 6,000
-characters).
+characters). Words count only once the microphone has heard sound at a
+speaking level, so a quiet room sends nothing. Each listening session logs
+one text-free `voice-meter` diagnostics line (app identifier, fixed tokens,
+whole numbers).
 **Speculative `@@`** (owner-approved): the instruction may be written ahead
 on a typing pause, while talking, and while Space is still held, through the
 exact same pipeline, at most 3 per `@@`, memory only; the real request is

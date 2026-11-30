@@ -803,6 +803,7 @@ actor CloudPauseCoordinator {
             instruction: request.instruction,
             refineText: promptKind == .instructedReply ? request.refineText : nil,
             instructionIsSpoken: promptKind == .instructedReply && request.instructionIsSpoken,
+            retriesAfterUnsupportedFact: promptKind == .instructedReply && request.retriesAfterUnsupportedFact,
             richContext: request.richContext
         )
         let prompt = builtPrompt.combinedPrompt

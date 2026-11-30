@@ -253,4 +253,23 @@ extension DiagnosticsMetadataRedactorTests {
         #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "stage", value: "tell her thursday") == "stage=String(17 chars)")
         #expect(DiagnosticsMetadataRedactor.logSafeField(forKey: "instruction", value: "tell her") == "metadata=String(8 chars)")
     }
+
+    @Test("The voice-meter scoreboard keeps its app, outcome, flags, and whole numbers but never text or a position")
+    func voiceMeterScoreboard() {
+        #expect(DiagnosticsMetadataRedactor.logSafeEvent("voice-meter") == "voice-meter")
+        #expect(field("app", "com.google.Chrome") == "app=com.google.Chrome")
+        #expect(field("outcome", "drawn") == "outcome=drawn")
+        #expect(field("outcome", "text") == "outcome=text")
+        #expect(field("chromium", "true") == "chromium=true")
+        #expect(field("outcome", "unplaced") == "outcome=unplaced")
+        #expect(field("lines", "42") == "lines=42")
+        #expect(field("drawnLines", "40") == "drawnLines=40")
+        #expect(field("lead", "1") == "lead=1")
+        #expect(field("figureWidth", "15") == "figureWidth=15")
+        #expect(field("lineHeight", "30") == "lineHeight=30")
+        #expect(field("outcome", "tell her thursday") == "outcome=String(17 chars)")
+        #expect(field("lead", "one ahead") == "lead=String(9 chars)")
+        #expect(field("app", "tell her thursday") == "app=String(17 chars)")
+        #expect(field("rect", "216,534,60,30") == "metadata=String(13 chars)")
+    }
 }

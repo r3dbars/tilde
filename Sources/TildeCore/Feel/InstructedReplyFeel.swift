@@ -109,32 +109,51 @@ public enum InstructedReplyFeel {
     }
 
     /// One frame of the listening line shown after the pencil while the
-    /// writer talks: three small lines that bounce with the voice, a
-    /// countdown in the last 30 seconds, everything heard so far (it grows
-    /// and wraps with the field), and (hands-free) the Return glyph that
-    /// sends it. `tick` is unused and kept for callers.
+    /// writer talks: everything heard so far (it grows and wraps with the
+    /// field), the voice meter, a countdown in the last 30 seconds, and
+    /// (hands-free) the Return glyph that sends it.
+    ///
+    /// The text meter is one block standing where the next word will
+    /// appear. With `drawnMeter` the meter is instead a gap of blank space
+    /// right after the pencil, before the words, that the keyboard paints
+    /// its drawn meter over: the one spot every host can place, and one
+    /// that never moves while the words grow. `tick` is unused and kept
+    /// for callers.
     public static func listeningFrame(
         tail: String,
         elapsedMilliseconds: Int,
         levels: [Int] = [],
         tick: Int = 0,
         host: FeelHost,
-        mode: ListeningMode = .handsFree
+        mode: ListeningMode = .handsFree,
+        drawnMeter: Bool = false,
+        refreshMark: Bool = false
     ) -> FeelFrame {
-        var runs: [FeelRun] = [.plain("  ", .ghost), voiceLines(levels)]
+        let heard = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hint = FeelRun.plain(mode == .hold ? " listening…" : " listening… talk, then ⏎", .ghost, alpha: 0.7)
+        var runs: [FeelRun]
+        if drawnMeter {
+            // The gap starts at the caret, right after the pencil.
+            runs = [voiceMeterGap]
+            runs.append(heard.isEmpty ? hint : .plain(" " + listeningDisplayText(heard), .ghost))
+        } else {
+            let meter = voiceMeter(levels: levels, elapsedMilliseconds: elapsedMilliseconds)
+            runs = heard.isEmpty
+                ? [.plain(" ", .ghost), meter, hint]
+                : [.plain(" " + listeningDisplayText(heard) + " ", .ghost), meter]
+        }
         let remaining = VoiceInstructionPolicy.maximumListeningMilliseconds - max(0, elapsedMilliseconds)
         if remaining <= VoiceInstructionPolicy.countdownMilliseconds {
             let seconds = max(0, (remaining + 999) / 1_000)
             runs.append(.plain(String(format: " %d:%02d", seconds / 60, seconds % 60), .error))
         }
-        let heard = tail.trimmingCharacters(in: .whitespacesAndNewlines)
-        if heard.isEmpty {
-            runs.append(.plain(mode == .hold ? " listening…" : " listening… talk, then ⏎", .ghost, alpha: 0.7))
-        } else {
-            runs.append(.plain(" " + listeningDisplayText(heard), .ghost))
-        }
         if mode == .handsFree {
             runs.append(.plain("  ⏎", .accent, alpha: 0.7))
+        }
+        if drawnMeter, refreshMark {
+            // Invisible, and only there to make this line differ from the
+            // last one (see `voiceMeterRefreshMark`).
+            runs.append(.plain(voiceMeterRefreshMark, .ghost))
         }
         if host == .calm {
             runs = runs.map { $0.underlined(.dotted) }
@@ -143,21 +162,30 @@ public enum InstructedReplyFeel {
     }
 
     /// The first listening frame, with the arm cue.
-    public static func listeningStartFrame(host: FeelHost, mode: ListeningMode = .handsFree) -> FeelFrame {
-        var frame = listeningFrame(tail: "", elapsedMilliseconds: 0, host: host, mode: mode)
+    public static func listeningStartFrame(
+        host: FeelHost,
+        mode: ListeningMode = .handsFree,
+        drawnMeter: Bool = false
+    ) -> FeelFrame {
+        var frame = listeningFrame(tail: "", elapsedMilliseconds: 0, host: host, mode: mode, drawnMeter: drawnMeter)
         frame.cue = .arm
         return frame
     }
 
     /// Shown between the send (Return, or letting go of Space) and the
-    /// transcript arriving: the lines settle short and dim.
-    public static func listeningFinishingFrame(tail: String, host: FeelHost) -> FeelFrame {
+    /// transcript arriving: the meter settles to its lowest step, dim.
+    public static func listeningFinishingFrame(tail: String, host: FeelHost, drawnMeter: Bool = false) -> FeelFrame {
         let heard = tail.trimmingCharacters(in: .whitespacesAndNewlines)
-        var lines = voiceLines([])
-        lines.alpha = 0.3
-        var runs: [FeelRun] = [.plain("  ", .ghost), lines]
-        if !heard.isEmpty {
-            runs.append(.plain(" " + listeningDisplayText(heard), .ghost))
+        var runs: [FeelRun]
+        if drawnMeter {
+            runs = [voiceMeterGap]
+            if !heard.isEmpty { runs.append(.plain(" " + listeningDisplayText(heard), .ghost)) }
+        } else {
+            var meter = voiceMeter(levels: [], elapsedMilliseconds: 0)
+            meter.alpha = 0.3
+            runs = heard.isEmpty
+                ? [.plain(" ", .ghost), meter]
+                : [.plain(" " + listeningDisplayText(heard) + " ", .ghost), meter]
         }
         if host == .calm {
             runs = runs.map { $0.underlined(.dotted) }
@@ -165,20 +193,52 @@ public enum InstructedReplyFeel {
         return FeelFrame(runs: runs)
     }
 
-    static let voiceLineGlyphs: [Character] = ["ı", "l", "|"]
-    /// Each line follows its own speech band, so the three move differently.
-    static let voiceLineBands = [1, 0, 2]
+    /// How many figure spaces the gap reserved for the drawn meter holds.
+    public static let voiceMeterGapFigures = 4
+    /// The invisible mark that ends the gap: a word joiner, which has no
+    /// width in any font. A host asked where each character is answers one
+    /// figure space apart along the gap and not at all apart across this
+    /// mark, which is how the keyboard finds the gap's end in fixed-width
+    /// fonts too. It also keeps the gap and the space after it on one line.
+    public static let voiceMeterGapEndMark = "\u{2060}"
+    /// The same invisible mark, put at the very end of a listening line so
+    /// that it differs from the line before. Chromium hosts report where
+    /// characters are one text change late; a line that changes makes them
+    /// catch up while the writer has not said a word yet.
+    public static let voiceMeterRefreshMark = "\u{2060}"
+    /// The blank space reserved for the drawn meter: figure spaces, which
+    /// are as wide as digits, never collapse, and never break across lines,
+    /// so the gap wraps with the text as one piece, then the end mark.
+    public static let voiceMeterGapText = String(repeating: "\u{2007}", count: voiceMeterGapFigures) + voiceMeterGapEndMark
+    static let voiceMeterGap = FeelRun.plain(voiceMeterGapText, .ghost)
 
-    /// Three small lines that bounce in place with the voice: short, medium,
-    /// or tall by each line's band level (0...8). One color; dim while quiet.
-    public static func voiceLines(_ levels: [Int]) -> FeelRun {
+    /// The meter's eight heights, lowest to tallest.
+    static let voiceMeterGlyphs: [Character] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    /// At or below this level the room is quiet: the meter rests gray.
+    static let voiceMeterQuietLevel = 1
+    /// How fast the meter's color travels around the wheel while the
+    /// writer talks.
+    static let voiceMeterHueDegreesPerSecond = 90.0
+
+    /// The voice meter: one block that stands where the caret would, after
+    /// everything heard so far. Its height is the loudest speech band
+    /// (0...8, already smoothed by the app); it rests low and gray while
+    /// the room is quiet and takes a slowly turning color while the writer
+    /// talks.
+    public static func voiceMeter(levels: [Int], elapsedMilliseconds: Int) -> FeelRun {
         let maximum = VoiceInstructionPolicy.maximumLevel
-        let heights = voiceLineBands.map { band -> Int in
-            let level = levels.indices.contains(band) ? min(maximum, max(0, levels[band])) : 0
-            return min(voiceLineGlyphs.count - 1, level * voiceLineGlyphs.count / (maximum + 1))
+        // Only the five speech bands: a newer app sends the moment's own
+        // loudness after them, for the drawn meter.
+        let level = min(maximum, max(0, levels.prefix(VoiceInstructionPolicy.levelBands).max() ?? 0))
+        let step = min(voiceMeterGlyphs.count - 1, max(0, level - 1))
+        let glyph = String(voiceMeterGlyphs[step])
+        guard level > voiceMeterQuietLevel else {
+            return .plain(glyph, .ghost, alpha: 0.6)
         }
-        let text = heights.map { String(voiceLineGlyphs[$0]) }.joined(separator: "\u{200A}")
-        return .plain(text, .accent, alpha: heights.allSatisfy { $0 == 0 } ? 0.5 : 0.9)
+        var run = FeelRun.plain(glyph, .accent)
+        let seconds = Double(max(0, elapsedMilliseconds)) / 1_000
+        run.hueDegrees = (seconds * voiceMeterHueDegreesPerSecond).truncatingRemainder(dividingBy: 360)
+        return run
     }
 
     /// What was heard, as one paragraph.

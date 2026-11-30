@@ -67,6 +67,9 @@ public enum CloudPausePromptBuilder {
     /// Put before a spoken instruction so the model treats it as a brain
     /// dump: its intent and facts, never its wording.
     public static let spokenInstructionNote = "InstructionSource: spoken. Instruction is an on-device transcript of the writer talking it through. Take what they want said and every fact they gave; ignore filler words, false starts, and self-corrections (the last version wins); never copy its spoken wording."
+    /// Added to the one automatic retry after the fact check rejected a
+    /// reply. A fixed line: it carries nothing from the rejected reply.
+    public static let factsOnlyRetryNote = "Retry: your previous message stated a name, number, date, or time that the writer did not give. Write it again using only names, numbers, dates, and times that appear in Instruction, Draft, or the context above, and add no others."
     public static let maxInstructedReplyOutputCharacters = 1_000
     public static let maxRefineCharacters = 1_000
     /// The line a fresh instructed reply puts between its two takes.
@@ -124,6 +127,7 @@ public enum CloudPausePromptBuilder {
         instruction: String? = nil,
         refineText: String? = nil,
         instructionIsSpoken: Bool = false,
+        retriesAfterUnsupportedFact: Bool = false,
         richContext: Bool = false,
         targetModel: String = defaultTargetModel
     ) -> CloudPausePrompt {
@@ -171,9 +175,11 @@ public enum CloudPausePromptBuilder {
                 )
                 sections.append("PreviousMessage (the message you just wrote for the writer): \(jsonQuoted(scrubbedRefine))")
                 sections.append("Instruction: \(jsonQuoted(scrubbedInstruction))")
+                if retriesAfterUnsupportedFact { sections.append(factsOnlyRetryNote) }
                 sections.append("Rewrite the whole PreviousMessage following Instruction. Return ONLY the rewritten message text to insert after Draft, then a final line containing only \(replyEndMarker):")
             } else {
                 sections.append("Instruction: \(jsonQuoted(scrubbedInstruction))")
+                if retriesAfterUnsupportedFact { sections.append(factsOnlyRetryNote) }
                 sections.append("Return ONLY the message text to insert after Draft, then a final line containing only \(replyEndMarker):")
             }
             return CloudPausePrompt(

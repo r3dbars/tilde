@@ -251,6 +251,7 @@ struct VoiceInstructionTests {
                 sessionID: session,
                 sessions: sessions,
                 makeTranscriber: { transcriber },
+                speechGate: false,
                 blockedReason: { reason },
                 write: { sink.write($0) },
                 isDisconnected: { false }
@@ -266,6 +267,7 @@ struct VoiceInstructionTests {
             sessionID: session,
             sessions: sessions,
             makeTranscriber: { transcriber },
+            speechGate: false,
             blockedReason: { nil },
             write: { _ in true },
             isDisconnected: { false }
@@ -279,6 +281,7 @@ struct VoiceInstructionTests {
             sessionID: session,
             sessions: sessions,
             makeTranscriber: { denied },
+            speechGate: false,
             blockedReason: { nil },
             write: { _ in true },
             isDisconnected: { false }
@@ -302,6 +305,7 @@ struct VoiceInstructionTests {
             sessionID: session,
             sessions: sessions,
             makeTranscriber: { transcriber },
+            speechGate: false,
             blockedReason: { nil },
             write: { sink.write($0) },
             isDisconnected: { false },
@@ -318,11 +322,87 @@ struct VoiceInstructionTests {
         // Every poll sends a line with the level bars: one level per band,
         // jumping up when the voice is loud and falling back after.
         #expect(live.count == 12)
-        #expect(live.allSatisfy { $0.levels.count == VoiceInstructionPolicy.levelBands })
-        let peak = try #require(live.map { $0.levels.max() ?? 0 }.max())
+        // then the moment's own loudness for the drawn meter.
+        let bandCount = VoiceInstructionPolicy.levelBands
+        #expect(live.allSatisfy { $0.levels.count == bandCount + 1 })
+        let peak = try #require(live.map { $0.levels.prefix(bandCount).max() ?? 0 }.max())
         #expect(peak >= 2)
-        #expect((live.last?.levels.max() ?? 0) < peak)
+        #expect((live.last?.levels.prefix(bandCount).max() ?? 0) < peak)
+        #expect(live.contains { $0.levels[bandCount] >= 6 })
         #expect(!sessions.isListening)
+    }
+
+    @Test("A quiet room is not speech: words the model makes up from silence never reach the line or the send, and words after real sound do")
+    func quietRoomIsNotSpeech() async throws {
+        // Nothing but room noise and one key click: the made-up words are dropped.
+        let sessions = VoiceInstructionSessions()
+        let silent = FakeTranscriber(finalText: "Mm-hmm.")
+        let sink = LineSink()
+        let sessionID = session
+        let clock = StepClock(step: 0.1) { count in
+            silent.level(0.001)
+            if count == 2 { silent.level(0.2) }
+            if count == 3 { silent.hear("Mm-hmm.") }
+            if count == 6 { silent.hear("Yeah.") }
+            if count == 9 { sessions.finish(id: sessionID) }
+        }
+        let line = await VoiceInstructionListener.run(
+            sessionID: session,
+            sessions: sessions,
+            makeTranscriber: { silent },
+            blockedReason: { nil },
+            write: { sink.write($0) },
+            isDisconnected: { false },
+            sleep: { _ in clock.sleep() },
+            uptime: { clock.uptime }
+        )
+        #expect(line.outcome != .suggestion && line.suggestion == nil)
+        #expect(line.voiceStopReason == .noSpeech)
+        #expect(sink.lines.compactMap(\.voiceListening).allSatisfy { $0.tail.isEmpty })
+
+        // The writer talks: the same words now show, and are sent.
+        let sessions2 = VoiceInstructionSessions()
+        let talking = FakeTranscriber(finalText: "tell her thursday")
+        let sink2 = LineSink()
+        let clock2 = StepClock(step: 0.1) { count in
+            if count == 2 { for _ in 0..<VoiceSpeechGate.buffersToOpen { talking.level(0.08) } }
+            if count == 3 { talking.hear("tell her") }
+            if count == 8 { sessions2.finish(id: sessionID) }
+        }
+        let line2 = await VoiceInstructionListener.run(
+            sessionID: session,
+            sessions: sessions2,
+            makeTranscriber: { talking },
+            blockedReason: { nil },
+            write: { sink2.write($0) },
+            isDisconnected: { false },
+            sleep: { _ in clock2.sleep() },
+            uptime: { clock2.uptime }
+        )
+        #expect(line2.suggestion == "tell her thursday")
+        #expect(sink2.lines.compactMap(\.voiceListening).contains { $0.tail == "tell her" })
+
+        // The gate itself.
+        var gate = VoiceSpeechGate()
+        #expect(!gate.isOpen && gate.heard("Mm-hmm.") == "" && gate.peakDecibels == nil)
+        gate.note(rms: 0.002)                       // a quiet room, about -54 dB
+        gate.note(rms: 0.2); gate.note(rms: 0.2)    // a key click: loud, but brief
+        gate.note(rms: 0.002)
+        gate.note(rms: 0.2); gate.note(rms: 0.2)
+        #expect(!gate.isOpen)
+        #expect(abs((gate.peakDecibels ?? 0) + 13.98) < 0.01)
+        gate.note(text: "No, it's an actor.")
+        #expect(!gate.isOpen)
+        gate.note(rms: 0.2)
+        #expect(gate.isOpen && gate.heard("tell her") == "tell her")
+        // A very soft voice still gets through once it has said a sentence.
+        var soft = VoiceSpeechGate()
+        soft.note(rms: 0.003)
+        soft.note(text: "tell her thursday works for me")
+        #expect(soft.isOpen)
+        var ignored = VoiceSpeechGate()
+        ignored.note(rms: 0); ignored.note(rms: .nan)
+        #expect(!ignored.isOpen && ignored.peakDecibels == nil)
     }
 
     @Test("End of speech: a read is final only 200 ms after the last loud frame with nothing loud after it")
@@ -355,6 +435,7 @@ struct VoiceInstructionTests {
             sessionID: sessionID,
             sessions: sessions,
             makeTranscriber: { transcriber },
+            speechGate: false,
             blockedReason: { nil },
             write: { sink.write($0) },
             isDisconnected: { false },
@@ -381,6 +462,7 @@ struct VoiceInstructionTests {
             sessionID: session,
             sessions: VoiceInstructionSessions(),
             makeTranscriber: { transcriber },
+            speechGate: false,
             blockedReason: { nil },
             write: { _ in true },
             isDisconnected: { false },
@@ -405,6 +487,7 @@ struct VoiceInstructionTests {
             sessionID: session,
             sessions: VoiceInstructionSessions(),
             makeTranscriber: { closing },
+            speechGate: false,
             blockedReason: { nil },
             write: { sink.write($0) },
             isDisconnected: { sink.isDisconnected },
@@ -421,6 +504,7 @@ struct VoiceInstructionTests {
             sessionID: session,
             sessions: VoiceInstructionSessions(),
             makeTranscriber: { blocking },
+            speechGate: false,
             blockedReason: { blockedAt.value ? .blocked : nil },
             write: { _ in true },
             isDisconnected: { false },
@@ -440,6 +524,7 @@ struct VoiceInstructionTests {
             sessionID: session,
             sessions: VoiceInstructionSessions(),
             makeTranscriber: { unwritten },
+            speechGate: false,
             blockedReason: { nil },
             write: { refusedWrite.write($0) },
             isDisconnected: { false }
@@ -646,6 +731,18 @@ struct VoiceInstructionTests {
         )
         #expect(prompt.userPrompt.contains(CloudPausePromptBuilder.spokenInstructionNote))
         #expect(prompt.userPrompt.contains("say yes"))
+        // Only the retry after a fact-check rejection carries the retry line.
+        #expect(!prompt.userPrompt.contains(CloudPausePromptBuilder.factsOnlyRetryNote))
+        let retry = CloudPausePromptBuilder.build(
+            requestKind: .instructedReply,
+            textBeforeCursor: "Hey Maya, ",
+            register: .chat,
+            instruction: "say yes",
+            instructionIsSpoken: true,
+            retriesAfterUnsupportedFact: true
+        )
+        #expect(retry.userPrompt.contains(CloudPausePromptBuilder.factsOnlyRetryNote))
+        #expect(retry.userPrompt.hasSuffix(CloudPausePromptBuilder.replyEndMarker + ":"))
         let typed = CloudPausePromptBuilder.build(
             requestKind: .instructedReply,
             textBeforeCursor: "Hey Maya, ",
